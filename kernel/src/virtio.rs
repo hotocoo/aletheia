@@ -136,6 +136,15 @@ pub fn selftest() -> Result<u32, (u32, &'static str)> {
     };
     log_report(base, &report);
 
+    // A volume that holds a model makes this machine an inference engine (ADR-274). Asked HERE,
+    // before the suite below, because that suite reformats the volume it is given.
+    kernel_core::appliance::enter_if_model::<crate::hal::Aarch64Hal>(
+        &dev,
+        crate::uart::getc,
+        crate::uart::putc,
+        crate::heap::used_bytes,
+    );
+
     // The device's own answer about its DMA gate: the suite asserts what the DRIVER can vouch for, never a
     // default (REQ-DRV-006, ADR-043).
     let dma_gate_ok = dev.dma_gate_refuses_unregistered()

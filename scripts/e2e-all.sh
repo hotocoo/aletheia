@@ -96,7 +96,7 @@ fi
 # check [5] fails when CI runs an end-to-end gate this script does not.
 GATES="console-e2e console-fuzz-e2e console-ai-e2e console-agent-e2e crash-e2e
   tcp-e2e tls-e2e https-e2e dns-e2e browser-e2e net-fuzz-e2e
-  keyboard-e2e usbkbd-e2e vinput-e2e desktop-fuzz-e2e hda-e2e"
+  keyboard-e2e usbkbd-e2e vinput-e2e desktop-fuzz-e2e hda-e2e infer-e2e"
 declare -a gate_res=()
 for g in $GATES; do
   hr; echo "==> [6] $g"; hr

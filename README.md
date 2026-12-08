@@ -642,6 +642,17 @@ re-asked — those never reached the machine. The bounds hold whatever the model
 destructive op without `--approve` is refused with **nothing on stdout** for a driver to type, and
 stopping the machine is refused **even with** `--approve`.
 
+### 2b. Boot it as an inference engine instead
+
+Give the machine a first volume that holds a GGUF model and it starts no operating system: it
+proves its kernel invariants, loads the model, and answers prompts on the serial line
+([ADR-273](docs/adr/ADR-273-a-language-model-in-integers.md),
+[ADR-274](docs/adr/ADR-274-the-machine-as-an-inference-engine.md)). The engine is a transformer in
+integer arithmetic, so every CPU gives the same tokens; on TinyStories 260K it picks llama.cpp's
+most likely token at 3199 of 3200 positions. It is scalar and runs on the processor only: no
+vector unit, no GPU, no speed claim. The commands are in
+[docs/TRY-IT.md](docs/TRY-IT.md) section 1b; `./scripts/infer-e2e.sh` runs it on all three CPUs.
+
 ### 3. Use the hosted Core
 
 The System Core runs on the dev host behind the same Service API / IPC boundary applications use:

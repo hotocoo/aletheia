@@ -32,6 +32,7 @@ content are untrusted. Emulator evidence is not hardware evidence.
 | B-12 | Allocator → resident services | free-frame/pressure readings | allocator-owned admission boundary | advisor bypass of memory authority | memory exhaustion |
 | B-13 | Persistent bytes → state | store/capability images, journal | checksum/authentication + structural validation | forged/stale authority | oversized/corrupt-state processing |
 | B-14 | Remote page → browser stack | TLS peer's HTTP head and body, HTML markup, URLs a page offers | bounded HTTP reader (every peer-named length checked, ambiguity refused) + fail-closed renderer (list of known elements, script/style content dropped, nothing executed) + https-only navigator with operator-filled trust and block lists | markup or header confusion, script execution, a request to a host the operator did not pin, a request split by a smuggled line end | oversized page/header processing (bounded by construction: 8 KiB input, 32 headers, fixed buffers) |
+| B-15 | Model file → inference engine | every byte of the GGUF volume: counts, lengths, offsets, tensor shapes, weights, vocabulary; and, through the weights, every byte the model prints | bounded GGUF reader (every count, length and offset checked against the bytes present; 28 named refusals; unknown tensors refused) + per-row accumulator proof at load + activations clamped and counted + model output written behind a line mark with control bytes dropped; the volume is read, never written | an out-of-bounds read or an integer overflow in the kernel, a model line passing as the machine's own, an escape sequence reaching the operator's terminal | a model too large for the heap (refused by name before use), a long generation (bounded by the context) |
 
 **Rule:** a boundary is not closed merely because an upstream layer validates the same input. The
 layer owning the effect must enforce its own authority invariant.
@@ -66,6 +67,7 @@ assert unauthorized effects and state preservation separately from exhaustion be
 * B-12: `kernel-core/src/mlsched.rs`, `kernel-core/src/reclaim.rs`;
 * B-13: `kernel-core/src/persist.rs`, `kernel-core/src/capstore.rs`, `kernel-core/src/compress.rs`;
 * B-14: `kernel-core/src/http.rs`, `kernel-core/src/content.rs`, `kernel-core/src/browser.rs`, `kernel-core/src/policy.rs`, `kernel-core/tests/hostile_page.rs` (the hostile-page property campaign, ADR-161), `scripts/https-e2e.sh`, `scripts/browser-e2e.sh`.
+* B-15: `kernel-core/src/gguf.rs`, `kernel-core/src/infer.rs`, `kernel-core/src/appliance.rs`, `kernel-core/tests/infer.rs` (the hostile-model property campaign, ADR-273), `scripts/infer-e2e.sh`.
 
 `scripts/check-threat-model.sh` checks boundary-ID uniqueness, referenced source existence, and the
 required threat-class sections. It is a consistency gate, not a claim of production completeness.

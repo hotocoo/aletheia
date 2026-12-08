@@ -378,6 +378,21 @@ CONTRACT=(
   "tcpconn: a reset not at the next expected byte is challenged or dropped, never believed"
   "tcpconn: a reset before the handshake ends it only when it acknowledges our SYN"
   "tcpconn: two hundred segments in and out allocate nothing at all"
+  # The inference engine (ADR-273): a transformer in integers, a model file read as hostile.
+  "infer: exp is exact at zero, known at one and ln 2, and never rises"
+  "infer: sine and cosine are known at the corners and stay on the unit circle"
+  "infer: the integer square root is the floor over the whole range"
+  "infer: a weight is read from its bits exactly and a non-finite one is refused"
+  "infer: the reader finds the model the file describes"
+  "infer: a model cut short at any byte of its header is refused"
+  "infer: a foreign container, version, architecture or tensor is refused by name"
+  "infer: a tensor outside the file, off its alignment or over another is refused"
+  "infer: a non-finite, oversized or accumulator-overflowing weight is refused at load"
+  "infer: the tokenizer merges by score and falls back to bytes, then to unknown"
+  "infer: a token prints as text, a byte token as its byte, a control token as nothing"
+  "infer: the same prompt yields the pinned tokens, twice, on every CPU"
+  "infer: generating tokens allocates nothing"
+  "infer: the context is a hard bound and a token past it is refused by name"
 
 
 

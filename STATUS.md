@@ -33,7 +33,7 @@ interactive comparison under identical QEMU/TCG conditions; it is not a GUI poin
 physical-hardware measurement. The payload sizes were **1,822,208 B** for the Aletheia EFI and
 **13,895,207 B** for Linux kernel+initramfs. No physical overclock claim is made.
 
-**As of:** 2026-11-19, latest (v0.9.0, THE HARDENING RELEASE — ADR-264..272; before it AN APPROVAL IS A SECOND PERSON'S DECISION — ADR-272; before it ONE FRAME ALLOCATOR FOR EVERY CPU — ADR-271; before it SMMUV3 PER-STREAM WINDOWS AND ORDERED PUBLICATION — ADR-270; before it THE GPU WEDGES UNTIL RESET — ADR-269; before it HD AUDIO WEDGES UNTIL A LINK RESET — ADR-268; before it VIRTIO-NET AND VIRTIO-RNG WEDGE UNTIL RESET — ADR-267; before it A COMMAND LEFT WITH THE DEVICE WEDGES THE DRIVER — ADR-266; before it THE NETWORK STOPS BEING GUESSABLE — ADR-265; before it NVME AND AHCI COMPLETIONS WAKE THE CPU — ADR-264; before it THE AUDIT WAVE — ADR-263; before it ONE COMMAND RUNS EVERY END-TO-END GATE — ADR-262; before it BLOCK COMPLETIONS WAKE THE CPU ON EVERY CPU — ADR-260/261; before it A NATIVE SYSTEM 1, LAYA WITHOUT PYTHON, CONSOLE ACCOUNTS AND ROLES, BLOCK RUNS, OWNERSHIP, A FASTER NATIVE LAYA, AND v0.7.3 — ADR-237..251; before it DRIVERS FOR DEVICE CLASSES REAL MACHINES SHIP, AND v0.5.0 — ADR-223..228; before it A GAME, AND A CLOCK TO PACE IT — ADR-222; before it THE OPERATOR ADDS PROGRAMS TO THE BOOT — ADR-221; before it THE DESKTOP'S LOOK IS A SETTING — ADR-220; before it THE MACHINE KEEPS ITS SETTINGS — ADR-219; before it A PROGRAM DRAWS IN COLOUR — ADR-218; before it A PROGRAM FEELS THE POINTER OVER ITS WINDOW — ADR-217; before it A PROGRAM HEARS WHAT IS TYPED AT ITS WINDOW — ADR-216; before it A PROGRAM DRAWS INTO ITS OWN WINDOW — ADR-215; before it A PROGRAM'S WRITABLE MEMORY IS SEVERAL PAGES — ADR-214; before it PROGRAMS LEFT RUNNING IN THE BACKGROUND — ADR-213; before it PROGRAMS RUN TOGETHER — ADR-212; before it A PROGRAM LARGER THAN ONE PAGE — ADR-211; before it A PROGRAM HAS WRITABLE MEMORY — ADR-210; before it SYSTEM 1 V3, MEASURED AND NOT SHIPPED — ADR-209; before it THE COMPARISONS, RE-MEASURED — ADR-208; before it A PROGRAM READS THE NAMESPACE — ADR-207; before it A PROGRAM IS HANDED ITS ARGUMENTS — ADR-206; before it A PROGRAM WRITTEN IN RUST — ADR-205; before it A PROGRAM WRITES TO THE CONSOLE — ADR-204; before it A PROGRAM THAT NEVER YIELDS IS PREEMPTED — ADR-203; before it A PROGRAM CANNOT STOP THE MACHINE BY FAULTING — ADR-202; before it A PROGRAM FROM THE NAMESPACE RUNS — ADR-201; before it THE CLOCK KEEPS TIME WHILE THE MACHINE IDLES — ADR-200; before it THE SCHEDULER IS ADVISED WHILE THE MACHINE RUNS — ADR-199, see the dated section below; waves ADR-174..198 are recorded there too. Before it: THE LETHE GOVERNOR WAVES, MERGED — ADR-165..173. The resident performance
+**As of:** 2026-12-08, latest (THE MACHINE AS AN INFERENCE ENGINE — ADR-274; before it A LANGUAGE MODEL IN INTEGERS — ADR-273; before it v0.9.0, THE HARDENING RELEASE — ADR-264..272; before it AN APPROVAL IS A SECOND PERSON'S DECISION — ADR-272; before it ONE FRAME ALLOCATOR FOR EVERY CPU — ADR-271; before it SMMUV3 PER-STREAM WINDOWS AND ORDERED PUBLICATION — ADR-270; before it THE GPU WEDGES UNTIL RESET — ADR-269; before it HD AUDIO WEDGES UNTIL A LINK RESET — ADR-268; before it VIRTIO-NET AND VIRTIO-RNG WEDGE UNTIL RESET — ADR-267; before it A COMMAND LEFT WITH THE DEVICE WEDGES THE DRIVER — ADR-266; before it THE NETWORK STOPS BEING GUESSABLE — ADR-265; before it NVME AND AHCI COMPLETIONS WAKE THE CPU — ADR-264; before it THE AUDIT WAVE — ADR-263; before it ONE COMMAND RUNS EVERY END-TO-END GATE — ADR-262; before it BLOCK COMPLETIONS WAKE THE CPU ON EVERY CPU — ADR-260/261; before it A NATIVE SYSTEM 1, LAYA WITHOUT PYTHON, CONSOLE ACCOUNTS AND ROLES, BLOCK RUNS, OWNERSHIP, A FASTER NATIVE LAYA, AND v0.7.3 — ADR-237..251; before it DRIVERS FOR DEVICE CLASSES REAL MACHINES SHIP, AND v0.5.0 — ADR-223..228; before it A GAME, AND A CLOCK TO PACE IT — ADR-222; before it THE OPERATOR ADDS PROGRAMS TO THE BOOT — ADR-221; before it THE DESKTOP'S LOOK IS A SETTING — ADR-220; before it THE MACHINE KEEPS ITS SETTINGS — ADR-219; before it A PROGRAM DRAWS IN COLOUR — ADR-218; before it A PROGRAM FEELS THE POINTER OVER ITS WINDOW — ADR-217; before it A PROGRAM HEARS WHAT IS TYPED AT ITS WINDOW — ADR-216; before it A PROGRAM DRAWS INTO ITS OWN WINDOW — ADR-215; before it A PROGRAM'S WRITABLE MEMORY IS SEVERAL PAGES — ADR-214; before it PROGRAMS LEFT RUNNING IN THE BACKGROUND — ADR-213; before it PROGRAMS RUN TOGETHER — ADR-212; before it A PROGRAM LARGER THAN ONE PAGE — ADR-211; before it A PROGRAM HAS WRITABLE MEMORY — ADR-210; before it SYSTEM 1 V3, MEASURED AND NOT SHIPPED — ADR-209; before it THE COMPARISONS, RE-MEASURED — ADR-208; before it A PROGRAM READS THE NAMESPACE — ADR-207; before it A PROGRAM IS HANDED ITS ARGUMENTS — ADR-206; before it A PROGRAM WRITTEN IN RUST — ADR-205; before it A PROGRAM WRITES TO THE CONSOLE — ADR-204; before it A PROGRAM THAT NEVER YIELDS IS PREEMPTED — ADR-203; before it A PROGRAM CANNOT STOP THE MACHINE BY FAULTING — ADR-202; before it A PROGRAM FROM THE NAMESPACE RUNS — ADR-201; before it THE CLOCK KEEPS TIME WHILE THE MACHINE IDLES — ADR-200; before it THE SCHEDULER IS ADVISED WHILE THE MACHINE RUNS — ADR-199, see the dated section below; waves ADR-174..198 are recorded there too. Before it: THE LETHE GOVERNOR WAVES, MERGED — ADR-165..173. The resident performance
 advisor (`lethe=12`) and the resident governor on real timer interrupts (`lethed=15`) boot on all three CPUs, 4-7 ms each,
 with a live census gated on every target; conformance 383 -> **397**; attack surface measured against Linux and the boot
 gap attributed, each its own CI job. Before it: THE BROWSER WINDOW'S OWN KEYS — ADR-164. While the browser window holds focus,
@@ -1270,6 +1270,37 @@ scripts/vm-e2e-vbox.sh (VirtualBox, the second-hypervisor rung), and scripts/des
 - Current live x86 evidence includes **14/14 VT-d, 39/39 ring-3, 72/72 VM, 23/23 SMP, 10/10 live input-hardware** invariants. `kernel-core` host verification remains **133 unit + 7 bench + all integration suites passed**.
 - Fresh same-host/same-QEMU comparative measurement (`BOOT_SAMPLES=3`, `WORKLOAD_OPS=12`) passed: Aletheia median boot **8,193 ms** vs Linux **4,149 ms**, idle host CPU **5.3%** vs **1.1%**, typed echo **7 ms/op** vs **39 ms/op**. The boot-path asymmetry and TCG variability remain documented; no overall speed winner is claimed.
 - QEMU still reports no architectural HWP actuator. Physical unlocked-ratio/voltage overclocking remains hardware-qualified work only; no unsafe or synthetic OC claim was introduced.
+
+### 2026-12-08 — the machine as an inference engine (ADR-274)
+
+- A first volume that starts with the GGUF magic makes the machine an inference engine for that
+  model: the kernel proves its invariants, loads the model and serves prompts on the serial line.
+  No block suite, file system, console, desktop or network is started. The volume is the selector,
+  so no firmware variable is involved. A refused model stops the machine by name; the volume is
+  never written. Model output is written behind `| ` with control bytes dropped, so it cannot pass
+  as a machine line.
+- `scripts/infer-e2e.sh` (new CI job, and in `scripts/e2e-all.sh`) PASS on aarch64, RISC-V and
+  x86-64 with TinyStories 260K: each CPU's answer carries the digest the host computes, `0 B
+  allocated`, `0 clamps`. 507 tokens took 1013 ms on aarch64, 818 ms on RISC-V and 588 ms on x86-64
+  under QEMU TCG (an emulator's numbers on a host whose load was not controlled: a second run
+  measured 1334, 1302 and 1607 ms). The model loads in 9 to 10 ms.
+- Not delivered: a GPU path (no GPU compute device any gate can exercise), any speed claim against
+  llama.cpp, AHCI/NVMe model volumes (so no VMware, VirtualBox or bare-metal run), serving over the
+  network, models larger than the 16 MiB heap allows.
+
+### 2026-12-08 — a language model in integers (ADR-273)
+
+- `kernel-core` gains `fixmath` (fixed-point `exp`, sine, cosine, square root), `gguf` (a bounded
+  reader for llama.cpp's container, 28 named refusals) and `infer` (a llama-architecture
+  transformer with the SentencePiece tokenizer and greedy decoding). No floating point: weights
+  are converted in place to Q20 with a per-row proof that no accumulator can overflow.
+- Against llama.cpp 0.8.0 on TinyStories 260K (`docs/evidence/infer001/`): 22 of 22 tokenizations
+  identical, 3199 of 3200 most-likely tokens agree (the one miss is where llama.cpp's own top two
+  logits are 0.001 apart), 15 of 16 200-token continuations byte-identical, 0 activations clamped,
+  0 bytes allocated per generation.
+- Family `infer=14` on all three CPUs on a fixture the suite builds, with one pinned token digest
+  for every CPU; conformance 422 -> 436. A generated hostile-model campaign runs under
+  `scripts/property-campaign.sh`.
 
 ### 2026-11-19 — v0.9.0 (ADR-264..272)
 

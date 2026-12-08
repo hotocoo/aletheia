@@ -1,0 +1,470 @@
+//! Host proofs for the inference engine (ADR-273): the fixed-point functions against the
+//! host's floating point, the GGUF reader against hostile files, and the engine against what
+//! llama.cpp answers for a real model (`docs/evidence/infer001/`).
+
+use kernel_core::appliance::{self, Input, Machine, PROMPT};
+use kernel_core::crypto::sha256;
+use kernel_core::fixmath::{
+    exp_neg_q30, f32_bits_to_fixed, fixed_to_f32_bits, isqrt_u64, sin_cos_q30, ONE_Q30,
+};
+use kernel_core::gguf::{self, ModelRefusal};
+use kernel_core::infer::{Engine, Stop, PROMPT_CAP, W_FRAC};
+use kernel_core::infersuite::{build_model, infer_suite, N_CTX, SEED};
+use kernel_core::storage::{BlockDevice, MemBlockDevice, BLOCK_SIZE};
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+
+/// Counts every byte this thread ever asks the allocator for. Gross, not net: a buffer that is
+/// allocated and freed inside one token still counts, because on a kernel heap it still costs.
+struct Counting;
+
+thread_local! {
+    static ALLOCATED: Cell<usize> = const { Cell::new(0) };
+}
+
+// SAFETY: every call is forwarded unchanged to the system allocator; the counter is a
+// thread-local `Cell` with a const initialiser, so touching it allocates nothing.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let _ = ALLOCATED.try_with(|a| a.set(a.get() + layout.size()));
+        // SAFETY: the caller's contract is the system allocator's.
+        unsafe { System.alloc(layout) }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: `ptr` came from `System.alloc` with this layout.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static COUNTING: Counting = Counting;
+
+fn allocated() -> usize {
+    ALLOCATED.with(|a| a.get())
+}
+
+/// The real model the engine is compared on: karpathy's TinyStories 260K, as GGUF
+/// (`third_party/stories260K.pin`).
+const MODEL: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/models/stories260K.gguf");
+const MODEL_SHA256: &str = "270cba1bd5109f42d03350f60406024560464db173c0e387d91f0426d3bd256d";
+/// What llama.cpp answered (`docs/evidence/infer001/make_reference.py`).
+const REFERENCE: &str = include_str!("../../docs/evidence/infer001/reference.txt");
+/// Context the comparison runs with: room for the longest reference line.
+const CTX: usize = 512;
+/// Generated positions at which the engine's most likely token is llama.cpp's, of all of them.
+const TOP1_AGREEMENT: (usize, usize) = (3199, 3200);
+/// Prompts whose whole continuation is byte-identical to llama.cpp's, of all of them. One
+/// near-tie sends the two down different stories for good, so this is the stricter count.
+const IDENTICAL_CONTINUATIONS: (usize, usize) = (15, 16);
+/// The gap between llama.cpp's two highest logits, in thousandths, below which the engine
+/// choosing the other one is not a disagreement about the model.
+const NEAR_TIE_MILLI: u32 = 5;
+
+fn hex(s: &str) -> Vec<u8> {
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+fn ids(s: &str) -> Vec<u32> {
+    s.split(',').map(|t| t.parse().unwrap()).collect()
+}
+
+fn engine() -> Engine {
+    Engine::load(std::fs::read(MODEL).unwrap(), CTX).unwrap()
+}
+
+fn reference(kind: &str) -> Vec<Vec<&'static str>> {
+    REFERENCE
+        .lines()
+        .filter(|l| l.starts_with(kind))
+        .map(|l| l.split(' ').skip(1).collect())
+        .collect()
+}
+
+#[test]
+fn the_model_is_the_pinned_one() {
+    let digest = sha256(&std::fs::read(MODEL).unwrap());
+    assert_eq!(hex(MODEL_SHA256), digest);
+    assert!(REFERENCE.contains(MODEL_SHA256));
+}
+
+#[test]
+fn every_reference_prompt_tokenizes_as_llama_cpp_does() {
+    let mut e = engine();
+    let lines = reference("tok");
+    assert!(!lines.is_empty());
+    for line in lines {
+        let prompt = hex(line[0]);
+        assert_eq!(
+            e.encode(&prompt).unwrap(),
+            ids(line[1]),
+            "prompt {:?}",
+            String::from_utf8_lossy(&prompt)
+        );
+    }
+}
+
+#[test]
+fn greedy_generation_agrees_with_llama_cpp() {
+    let mut e = engine();
+    let lines = reference("gen");
+    assert!(!lines.is_empty());
+    let (mut agree, mut total, mut identical) = (0usize, 0usize, 0usize);
+    for line in &lines {
+        let (prompt, text, want, margins) =
+            (hex(line[0]), hex(line[1]), ids(line[2]), ids(line[3]));
+        let prompt_tokens = e.encode(&prompt).unwrap().len();
+        assert_eq!(e.encode(&prompt).unwrap(), &want[..prompt_tokens]);
+
+        // Teacher-forced: the engine is shown llama.cpp's own sequence and asked, at every
+        // generated position, which token comes next.
+        e.reset();
+        for (i, &id) in want[..want.len() - 1].iter().enumerate() {
+            e.advance(id).unwrap();
+            if i + 1 >= prompt_tokens {
+                total += 1;
+                let got = e.argmax();
+                if got != want[i + 1] {
+                    // A disagreement is only acceptable where llama.cpp itself could not
+                    // tell the two tokens apart.
+                    let margin = margins[i + 1 - prompt_tokens];
+                    assert!(
+                        margin <= NEAR_TIE_MILLI,
+                        "{:?} position {}: engine {got}, llama.cpp {} by {margin} thousandths",
+                        String::from_utf8_lossy(&prompt),
+                        i + 1,
+                        want[i + 1]
+                    );
+                }
+                agree += (got == want[i + 1]) as usize;
+            }
+        }
+
+        // Free-running: the engine continues the prompt on its own.
+        let mut out = Vec::new();
+        let done = e
+            .generate(&prompt, want.len() - prompt_tokens, |b| {
+                out.extend_from_slice(b)
+            })
+            .unwrap();
+        assert_eq!(done.stop, Stop::Limit);
+        identical += (out == text) as usize;
+    }
+    println!(
+        "top-1 agreement {agree}/{total}, identical continuations {identical}/{}, clamps {}",
+        lines.len(),
+        e.saturations
+    );
+    // Integer arithmetic has one answer, so these are exact on every host.
+    assert_eq!((agree, total), TOP1_AGREEMENT);
+    assert_eq!((identical, lines.len()), IDENTICAL_CONTINUATIONS);
+    assert_eq!(e.saturations, 0);
+}
+
+#[test]
+fn generating_on_the_real_model_allocates_nothing() {
+    let mut e = engine();
+    let before = allocated();
+    let done = e.generate(b"Once upon a time", 64, |_| {}).unwrap();
+    assert_eq!(allocated() - before, 0, "{done:?}");
+}
+
+#[test]
+fn the_boot_suite_passes_on_the_host_too() {
+    let mut names = Vec::new();
+    let n = infer_suite(&mut allocated, |_, passed, name| {
+        assert!(passed, "inference invariant failed on the host: {name}");
+        names.push(name);
+    })
+    .expect("the inference suite holds on the host");
+    assert_eq!(n as usize, names.len());
+}
+
+#[test]
+fn exp_matches_the_host_floating_point() {
+    for i in 0..=22_000 {
+        let x = i as f64 / 1000.0;
+        let got = exp_neg_q30((x * ONE_Q30 as f64) as i64) as f64 / ONE_Q30 as f64;
+        assert!((got - (-x).exp()).abs() < 2e-8, "exp(-{x}) = {got}");
+    }
+}
+
+#[test]
+fn sine_and_cosine_match_the_host_floating_point() {
+    // Out to the angle the last position of a 4096-token context turns through.
+    for i in 0..=40_960 {
+        let a = i as f64 / 10.0;
+        let (s, c) = sin_cos_q30((a * ONE_Q30 as f64) as i64);
+        let (s, c) = (s as f64 / ONE_Q30 as f64, c as f64 / ONE_Q30 as f64);
+        // 2 pi is held to 30 fractional bits, so the error grows with the turns taken.
+        let tolerance = 2e-8 + a * 1e-9;
+        assert!((s - a.sin()).abs() < tolerance, "sin({a}) = {s}");
+        assert!((c - a.cos()).abs() < tolerance, "cos({a}) = {c}");
+    }
+}
+
+#[test]
+fn the_integer_square_root_is_the_floor() {
+    let mut v = 0u64;
+    for i in 0..200_000u64 {
+        let r = isqrt_u64(v) as u128;
+        assert!(
+            r * r <= v as u128 && (r + 1) * (r + 1) > v as u128,
+            "isqrt({v})"
+        );
+        v = v
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(i | 1);
+    }
+}
+
+#[test]
+fn weights_convert_as_the_host_floating_point_reads_them() {
+    let mut bits = 1u32;
+    for _ in 0..200_000 {
+        bits = bits.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let f = f32::from_bits(bits);
+        let got = f32_bits_to_fixed(bits, W_FRAC);
+        if !f.is_finite() {
+            assert_eq!(got, None);
+            continue;
+        }
+        let want = (f as f64 * (1u64 << W_FRAC) as f64).round();
+        if want.abs() < 1e18 {
+            assert_eq!(got, Some(want as i64), "{f}");
+        }
+    }
+    for v in [-8_388_607, -1025, -1, 1, 3, 1024, 8_388_607] {
+        assert_eq!(f32::from_bits(fixed_to_f32_bits(v, 10)), v as f32 / 1024.0);
+    }
+}
+
+/// Small deterministic generator (splitmix64), the shape the other campaigns use.
+struct Gen(u64);
+
+impl Gen {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+    fn below(&mut self, n: usize) -> usize {
+        self.next() as usize % n
+    }
+}
+
+/// A hostile model file is refused or run, never trusted: thousands of fixtures with bytes
+/// overwritten and tails cut off go through the reader, the loader and a generation, and none
+/// may panic, read out of bounds or overflow (the test profile checks arithmetic).
+#[test]
+fn a_hostile_model_file_never_panics_the_engine() {
+    let seed = std::env::var("ALETHEIA_PROPERTY_SEED")
+        .ok()
+        .and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok())
+        .unwrap_or(0xA1E7_0210_5EED);
+    let cases = std::env::var("ALETHEIA_PROPERTY_CASES")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(32)
+        * 64;
+    let model = build_model(SEED);
+    let header = gguf::parse(&model).unwrap().token_embd.off;
+    let mut g = Gen(seed);
+    let (mut refused, mut ran) = (0usize, 0usize);
+    for case in 0..cases {
+        // Mostly the header, where every length and offset lives; sometimes the weights.
+        let edits: Vec<(usize, u8)> = (0..1 + g.below(4))
+            .map(|_| {
+                let span = if g.below(8) == 0 { model.len() } else { header };
+                (g.below(span), g.next() as u8)
+            })
+            .collect();
+        let cut = if g.below(6) == 0 {
+            g.below(model.len())
+        } else {
+            model.len()
+        };
+        let mut hostile = model[..cut].to_vec();
+        for &(at, byte) in &edits {
+            if at < hostile.len() {
+                hostile[at] = byte;
+            }
+        }
+        let outcome = catch_unwind(AssertUnwindSafe(|| match Engine::load(hostile, N_CTX) {
+            Ok(mut e) => {
+                let _ = e.generate(b"ab cd z?", N_CTX, |_| {});
+                let _ = e.encode(&[0xff; PROMPT_CAP]);
+                true
+            }
+            Err(_) => false,
+        }));
+        match outcome {
+            Ok(true) => ran += 1,
+            Ok(false) => refused += 1,
+            Err(payload) => {
+                eprintln!(
+                    "PROPERTY FAILURE campaign=infer seed=0x{seed:016x} case={case} cut={cut} edits={edits:?}"
+                );
+                std::panic::resume_unwind(payload);
+            }
+        }
+    }
+    println!("hostile models: {refused} refused, {ran} ran");
+    assert!(refused > 0 && ran > 0);
+}
+
+#[test]
+fn a_model_that_is_not_a_model_is_refused_by_name() {
+    assert_eq!(gguf::parse(b"").err(), Some(ModelRefusal::Magic));
+    assert_eq!(gguf::parse(b"GGU").err(), Some(ModelRefusal::Magic));
+    assert_eq!(gguf::parse(&[0u8; 4096]).err(), Some(ModelRefusal::Magic));
+    assert_eq!(gguf::parse(b"GGUF").err(), Some(ModelRefusal::Truncated));
+}
+
+/// The prompt the live gate types on every CPU's serial line, and the digest of the tokens
+/// the answer holds when it runs to the end of a 512-token context. `scripts/infer-e2e.sh`
+/// reads both from here, so the three CPUs are held to the value this host computes.
+const SERIAL_PROMPT: &str = "Once upon a time";
+const SERIAL_DIGEST: &str = "fa0cfed627cbd935f7c2c9287933e63558a7909bfd2f2d5b801326be4e086a3e";
+
+/// Bytes reserved for a scripted session's transcript.
+const TRANSCRIPT_CAP: usize = 1 << 16;
+
+/// A serial line with a script on it, a clock that ticks once a millisecond per reading, and
+/// this thread's allocation counter for a heap.
+struct Scripted {
+    script: Vec<u8>,
+    typed: usize,
+    out: Vec<u8>,
+    clock: u64,
+}
+
+impl Scripted {
+    fn new(script: &[u8]) -> Self {
+        Scripted {
+            script: script.to_vec(),
+            typed: 0,
+            // Room for the whole transcript up front: a transcript that grew would be counted
+            // as the engine's allocation.
+            out: Vec::with_capacity(TRANSCRIPT_CAP),
+            clock: 0,
+        }
+    }
+    fn transcript(&self) -> String {
+        String::from_utf8_lossy(&self.out).into_owned()
+    }
+}
+
+impl Machine for Scripted {
+    fn input(&mut self) -> Input {
+        let byte = self.script.get(self.typed).copied();
+        self.typed += 1;
+        byte.map_or(Input::Closed, Input::Byte)
+    }
+    fn output(&mut self, bytes: &[u8]) {
+        self.out.extend_from_slice(bytes);
+    }
+    fn now_ns(&mut self) -> u64 {
+        self.clock += 1_000_000;
+        self.clock
+    }
+    fn used_bytes(&mut self) -> usize {
+        assert!(self.out.len() < TRANSCRIPT_CAP);
+        allocated()
+    }
+}
+
+fn volume(model: &[u8]) -> MemBlockDevice {
+    let mut dev = MemBlockDevice::new(model.len().div_ceil(BLOCK_SIZE));
+    for (i, chunk) in model.chunks(BLOCK_SIZE).enumerate() {
+        let mut block = [0u8; BLOCK_SIZE];
+        block[..chunk.len()].copy_from_slice(chunk);
+        dev.poke(i, block);
+    }
+    dev
+}
+
+fn hex_of(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[test]
+fn a_model_volume_is_recognised_and_a_blank_one_is_not() {
+    assert!(appliance::volume_is_model(&volume(
+        &std::fs::read(MODEL).unwrap()
+    )));
+    assert!(!appliance::volume_is_model(&MemBlockDevice::new(4)));
+    assert!(!appliance::volume_is_model(&MemBlockDevice::new(0)));
+}
+
+#[test]
+fn the_machine_answers_a_prompt_over_its_serial_line() {
+    let dev = volume(&std::fs::read(MODEL).unwrap());
+    let before = dev.snapshot();
+    // A typo rubbed out, a blank line, the prompt, then a line longer than the engine reads.
+    let mut script = b"\r\nOnce upon a tim\x7fme\r\n".to_vec();
+    script.extend_from_slice(&[b'x'; PROMPT_CAP + 1]);
+    script.push(b'\n');
+    let mut m = Scripted::new(&script);
+    assert_eq!(appliance::run(&dev, &mut m), Ok(()));
+    let t = m.transcript();
+
+    let want = engine()
+        .generate(SERIAL_PROMPT.as_bytes(), usize::MAX, |_| {})
+        .unwrap();
+    assert_eq!(hex_of(&want.digest), SERIAL_DIGEST);
+    assert_eq!(want.stop, Stop::ContextFull);
+    assert!(t.contains("[infer] MODEL VOLUME: 290 blocks"), "{t}");
+    assert!(
+        t.contains("[infer] model: llama, 5 layers x 64 wide, 8 heads (4 key/value), vocabulary 512, context 512 of 2048"),
+        "{t}"
+    );
+    assert!(t.contains("[infer] READY\ninfer> "), "{t}");
+    assert!(
+        t.contains("\n| , there was a little girl named Lily."),
+        "{t}"
+    );
+    assert!(
+        t.contains(&format!(
+            "[infer] {} prompt + {} new tokens, stop ContextFull, ",
+            want.prompt_tokens, want.new_tokens
+        )),
+        "{t}"
+    );
+    assert!(t.contains(" 0 B allocated, 0 clamps, digest "), "{t}");
+    assert!(t.contains(&hex_of(&want.digest)), "{t}");
+    assert!(t.contains("[infer] refused: PromptTooLong"), "{t}");
+    assert!(t.ends_with(std::str::from_utf8(PROMPT).unwrap()), "{t}");
+    // Every line is the machine's, the operator's echo, or the model's behind its mark.
+    for line in t.lines() {
+        assert!(
+            line.starts_with("[infer] ") || line.starts_with("infer> ") || line.starts_with("| "),
+            "unattributed line {line:?}"
+        );
+    }
+    // The mode reads its volume and never writes it.
+    assert!(dev.snapshot() == before);
+}
+
+#[test]
+fn a_refused_model_stops_the_machine_and_leaves_the_volume_alone() {
+    let mut model = std::fs::read(MODEL).unwrap();
+    model[4] = 9; // a container version nobody speaks
+    let dev = volume(&model);
+    let before = dev.snapshot();
+    let mut m = Scripted::new(b"Once upon a time\n");
+    assert_eq!(appliance::run(&dev, &mut m), Err(ModelRefusal::Version));
+    let t = m.transcript();
+    assert!(
+        t.contains("[infer] MODEL REFUSED: Version - the volume is untouched"),
+        "{t}"
+    );
+    assert!(!t.contains("READY") && !t.contains("infer> "), "{t}");
+    assert!(dev.snapshot() == before);
+    assert!(dev.num_blocks() > 0);
+}

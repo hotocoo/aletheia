@@ -1307,6 +1307,31 @@ pub extern "C" fn kmain() -> ! {
     }
 
     kprintln!("");
+    kprintln!("--- inference engine selftests (a transformer in integers, a model file read as hostile) ---");
+    match kernel_core::infersuite::infer_suite(
+        &mut || crate::heap::used_bytes(),
+        |n, passed, name| {
+            if passed {
+                kprintln!("  [pass {:>2}] {}", n, name);
+            } else {
+                kprintln!("  [FAIL {:>2}] {}", n, name);
+            }
+        },
+    ) {
+        Ok(n) => {
+            kprintln!("[infer] ALL {} INFERENCE-ENGINE INVARIANTS HOLD", n);
+            kprintln!(
+                "[boot] infer suite: {} ms",
+                kernel_core::boottime::lap::<ActiveHal>("infer")
+            );
+        }
+        Err((idx, name)) => {
+            kprintln!("[infer] FAILED at inference invariant {}: {}", idx, name);
+            ActiveHal::exit(1210 + idx as i32);
+        }
+    }
+
+    kprintln!("");
     kprintln!(
         "--- tcp pump selftests (where a connection meets a link: bounded, never overflowing) ---"
     );

@@ -1283,6 +1283,16 @@ fn kmain(memory_map: &MemoryMapOwned) -> ! {
     // enabled WHILE GSTS.TES=1 mis-resolve their cached ring mappings - ADR-073 documents the
     // evidence. Bringing devices up quiet is the order firmware and OSes use anyway.)
     let mut blk_scratch = virtio::open_block(0);
+    // A volume that holds a model makes this machine an inference engine (ADR-274). Asked HERE,
+    // before the block suite below, because that suite reformats the volume it is given.
+    if let Some(dev) = blk_scratch.as_ref() {
+        kernel_core::appliance::enter_if_model::<ActiveHal>(
+            dev,
+            serial::getc,
+            serial::putc,
+            heap::used_bytes,
+        );
+    }
     let mut blk_persist = virtio::open_block(1);
     let mut net_dev = virtio::network_device();
     let mut gpu_dev = virtio::graphics_device();
@@ -1841,6 +1851,31 @@ fn kmain(memory_map: &MemoryMapOwned) -> ! {
                 name
             );
             ActiveHal::exit(740 + idx as i32);
+        }
+    }
+
+    kprintln!("");
+    kprintln!("--- inference engine selftests (a transformer in integers, a model file read as hostile) ---");
+    match kernel_core::infersuite::infer_suite(
+        &mut || crate::heap::used_bytes(),
+        |n, passed, name| {
+            if passed {
+                kprintln!("  [pass {:>2}] {}", n, name);
+            } else {
+                kprintln!("  [FAIL {:>2}] {}", n, name);
+            }
+        },
+    ) {
+        Ok(n) => {
+            kprintln!("[infer] ALL {} INFERENCE-ENGINE INVARIANTS HOLD", n);
+            kprintln!(
+                "[boot] infer suite: {} ms",
+                kernel_core::boottime::lap::<ActiveHal>("infer")
+            );
+        }
+        Err((idx, name)) => {
+            kprintln!("[infer] FAILED at inference invariant {}: {}", idx, name);
+            ActiveHal::exit(1210 + idx as i32);
         }
     }
 

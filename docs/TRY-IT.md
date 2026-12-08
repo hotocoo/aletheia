@@ -76,6 +76,34 @@ that file for an empty namespace. **`Ctrl-A X` quits QEMU.**
 
 Try all three CPU targets. It is the same `kernel-core` dispatcher on each.
 
+## 1b. Boot it as an inference engine instead
+
+Give the machine a first volume that holds a GGUF model and it does not start an operating system
+at all: it proves its kernel invariants, loads the model, and serves prompts on the serial line
+(ADR-273, ADR-274). The tree carries a small real model (TinyStories 260K, MIT).
+
+```bash
+dd if=kernel-core/models/stories260K.gguf of=/tmp/model.img bs=4096 conv=sync
+(cd kernel && cargo build --release)
+qemu-system-aarch64 -machine virt,gic-version=2 -cpu cortex-a72 -m 128M -nographic \
+  -semihosting-config enable=on,target=native \
+  -kernel kernel/target/aarch64-unknown-none-softfloat/release/aletheia-kernel \
+  -global virtio-mmio.force-legacy=false \
+  -drive if=none,format=raw,file=/tmp/model.img,id=blk0 -device virtio-blk-device,drive=blk0
+```
+
+```
+[infer] READY
+infer> Once upon a time
+| , there was a little girl named Lily. She loved to play outside in the park. ...
+[infer] 5 prompt + 507 new tokens, stop ContextFull, ... 0 B allocated, 0 clamps, digest fa0cfed6...
+```
+
+Lines behind `| ` are the model's; lines starting `[infer]` are the machine's. The digest is the same
+on all three CPUs and on the host. `./scripts/infer-e2e.sh` runs this on aarch64, RISC-V and x86-64
+and checks it. What it is not: fast (scalar integers, no vector unit, no GPU), or general (F32
+`llama`-architecture files that fit a 16 MiB heap; anything else is refused by name).
+
 ---
 
 ## 2. Let the model drive the console
@@ -186,8 +214,9 @@ that a user-mode process cannot talk its way past, an interactive console with p
 across a power cycle, and a resident model that reaches that console through the same validation an
 operator's keystrokes go through.
 
-**Not real yet.** No inference engine in kernel space — `kernel-core` is `no_std` with no network,
-the model runs on the host, and what crosses into the guest is a line of ASCII. No package manager,
+**Not real yet.** The console's own model still runs on the host, and what crosses into the guest
+is a line of ASCII; the inference engine in kernel space (section 1b) is a separate boot mode that
+runs small F32 models on the processor in scalar integer arithmetic. No package manager,
 no graphics, no general hardware support, one flat namespace on one block device. Approval is a CLI
 flag rather than the Core's human-in-the-loop surface (**ALET-P2-046**, open).
 
