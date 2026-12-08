@@ -793,7 +793,7 @@
       "license": "MIT OR Apache-2.0",
       "name": "serde_json",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "version": "1.0.151"
+      "version": "1.0.157"
     },
     {
       "license": "MIT OR Apache-2.0",
