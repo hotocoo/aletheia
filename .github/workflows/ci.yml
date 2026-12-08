@@ -200,6 +200,9 @@ jobs:
       # a real model, a scripted operator types a prompt, and the answer must carry the digest the
       # host computes for the same prompt, with nothing allocated while it was generated. Then a
       # volume whose model must be refused: the machine stops by name and the volume is unchanged.
+      # The network door (ADR-277): a model that asks is served to a client on this runner with
+      # the same digest and none of the peer's text on the serial line; a model that does not ask,
+      # a key that is not a port, and a machine with no network device each open nothing.
       - name: Serve a real model from three CPUs
         run: ./scripts/infer-e2e.sh
 

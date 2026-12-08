@@ -1291,6 +1291,7 @@ fn kmain(memory_map: &MemoryMapOwned) -> ! {
             serial::getc,
             serial::putc,
             heap::used_bytes,
+            &mut crate::netstatic::ModelDoor,
         );
     }
     let mut blk_persist = virtio::open_block(1);

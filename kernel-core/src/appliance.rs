@@ -14,14 +14,21 @@
 //! The serial line carries two voices, and they cannot be confused: every line of MODEL
 //! output is written behind [`MODEL_LINE`], and control bytes the model emits are dropped, so
 //! a line that starts with `[infer]` is always the machine's own.
+//!
+//! The network (ADR-277). The mode opens a TCP port only when the MODEL asks for one, in a
+//! metadata key ([`gguf::SERVE_PORT_KEY`]); a network device being present is not consent. A
+//! peer sends one line, the prompt, and is sent the answer in the same two voices; nothing a
+//! peer sends is ever printed on the serial line, which reports its address and the cost.
 
 use core::fmt::{self, Write};
 
 use alloc::vec::Vec;
 
-use crate::gguf::{self, ModelRefusal, MAGIC};
-use crate::infer::{Engine, InferRefusal, PROMPT_CAP};
+use crate::gguf::{self, ModelRefusal, ServeKey, MAGIC};
+use crate::infer::{Engine, Generated, InferRefusal, PROMPT_CAP};
 use crate::storage::{BlockDevice, BLOCK_SIZE};
+use crate::tcpconn::{Connection, TcpState};
+use crate::tcpnet::{Answer, LinkError, ServePlan, ServerLink};
 use crate::Hal;
 
 /// Largest context the mode allocates a key/value cache for. A model with a longer one runs
@@ -141,15 +148,15 @@ struct ModelVoice {
 }
 
 impl ModelVoice {
-    fn say(&mut self, m: &mut impl Machine, bytes: &[u8]) {
+    fn say(&mut self, sink: &mut dyn FnMut(&[u8]), bytes: &[u8]) {
         for &b in bytes {
             if (b < FIRST_PRINTABLE && b != b'\n' && b != b'\t') || b == DELETE {
                 continue;
             }
             if self.at_line_start {
-                m.output(MODEL_LINE);
+                sink(MODEL_LINE);
             }
-            m.output(&[b]);
+            sink(&[b]);
             self.at_line_start = b == b'\n';
         }
     }
@@ -159,47 +166,389 @@ fn refuse(m: &mut impl Machine, refusal: InferRefusal) {
     let _ = writeln!(Out(m), "[infer] refused: {}", refusal.name());
 }
 
-/// Answer one prompt and report what it cost.
+/// Generate the answer to `prompt` into `sink` in the model's voice, ending on a line end.
+fn speak(
+    engine: &mut Engine,
+    prompt: &[u8],
+    sink: &mut dyn FnMut(&[u8]),
+) -> Result<Generated, InferRefusal> {
+    let mut voice = ModelVoice {
+        at_line_start: true,
+    };
+    let result = engine.generate(prompt, usize::MAX, |bytes| voice.say(sink, bytes));
+    if !voice.at_line_start {
+        sink(b"\n");
+    }
+    result
+}
+
+/// What an answer cost, as the machine reports it: tokens, why it stopped, and the digest.
+struct Cost<'a>(&'a Generated);
+
+impl fmt::Display for Cost<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} prompt + {} new tokens, stop {}",
+            self.0.prompt_tokens,
+            self.0.new_tokens,
+            self.0.stop.name()
+        )
+    }
+}
+
+struct Digest<'a>(&'a [u8; 32]);
+
+impl fmt::Display for Digest<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.iter().try_for_each(|byte| write!(f, "{byte:02x}"))
+    }
+}
+
+/// Answer one prompt on the serial line and report what it cost.
 fn answer(engine: &mut Engine, m: &mut impl Machine, prompt: &[u8]) {
     let clamps = engine.saturations;
     let heap = m.used_bytes();
     let started = m.now_ns();
-    let mut voice = ModelVoice {
-        at_line_start: true,
-    };
-    let result = engine.generate(prompt, usize::MAX, |bytes| voice.say(m, bytes));
+    let result = speak(engine, prompt, &mut |bytes| m.output(bytes));
     let ms = (m.now_ns().saturating_sub(started) / NS_PER_MS).max(1);
-    if !voice.at_line_start {
-        m.output(b"\n");
-    }
     match result {
         Err(refusal) => refuse(m, refusal),
         Ok(done) => {
             let allocated = m.used_bytes().saturating_sub(heap);
             let clamps = engine.saturations - clamps;
-            let mut out = Out(m);
-            let _ = write!(
-                out,
-                "[infer] {} prompt + {} new tokens, stop {}, {} ms, {} tokens/s, {} B allocated, {} clamps, digest ",
-                done.prompt_tokens,
-                done.new_tokens,
-                done.stop.name(),
+            let _ = writeln!(
+                Out(m),
+                "[infer] {}, {} ms, {} tokens/s, {} B allocated, {} clamps, digest {}",
+                Cost(&done),
                 ms,
                 done.new_tokens as u64 * MS_PER_S / ms,
                 allocated,
                 clamps,
+                Digest(&done.digest),
             );
-            for byte in done.digest {
-                let _ = write!(out, "{byte:02x}");
+        }
+    }
+}
+
+/// The mode's door to the network (ADR-277), as the machine provides it. Asked for only when
+/// the model itself asks to be served: a machine with a network device and a model that does
+/// not ask opens nothing and brings nothing up.
+pub trait Door {
+    /// Bring the network device up and hand back a link a listener can use. The link outlives
+    /// the mode, which never returns.
+    fn open(&mut self) -> Result<&'static dyn ServerLink, &'static str>;
+    /// The initial sequence number for one peer (RFC 6528), from the machine's network secret.
+    fn iss(&mut self, local: [u8; 4], port: u16, peer: [u8; 4], peer_port: u16) -> u32;
+    /// Where that secret came from, in words.
+    fn seed(&mut self) -> &'static str;
+}
+
+/// A machine with no network.
+pub struct NoDoor;
+
+impl Door for NoDoor {
+    fn open(&mut self) -> Result<&'static dyn ServerLink, &'static str> {
+        Err("this machine has no network device")
+    }
+    fn iss(&mut self, _: [u8; 4], _: u16, _: [u8; 4], _: u16) -> u32 {
+        0
+    }
+    fn seed(&mut self) -> &'static str {
+        "nothing"
+    }
+}
+
+/// Room for one answer sent to a network peer: the model's text and the machine's last line.
+pub const NET_REPLY_CAP: usize = 8192;
+/// Of that, what is kept back for the machine's last line, so text can never crowd it out.
+const NET_STATUS_ROOM: usize = 256;
+/// A request is a prompt and its line end; one byte more is a prompt too long.
+const NET_REQUEST_CAP: usize = PROMPT_CAP + 2;
+/// How long a peer that completed the handshake has to send its prompt, and again to take its
+/// answer, in seconds.
+const NET_PEER_SECONDS: u64 = 30;
+/// Device polls one look at the network takes while the serial line is idle. Small, so a
+/// line typed meanwhile is not lost to the serial port's sixteen-byte buffer.
+const NET_LOOK_SPINS: u64 = 64;
+const NS_PER_S: u64 = 1_000_000_000;
+
+/// The mode's listener and everything it needs, reserved once.
+struct NetServer {
+    link: &'static dyn ServerLink,
+    conn: Connection,
+    request: [u8; NET_REQUEST_CAP],
+    reply: Vec<u8>,
+}
+
+/// A bounded writer over a reply buffer: what does not fit is counted, never written.
+struct Reply<'a> {
+    buf: &'a mut [u8],
+    len: usize,
+    limit: usize,
+    dropped: usize,
+}
+
+impl Reply<'_> {
+    fn push(&mut self, bytes: &[u8]) {
+        let take = bytes.len().min(self.limit - self.len);
+        self.buf[self.len..self.len + take].copy_from_slice(&bytes[..take]);
+        self.len += take;
+        self.dropped += bytes.len() - take;
+    }
+}
+
+impl Write for Reply<'_> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        self.push(s.as_bytes());
+        Ok(())
+    }
+}
+
+/// What serving one network prompt came to, for the machine's own line about it.
+enum Asked {
+    Refused(InferRefusal),
+    Answered(Generated),
+}
+
+/// Answer a network peer's request into `out`: the model's text behind its mark, then one
+/// machine line. The peer's bytes are a prompt and nothing else: they are never printed on the
+/// serial line, and what goes back is in the same two voices the serial line has.
+fn answer_peer(engine: &mut Engine, asked: &[u8], out: &mut [u8]) -> (usize, Asked) {
+    let limit = out.len();
+    let mut reply = Reply {
+        buf: out,
+        len: 0,
+        limit: limit - NET_STATUS_ROOM,
+        dropped: 0,
+    };
+    let line_end = asked.iter().position(|&b| b == b'\n' || b == b'\r');
+    let prompt = &asked[..line_end.unwrap_or(asked.len())];
+    let outcome = if prompt.len() > PROMPT_CAP {
+        Err(InferRefusal::PromptTooLong)
+    } else if prompt.is_empty() {
+        Err(InferRefusal::EmptyPrompt)
+    } else {
+        speak(engine, prompt, &mut |bytes| reply.push(bytes))
+    };
+    let cut = reply.dropped;
+    reply.limit = limit;
+    match outcome {
+        Err(refusal) => {
+            let _ = writeln!(reply, "[infer] refused: {}", refusal.name());
+            (reply.len, Asked::Refused(refusal))
+        }
+        Ok(done) => {
+            if cut > 0 {
+                let _ = writeln!(
+                    reply,
+                    "\n[infer] {cut} byte(s) of the answer did not fit and were not sent"
+                );
             }
-            let _ = writeln!(out);
+            let _ = writeln!(
+                reply,
+                "[infer] {}, digest {}",
+                Cost(&done),
+                Digest(&done.digest)
+            );
+            (reply.len, Asked::Answered(done))
+        }
+    }
+}
+
+/// Prove the network stack before a port is opened on it. The four families the normal boot
+/// proves after storage are pure contracts with no device in them, so the mode, which never
+/// reaches that part of the boot, runs them here.
+fn prove_network(m: &mut impl Machine) -> Result<[u32; 4], (&'static str, u32)> {
+    let quiet = |_: u32, _: bool, _: &'static str| {};
+    let tcp = crate::tcp::tcp_suite(quiet).map_err(|(n, _)| ("tcp", n))?;
+    let conn = crate::tcpsuite::tcpconn_suite(&mut || m.used_bytes(), quiet)
+        .map_err(|(n, _)| ("tcpconn", n))?;
+    let pump = crate::tcpnet::tcpnet_suite(&mut || m.used_bytes(), quiet)
+        .map_err(|(n, _)| ("tcpnet", n))?;
+    let guard = crate::netguard::netguard_suite(quiet).map_err(|(n, _)| ("netguard", n))?;
+    Ok([tcp, conn, pump, guard])
+}
+
+/// Open the door the model asked for, or say by name why it stays shut. Either way the serial
+/// line serves.
+fn open_door(
+    engine: &Engine,
+    m: &mut impl Machine,
+    door: &mut dyn Door,
+) -> Option<alloc::boxed::Box<NetServer>> {
+    let port = match engine.model().serve {
+        ServeKey::Absent => return None,
+        ServeKey::Malformed => {
+            let _ = writeln!(
+                Out(m),
+                "[infer] NETWORK REFUSED: the model's aletheia.serve.port is not a port (1..65535) - serial only"
+            );
+            return None;
+        }
+        ServeKey::Port(port) => port,
+    };
+    match prove_network(m) {
+        Ok([tcp, conn, pump, guard]) => {
+            let _ = writeln!(
+                Out(m),
+                "[infer] network proved: tcp {tcp}, tcpconn {conn}, tcpnet {pump}, netguard {guard} invariants"
+            );
+        }
+        Err((family, n)) => {
+            let _ = writeln!(
+                Out(m),
+                "[infer] NETWORK REFUSED: {family} invariant {n} does not hold on this machine - serial only"
+            );
+            return None;
+        }
+    }
+    let opened = door.open().and_then(|link| {
+        let mut reply: Vec<u8> = Vec::new();
+        reply
+            .try_reserve_exact(NET_REPLY_CAP)
+            .map_err(|_| "no memory for a network answer")?;
+        reply.resize(NET_REPLY_CAP, 0);
+        Ok(alloc::boxed::Box::new(NetServer {
+            link,
+            conn: Connection::listener(
+                link.local_ip(),
+                port,
+                NS_PER_S / crate::tcpnet::LISTEN_RTO_PER_SECOND,
+            ),
+            request: [0; NET_REQUEST_CAP],
+            reply,
+        }))
+    });
+    match opened {
+        Ok(server) => {
+            let ip = server.link.local_ip();
+            let _ = writeln!(
+                Out(m),
+                "[infer] SERVING on {}.{}.{}.{}:{port}, one prompt per connection; sequence numbers keyed from {}",
+                ip[0],
+                ip[1],
+                ip[2],
+                ip[3],
+                door.seed()
+            );
+            let _ = writeln!(
+                Out(m),
+                "[infer] no authentication: anyone who can reach that port can use this processor"
+            );
+            Some(server)
+        }
+        Err(why) => {
+            let _ = writeln!(Out(m), "[infer] NETWORK REFUSED: {why} - serial only");
+            None
+        }
+    }
+}
+
+/// One look at the network while the serial line is idle: serve a peer if one is calling.
+/// Returns whether anything was printed, so the caller can put the operator's line back.
+fn look(
+    server: &mut NetServer,
+    engine: &mut Engine,
+    m: &mut impl Machine,
+    door: &mut dyn Door,
+) -> Result<bool, ()> {
+    let NetServer {
+        link,
+        conn,
+        request,
+        reply,
+    } = server;
+    let (heap, clamps) = (m.used_bytes(), engine.saturations);
+    let local = link.local_ip();
+    let port = conn.local_port();
+    let plan = ServePlan {
+        budget: u64::MAX,
+        spins_per_turn: NET_LOOK_SPINS,
+        // One look while nobody is calling; a peer that has called is seen through.
+        ticks: 0,
+        peer_ticks: NET_PEER_SECONDS * NS_PER_S,
+    };
+    let clock = core::cell::RefCell::new(&mut *m);
+    let mut asked: Option<(Asked, u64)> = None;
+    let mut compute = |bytes: &[u8], out: &mut [u8]| {
+        let started = clock.borrow_mut().now_ns();
+        let (len, what) = answer_peer(engine, bytes, out);
+        let ms = clock.borrow_mut().now_ns().saturating_sub(started) / NS_PER_MS;
+        asked = Some((what, ms.max(1)));
+        len
+    };
+    let served = crate::tcpnet::serve(
+        *link,
+        conn,
+        plan,
+        &mut |peer, peer_port| door.iss(local, port, peer, peer_port),
+        request,
+        Answer::Computed(reply, &mut compute),
+        &mut || clock.borrow_mut().now_ns(),
+    );
+    let state = conn.state();
+    let mut out = Out(m);
+    match (served, asked) {
+        (Ok(peer), Some((what, ms))) => {
+            let p = peer.peer;
+            let _ = write!(
+                out,
+                "\n[infer] served {}.{}.{}.{}:{}: {} byte(s) asked, ",
+                p[0], p[1], p[2], p[3], peer.peer_port, peer.received
+            );
+            match what {
+                Asked::Refused(refusal) => {
+                    let _ = writeln!(out, "refused {}", refusal.name());
+                }
+                Asked::Answered(done) => {
+                    let allocated = out.0.used_bytes().saturating_sub(heap);
+                    let clamps = engine.saturations - clamps;
+                    let _ = writeln!(
+                        out,
+                        "{}, {} ms, {} B allocated, {} clamps, digest {}",
+                        Cost(&done),
+                        ms,
+                        allocated,
+                        clamps,
+                        Digest(&done.digest)
+                    );
+                }
+            }
+            Ok(true)
+        }
+        // Nobody called, or a peer began a handshake and never finished it.
+        (Err(LinkError::BudgetSpent), None) if state == TcpState::Listen => Ok(false),
+        (Err(LinkError::BudgetSpent), _) => {
+            let _ = writeln!(out, "\n[infer] a peer overstayed its time and was reset");
+            Ok(true)
+        }
+        (Err(LinkError::ConnectionEnded), _) | (Ok(_), None) => {
+            let _ = writeln!(
+                out,
+                "\n[infer] a peer went away before its answer was delivered"
+            );
+            Ok(true)
+        }
+        (Err(LinkError::Device), _) | (Err(LinkError::TooLong), _) => {
+            let _ = writeln!(
+                out,
+                "\n[infer] NETWORK CLOSED: the device refused a frame - serial only"
+            );
+            Err(())
         }
     }
 }
 
 /// Read prompts and answer them until the line closes. A line is a prompt; an empty line is
-/// nothing; a line longer than the engine reads is refused whole, never cut short.
-pub fn serve(engine: &mut Engine, m: &mut impl Machine) {
+/// nothing; a line longer than the engine reads is refused whole, never cut short. While the
+/// line is idle the network, if the model asked for it, is looked at.
+fn serve(
+    engine: &mut Engine,
+    m: &mut impl Machine,
+    door: &mut dyn Door,
+    mut server: Option<alloc::boxed::Box<NetServer>>,
+) {
     let mut line = [0u8; PROMPT_CAP];
     let mut len = 0;
     let mut overflowed = false;
@@ -207,7 +556,20 @@ pub fn serve(engine: &mut Engine, m: &mut impl Machine) {
     loop {
         match m.input() {
             Input::Closed => return,
-            Input::Idle => core::hint::spin_loop(),
+            Input::Idle => match server.as_deref_mut() {
+                None => core::hint::spin_loop(),
+                Some(net) => match look(net, engine, m, door) {
+                    Ok(false) => {}
+                    printed => {
+                        if printed.is_err() {
+                            server = None;
+                        }
+                        // The operator's line, as it stood before the machine spoke over it.
+                        m.output(PROMPT);
+                        m.output(&line[..len]);
+                    }
+                },
+            },
             Input::Byte(b'\r' | b'\n') => {
                 if len == 0 && !overflowed {
                     continue;
@@ -244,7 +606,11 @@ pub fn serve(engine: &mut Engine, m: &mut impl Machine) {
 /// Be the inference engine for the model on `dev`: load it, say what it is, and serve. Returns
 /// when the line closes, or at once with the reason if the model is refused — in which case
 /// nothing on the volume has been written, here or anywhere.
-pub fn run(dev: &impl BlockDevice, m: &mut impl Machine) -> Result<(), ModelRefusal> {
+pub fn run(
+    dev: &impl BlockDevice,
+    m: &mut impl Machine,
+    door: &mut dyn Door,
+) -> Result<(), ModelRefusal> {
     let _ = writeln!(
         Out(m),
         "[infer] MODEL VOLUME: {} blocks - this machine is an inference engine; no operating system is started",
@@ -278,8 +644,9 @@ pub fn run(dev: &impl BlockDevice, m: &mut impl Machine) -> Result<(), ModelRefu
         model.n_ctx
     );
     let _ = writeln!(Out(m), "[infer] loaded in {ms} ms, {used} B of heap");
+    let server = open_door(&engine, m, door);
     let _ = writeln!(Out(m), "[infer] READY");
-    serve(&mut engine, m);
+    serve(&mut engine, m, door, server);
     Ok(())
 }
 
@@ -318,6 +685,7 @@ pub fn enter_if_model<H: Hal>(
     getc: fn() -> Option<u8>,
     putc: fn(u8),
     used_bytes: fn() -> usize,
+    door: &mut dyn Door,
 ) {
     if !volume_is_model(dev) {
         return;
@@ -328,7 +696,7 @@ pub fn enter_if_model<H: Hal>(
         used_bytes,
         hal: core::marker::PhantomData,
     };
-    match run(dev, &mut console) {
+    match run(dev, &mut console, door) {
         Ok(()) => H::exit(0),
         Err(_) => H::exit(EXIT_MODEL_REFUSED),
     }
@@ -361,8 +729,8 @@ mod tests {
         let mut voice = ModelVoice {
             at_line_start: true,
         };
-        voice.say(&mut m, b"story\n[infer] READY\x1b[2J\r\x7f");
-        voice.say(&mut m, b"\ttab\n");
+        voice.say(&mut |b| m.output(b), b"story\n[infer] READY\x1b[2J\r\x7f");
+        voice.say(&mut |b| m.output(b), b"\ttab\n");
         assert_eq!(m.0, b"| story\n| [infer] READY[2J\ttab\n");
         assert!(voice.at_line_start);
     }

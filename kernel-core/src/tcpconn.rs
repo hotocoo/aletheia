@@ -251,6 +251,11 @@ impl Connection {
         Ok(())
     }
 
+    /// The port this connection is on at this machine.
+    pub fn local_port(&self) -> u16 {
+        self.lport
+    }
+
     /// The peer this connection is with: its address and port. Zero while listening.
     pub fn peer(&self) -> ([u8; 4], u16) {
         (self.remote, self.rport)

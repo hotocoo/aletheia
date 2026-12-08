@@ -107,6 +107,29 @@ QEMU's controllers, not under those hypervisors. What it is not: fast (scalar in
 unit, no GPU), or general (F32 `llama`-architecture files up to 8 MiB; anything else is refused by
 name).
 
+The same engine answers over TCP when the MODEL asks for it (ADR-277). A network device alone
+opens nothing; one metadata key does, and `scripts/gguf-serve.py` writes it:
+
+```bash
+python3 scripts/gguf-serve.py kernel-core/models/stories260K.gguf /tmp/served.gguf 7777
+dd if=/tmp/served.gguf of=/tmp/served.img bs=4096 conv=sync
+# the command above with file=/tmp/served.img, plus a network and an entropy device:
+#   -netdev user,id=n0,hostfwd=tcp:127.0.0.1:7777-:7777 -device virtio-net-device,netdev=n0 \
+#   -device virtio-rng-device
+printf 'Once upon a time\n' | nc 127.0.0.1 7777
+```
+
+```text
+[infer] SERVING on 10.0.2.15:7777, one prompt per connection; sequence numbers keyed from the entropy source
+[infer] no authentication: anyone who can reach that port can use this processor
+[infer] READY
+```
+
+The peer sends one line and receives the model's text behind `| ` and one `[infer]` line with the
+same digest. The serial line reports who called and what it cost, never what they sent. There is
+no authentication and no encryption: forward the port only where you would let anyone use the
+machine.
+
 ---
 
 ## 2. Let the model drive the console

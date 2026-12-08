@@ -143,6 +143,7 @@ pub fn selftest() -> Result<u32, (u32, &'static str)> {
         crate::uart::getc,
         crate::uart::putc,
         crate::heap::used_bytes,
+        &mut crate::netstatic::ModelDoor,
     );
 
     // The device's own answer about its DMA gate: the suite asserts what the DRIVER can vouch for, never a

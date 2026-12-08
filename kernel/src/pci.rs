@@ -244,6 +244,7 @@ pub fn nvme_selftest() -> Result<u32, (u32, &'static str)> {
         crate::uart::getc,
         crate::uart::putc,
         crate::heap::used_bytes,
+        &mut crate::netstatic::ModelDoor,
     );
     // The polled invariants first, unchanged: they prove the driver itself.
     let polled = match kernel_core::nvme::device_suite(&mut dev, NVME_GATE_BLOCKS, &mut suite_log) {
@@ -434,6 +435,7 @@ pub fn ahci_selftest() -> Result<u32, (u32, &'static str)> {
             crate::uart::getc,
             crate::uart::putc,
             crate::heap::used_bytes,
+            &mut crate::netstatic::ModelDoor,
         );
     }
     // The polled invariants first, unchanged: they prove the driver itself.

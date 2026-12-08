@@ -442,3 +442,82 @@ pub fn fetch_tls(
         }
     }
 }
+
+/// The inference mode's door to the network (ADR-277). The mode is entered before the boot
+/// reaches its network suites, so the door brings the device up itself, proves it with the suite
+/// the boot would have run, and keeps it. The entropy device comes up with it: a listener's
+/// initial sequence numbers are keyed from this machine's secret (RFC 6528), and the secret is
+/// drawn from that device when there is one.
+pub struct ModelDoor;
+
+impl ModelDoor {
+    fn bring_up() -> Result<(), &'static str> {
+        // SAFETY: the boot path, single-threaded; the mode is entered from it and never returns.
+        let (have_net, have_rng) = unsafe {
+            (
+                (*core::ptr::addr_of!(NET)).is_some(),
+                (*core::ptr::addr_of!(RNG)).is_some(),
+            )
+        };
+        if !have_net {
+            match crate::virtio::network_device() {
+                Some(Ok(net)) => {
+                    let (n, dev) = kernel_core::virtionet::net_suite(net, |_, _, _| {})
+                        .map_err(|(_, name)| name)?;
+                    crate::kprintln!("[net] ALL {} NETWORK INVARIANTS HOLD", n);
+                    // SAFETY: as above; nothing else can reach the static yet.
+                    unsafe { keep(dev) };
+                }
+                Some(Err(_)) => return Err("the network device did not come up"),
+                // No virtio-net: the e1000 a VMware or a real machine has (ADR-235), unless the
+                // boot already kept it.
+                // SAFETY: as above.
+                None if unsafe { (*core::ptr::addr_of!(E1000)).is_none() } => {
+                    if let (_, Some(dev)) =
+                        crate::pci::e1000_selftest().map_err(|(_, name)| name)?
+                    {
+                        // SAFETY: as above.
+                        unsafe { keep_e1000(dev) };
+                    }
+                }
+                None => {}
+            }
+        }
+        if !have_rng {
+            match crate::virtio::entropy_device() {
+                Some(Ok(mut rng)) => {
+                    entropy::entropy_suite(&mut rng, |_, _, _| {}).map_err(|(_, name)| name)?;
+                    // SAFETY: as above.
+                    unsafe { keep_entropy(rng) };
+                }
+                Some(Err(_)) => return Err("the entropy device did not come up"),
+                None => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+impl kernel_core::appliance::Door for ModelDoor {
+    fn open(&mut self) -> Result<&'static dyn tcpnet::ServerLink, &'static str> {
+        Self::bring_up()?;
+        Ok(match Nic::kept()? {
+            // SAFETY: the device was brought up and proved, here or by the boot; its queues are
+            // live. One pointer, allocated once: the mode never returns.
+            Nic::Virtio(d) => alloc::boxed::Box::leak(alloc::boxed::Box::new(unsafe {
+                kernel_core::virtionet::NetListener::new(d)
+            })),
+            Nic::E1000(d) => d,
+        })
+    }
+
+    fn iss(&mut self, local: [u8; 4], port: u16, peer: [u8; 4], peer_port: u16) -> u32 {
+        let hz = ActiveHal::timer_freq_hz().max(1);
+        let clock = netguard::iss_clock(ActiveHal::timer_ticks(), hz);
+        secret().iss(local, port, peer, peer_port, clock)
+    }
+
+    fn seed(&mut self) -> &'static str {
+        secret().source().describe()
+    }
+}

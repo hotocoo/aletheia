@@ -650,7 +650,10 @@ proves its kernel invariants, loads the model, and answers prompts on the serial
 [ADR-274](docs/adr/ADR-274-the-machine-as-an-inference-engine.md)). The engine is a transformer in
 integer arithmetic, so every CPU gives the same tokens; on TinyStories 260K it picks llama.cpp's
 most likely token at 3199 of 3200 positions. It is scalar and runs on the processor only: no
-vector unit, no GPU, no speed claim. The commands are in
+vector unit, no GPU, no speed claim. A model that asks for a port in its own metadata is also
+served over TCP, unauthenticated, one prompt per connection
+([ADR-277](docs/adr/ADR-277-the-inference-engine-on-a-port-the-model-asks-for.md)); a network
+device alone opens nothing. The commands are in
 [docs/TRY-IT.md](docs/TRY-IT.md) section 1b; `./scripts/infer-e2e.sh` runs it on all three CPUs.
 
 ### 3. Use the hosted Core

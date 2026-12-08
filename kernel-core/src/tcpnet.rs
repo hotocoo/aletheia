@@ -337,8 +337,10 @@ pub fn serve<L: ServerLink + ?Sized>(
     for turn in 0..plan.budget {
         let t = now();
         match conn.state() {
+            // At least one look, however short the wait: a caller that polls with a wait of
+            // zero is asking "is anyone calling right now", and must be able to hear yes.
             TcpState::Listen => {
-                if t.saturating_sub(waiting_since) >= plan.ticks {
+                if turn > 0 && t.saturating_sub(waiting_since) >= plan.ticks {
                     break;
                 }
             }
@@ -515,7 +517,7 @@ pub mod dialer {
     /// What the caller asks and what the proofs answer it with.
     pub const QUESTION: &[u8] = b"ping\n";
     pub const ANSWER: &[u8] = b"pong";
-    /// Bytes of the listener's answer the caller keeps.
+    /// Bytes of the listener's answer the caller keeps unless told otherwise, and reads per turn.
     const ANSWER_CAP: usize = 64;
     /// The window the caller's hand-built segments advertise.
     const STRAY_WINDOW: u16 = 4096;
@@ -559,8 +561,8 @@ pub mod dialer {
         gone: bool,
         reset_owed: bool,
         stranger_sent: bool,
-        answer: [u8; ANSWER_CAP],
-        answer_len: usize,
+        question: &'static [u8],
+        answer: alloc::vec::Vec<u8>,
         station_answered: [u8; 6],
     }
 
@@ -582,6 +584,12 @@ pub mod dialer {
 
     impl Dialer {
         pub fn new(peer: Peer) -> Self {
+            Dialer::asking(peer, QUESTION, ANSWER_CAP)
+        }
+
+        /// A caller that asks `question` and keeps up to `answer_cap` bytes of the answer. The
+        /// room for the answer is reserved here, so reading it allocates nothing later.
+        pub fn asking(peer: Peer, question: &'static [u8], answer_cap: usize) -> Self {
             Dialer {
                 state: RefCell::new(State {
                     client: Connection::new(CALLER, CALLER_PORT, LISTENER, LISTEN_PORT, RTO),
@@ -591,8 +599,8 @@ pub mod dialer {
                     gone: false,
                     reset_owed: false,
                     stranger_sent: false,
-                    answer: [0; ANSWER_CAP],
-                    answer_len: 0,
+                    question,
+                    answer: alloc::vec::Vec::with_capacity(answer_cap),
                     station_answered: [0; 6],
                 }),
                 peer,
@@ -601,8 +609,12 @@ pub mod dialer {
 
         /// Whether the caller has read exactly `expected` from the listener.
         pub fn answered(&self, expected: &[u8]) -> bool {
-            let st = self.state.borrow();
-            st.answer[..st.answer_len] == *expected
+            self.state.borrow().answer == expected
+        }
+
+        /// A copy of what the caller has read from the listener so far.
+        pub fn answer(&self) -> alloc::vec::Vec<u8> {
+            self.state.borrow().answer.clone()
         }
 
         /// Where the caller's own connection stands.
@@ -656,19 +668,18 @@ pub mod dialer {
             let speaks = self.peer != Peer::ConnectsAndSaysNothing;
             if st.client.state() == TcpState::Established && !st.asked && speaks {
                 let question = match self.peer {
-                    Peer::ClosesWithoutLineEnd => &QUESTION[..QUESTION.len() - 1],
-                    _ => QUESTION,
+                    Peer::ClosesWithoutLineEnd => &st.question[..st.question.len() - 1],
+                    _ => st.question,
                 };
                 st.asked = st.client.send(question).is_ok();
                 if self.peer == Peer::ClosesWithoutLineEnd {
                     let _ = st.client.close();
                 }
             }
-            let at = st.answer_len;
             let mut got = [0u8; ANSWER_CAP];
-            let n = st.client.recv(&mut got[..ANSWER_CAP - at]);
-            st.answer[at..at + n].copy_from_slice(&got[..n]);
-            st.answer_len = at + n;
+            let room = (st.answer.capacity() - st.answer.len()).min(ANSWER_CAP);
+            let n = st.client.recv(&mut got[..room]);
+            st.answer.extend_from_slice(&got[..n]);
             if st.client.state() == TcpState::CloseWait {
                 let _ = st.client.close();
             }

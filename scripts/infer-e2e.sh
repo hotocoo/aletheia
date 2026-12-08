@@ -13,6 +13,15 @@
 # namespace and of a 16 MiB SATA disk behind AHCI, which is what VMware, VirtualBox and real
 # machines offer. RISC-V has neither controller wired.
 #
+# The network (ADR-277). A machine opens a TCP port only for a model that asks for one, in one
+# metadata key that scripts/gguf-serve.py writes. Each CPU is booted with such a model and a
+# network device, a client on this host dials the forwarded port with the same prompt, and what
+# comes back must carry the host's digest, with nothing allocated and none of the peer's text on
+# the serial line. Then the three ways the door stays shut: a network device and a model that
+# does not ask, a key that is not a port, and a model that asks on a machine with no device.
+# x86-64 and aarch64 are also served from an NVMe disk through an e1000, the pair a VMware or a
+# real machine has.
+#
 # What must NOT appear is checked too: no console prompt, no block-device suite, no file system.
 # With a model on its first volume the machine is an inference engine and nothing else.
 set -uo pipefail
@@ -53,6 +62,67 @@ BAD="$WORK/refused.img"
 cp "$GOOD" "$BAD"
 printf '\011' | dd of="$BAD" bs=1 seek=4 conv=notrunc 2>/dev/null
 
+blocks_of() { printf '%s' "$(( $(wc -c < "$1") / 4096 ))"; }
+
+# The network door (ADR-277): models that ask to be served, and one that asks wrongly.
+SERVE_PORT=7777
+# Seconds a client waits on a port that must not answer.
+SHUT_WAIT=5
+# Dials a client makes before giving up: another program on this host may probe the forwarded
+# port, and the machine serves one peer at a time.
+DIAL_ATTEMPTS=3
+SERVED="$WORK/served.img"
+SERVED_DISK="$WORK/served-disk.img"
+WRONG="$WORK/wrong.img"
+DOOR_LEGS=1
+if command -v python3 >/dev/null 2>&1; then
+  python3 "$ROOT/scripts/gguf-serve.py" "$MODEL" "$WORK/served.gguf" "$SERVE_PORT" \
+    && python3 "$ROOT/scripts/gguf-serve.py" --as-string "$MODEL" "$WORK/wrong.gguf" "$SERVE_PORT" \
+    && dd if="$WORK/served.gguf" of="$SERVED" bs=4096 conv=sync 2>/dev/null \
+    && dd if="$WORK/wrong.gguf" of="$WRONG" bs=4096 conv=sync 2>/dev/null \
+    && dd if=/dev/zero of="$SERVED_DISK" bs=1048576 count="$DISK_MIB" 2>/dev/null \
+    && dd if="$WORK/served.gguf" of="$SERVED_DISK" conv=notrunc 2>/dev/null \
+    || { echo "INFER-E2E: FAIL (cannot build the models that ask to be served)"; exit 1; }
+else
+  DOOR_LEGS=0
+  echo "  the network legs need python3 for the client - SKIPPED (never a silent pass)."
+fi
+free_port() { python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])'; }
+
+# The client: dial the forwarded port, send one line, keep everything that comes back until the
+# machine closes. The forward accepts whether or not the guest listens; the answer is what says
+# the guest took the connection.
+DIAL_PY="$WORK/dial.py"
+cat > "$DIAL_PY" <<'PYSRC'
+import socket, sys, time
+
+port, prompt, out = int(sys.argv[1]), sys.argv[2].encode(), sys.argv[3]
+wait, attempts = float(sys.argv[4]), int(sys.argv[5])
+data = b""
+for _ in range(attempts):
+    data = b""
+    try:
+        c = socket.create_connection(("127.0.0.1", port), timeout=wait)
+        c.settimeout(wait)
+        c.sendall(prompt + b"\n")
+        while True:
+            chunk = c.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+        c.close()
+    except OSError as exc:
+        print("dialer:", exc, flush=True)
+    if data:
+        break
+    time.sleep(1)
+with open(out, "wb") as f:
+    f.write(data)
+PYSRC
+HOST_PORT=0
+# dial ANSWER_FILE WAIT ATTEMPTS: send the prompt to the forwarded port.
+dial() { python3 "$DIAL_PY" "$HOST_PORT" "$PROMPT" "$1" "$2" "$3"; }
+
 prompts() {
   local n
   n="$(grep -c "infer> " "$1" 2>/dev/null)"
@@ -60,6 +130,8 @@ prompts() {
 }
 
 SESSION_ARGV=()
+# What `drive` runs once the machine prompts, before it types anything: nothing, or a dial.
+ON_READY=()
 # Boot SESSION_ARGV, type each remaining argument as a line once the machine prompts, then stop it.
 drive() {
   local log="$1"; shift
@@ -73,6 +145,7 @@ drive() {
   while [ "$(prompts "$log")" -lt 1 ] && kill -0 "$qpid" 2>/dev/null && [ "$waited" -lt "$BOOT_TIMEOUT" ]; do
     sleep 1; waited=$((waited + 1))
   done
+  [ "${#ON_READY[@]}" -eq 0 ] || "${ON_READY[@]}"
   for line in "$@"; do
     local want=$(( $(prompts "$log") + 1 )) spun=0
     printf '%s\r' "$line" >&3
@@ -124,6 +197,99 @@ check_refused() {
   return $bad
 }
 
+# A model that asked, served to a peer: `answer` is what the client received.
+check_door_served() {
+  local label="$1" log="$2" answer="$3" image="$4" before="$5" bad=0
+  grep -aEq "\[infer\] network proved: tcp [0-9]+, tcpconn [0-9]+, tcpnet [0-9]+, netguard [0-9]+ invariants" "$log" || { echo "  FAIL [$label] the network stack was not proved before the port was opened"; bad=1; }
+  grep -aq "\[infer\] SERVING on 10\.0\.2\.15:$SERVE_PORT, one prompt per connection; sequence numbers keyed from the entropy source" "$log" || { echo "  FAIL [$label] the port the model asked for was not opened, or its sequence numbers are not keyed from entropy"; bad=1; }
+  grep -aq "\[infer\] no authentication: anyone who can reach that port can use this processor" "$log" || { echo "  FAIL [$label] the machine did not say its port is open to anyone"; bad=1; }
+  grep -aEq "\[infer\] served 10\.0\.2\.2:[0-9]+: $(( ${#PROMPT} + 1 )) byte\(s\) asked, 5 prompt \+ 507 new tokens, stop ContextFull, [0-9]+ ms, 0 B allocated, 0 clamps, digest $DIGEST" "$log" || { echo "  FAIL [$label] the peer's answer is not the host's, token for token, or serving it allocated"; bad=1; }
+  head -n 1 "$answer" | grep -aq "^| , there was a little girl named Lily\." || { echo "  FAIL [$label] the peer did not receive the model's answer behind its mark"; bad=1; }
+  [ "$(tail -n 1 "$answer")" = "[infer] 5 prompt + 507 new tokens, stop ContextFull, digest $DIGEST" ] || { echo "  FAIL [$label] the peer's answer does not end on the machine's line with the host's digest"; bad=1; }
+  grep -av '^| \|^\[infer\] ' "$answer" | grep -q . && { echo "  FAIL [$label] a line the peer received is in neither voice"; bad=1; }
+  # The model may say the prompt's words itself, behind its mark; the machine's voice never does.
+  grep -av '^| ' "$log" | grep -aqF "$PROMPT" && { echo "  FAIL [$label] the peer's text reached the serial line"; bad=1; }
+  grep -aq "\[infer\] refused: PromptTooLong" "$log" || { echo "  FAIL [$label] the serial line stopped answering once a peer was served"; bad=1; }
+  grep -aq "aletheia> \|interactive console\|\[virtio\] ALL\|VIRTIO-BLK INVARIANTS" "$log" && { echo "  FAIL [$label] an operating system started beside the engine"; bad=1; }
+  [ "$(sha "$image")" = "$before" ] || { echo "  FAIL [$label] the model volume was written to"; bad=1; }
+  grep -a "\[infer\] SERVING\|\[infer\] served" "$log" | sed "s/^/  [$label] /"
+  return $bad
+}
+
+# A door that stayed shut: by the refusal named, or, with none, without a word about the network.
+# A model that asks properly has the stack proved before the machine looks for a device, so
+# `asked` (1) allows that one line; no device is ever brought up behind a shut door.
+check_door_shut() {
+  local label="$1" log="$2" refusal="$3" asked="${4:-0}" bad=0
+  grep -aq "\[infer\] SERVING\|NETWORK INVARIANTS" "$log" && { echo "  FAIL [$label] a network was brought up for a model that may not be served"; bad=1; }
+  [ "$asked" -eq 1 ] || { grep -aq "\[infer\] network proved" "$log" && { echo "  FAIL [$label] the network stack was run for a model that did not ask properly"; bad=1; }; }
+  if [ -n "$refusal" ]; then
+    grep -aqF "[infer] NETWORK REFUSED: $refusal - serial only" "$log" || { echo "  FAIL [$label] the door was not refused by name"; bad=1; }
+  else
+    grep -aq "NETWORK" "$log" && { echo "  FAIL [$label] a model that did not ask was answered about the network"; bad=1; }
+  fi
+  return $bad
+}
+
+# The door on whatever machine BASE_ARGV and `with_volume` name. The remaining arguments attach
+# the network and entropy devices, forwarding HOST_PORT to the port the model asks for.
+door_legs() {
+  local label="$1 door" rc=0 before; shift
+  [ "$DOOR_LEGS" -eq 1 ] || { RESULTS+=("$label : SKIP"); return 0; }
+
+  before="$(sha "$SERVED")"
+  with_volume "$SERVED"; SESSION_ARGV+=("$@")
+  ON_READY=(dial "$WORK/$label.answer" "$ANSWER_TIMEOUT" "$DIAL_ATTEMPTS")
+  drive "$WORK/$label.served.log" "$TOO_LONG"
+  check_door_served "$label" "$WORK/$label.served.log" "$WORK/$label.answer" "$SERVED" "$before" || rc=1
+
+  # A network device is not consent: the same machine, a model that does not ask.
+  before="$(sha "$GOOD")"
+  with_volume "$GOOD"; SESSION_ARGV+=("$@")
+  ON_READY=(dial "$WORK/$label.unasked.answer" "$SHUT_WAIT" 1)
+  drive "$WORK/$label.unasked.log" "$PROMPT" "$TOO_LONG"
+  check_served "$label" "$WORK/$label.unasked.log" "$GOOD" "$before" "$MODEL_BLOCKS" || rc=1
+  check_door_shut "$label" "$WORK/$label.unasked.log" "" || rc=1
+  [ -s "$WORK/$label.unasked.answer" ] && { echo "  FAIL [$label] a model that did not ask answered a peer"; rc=1; }
+
+  # A key that is not a port.
+  before="$(sha "$WRONG")"
+  with_volume "$WRONG"; SESSION_ARGV+=("$@")
+  ON_READY=(dial "$WORK/$label.wrong.answer" "$SHUT_WAIT" 1)
+  drive "$WORK/$label.wrong.log" "$PROMPT" "$TOO_LONG"
+  check_served "$label" "$WORK/$label.wrong.log" "$WRONG" "$before" "$(blocks_of "$WRONG")" || rc=1
+  check_door_shut "$label" "$WORK/$label.wrong.log" "the model's aletheia.serve.port is not a port (1..65535)" || rc=1
+  [ -s "$WORK/$label.wrong.answer" ] && { echo "  FAIL [$label] a key that is not a port answered a peer"; rc=1; }
+
+  # A model that asks, on a machine with no network device.
+  before="$(sha "$SERVED")"
+  with_volume "$SERVED"
+  ON_READY=()
+  drive "$WORK/$label.alone.log" "$PROMPT" "$TOO_LONG"
+  check_served "$label" "$WORK/$label.alone.log" "$SERVED" "$before" "$(blocks_of "$SERVED")" || rc=1
+  check_door_shut "$label" "$WORK/$label.alone.log" "this machine has no network device" 1 || rc=1
+
+  [ "$rc" -eq 0 ] || fail=1
+  RESULTS+=("$label : $([ "$rc" -eq 0 ] && echo PASS || echo FAIL)")
+  return $rc
+}
+
+# One served peer with the asking model's disk and the network attached by the remaining
+# arguments, on BASE_ARGV.
+door_disk_leg() {
+  local label="$1" rc=0 before; shift
+  [ "$DOOR_LEGS" -eq 1 ] || { RESULTS+=("$label : SKIP"); return 0; }
+  before="$(sha "$SERVED_DISK")"
+  SESSION_ARGV=("${BASE_ARGV[@]}" "$@")
+  ON_READY=(dial "$WORK/$label.answer" "$ANSWER_TIMEOUT" "$DIAL_ATTEMPTS")
+  drive "$WORK/$label.log" "$TOO_LONG"
+  ON_READY=()
+  check_door_served "$label" "$WORK/$label.log" "$WORK/$label.answer" "$SERVED_DISK" "$before" || rc=1
+  [ "$rc" -eq 0 ] || fail=1
+  RESULTS+=("$label : $([ "$rc" -eq 0 ] && echo PASS || echo FAIL)")
+  return $rc
+}
+
 # Both sessions on whatever machine BASE_ARGV names; the volume is appended by `with_volume`.
 BASE_ARGV=()
 with_volume() { :; }
@@ -159,6 +325,9 @@ disk_leg() {
 }
 
 NVME_DISK=(-drive "if=none,format=raw,file=$DISK,id=nvm0" -device nvme,serial=ALETHEIA-MODEL,drive=nvm0)
+NVME_SERVED=(-drive "if=none,format=raw,file=$SERVED_DISK,id=nvm0" -device nvme,serial=ALETHEIA-MODEL,drive=nvm0)
+# The user-mode network with HOST_PORT forwarded to the port the model asks for.
+forward() { printf 'user,id=n0,hostfwd=tcp:127.0.0.1:%s-:%s' "$HOST_PORT" "$SERVE_PORT"; }
 
 mmio_leg() {
   local label="$1" dir="$2" triple="$3" bin="$4"; shift 4
@@ -171,6 +340,10 @@ mmio_leg() {
     SESSION_ARGV=("${BASE_ARGV[@]}" -drive "if=none,format=raw,file=$1,id=blk0" -device virtio-blk-device,drive=blk0)
   }
   leg "$label"
+  local rc=$?
+  [ "$DOOR_LEGS" -eq 1 ] && HOST_PORT="$(free_port)"
+  door_legs "$label" -netdev "$(forward)" -device virtio-net-device,netdev=n0 -device virtio-rng-device
+  return $rc
 }
 
 x86_leg() {
@@ -207,6 +380,10 @@ x86_leg() {
   # The boot disk is on q35's own AHCI controller; the model is a second disk on it.
   disk_leg "x86-64 nvme" "${NVME_DISK[@]}"
   disk_leg "x86-64 ahci" -drive "if=none,format=raw,file=$DISK,id=sata1" -device ide-hd,drive=sata1,bus=ide.1
+  [ "$DOOR_LEGS" -eq 1 ] && HOST_PORT="$(free_port)"
+  door_legs "$label" -netdev "$(forward)" -device virtio-net-pci,netdev=n0 -device virtio-rng-pci,disable-legacy=on
+  door_disk_leg "x86-64 nvme e1000 door" "${NVME_SERVED[@]}" \
+    -netdev "$(forward)" -device e1000,netdev=n0 -device virtio-rng-pci,disable-legacy=on
   return $rc
 }
 
@@ -214,7 +391,7 @@ x86_leg() {
 # the tree QEMU generates for THIS machine is dumped, trimmed to its declared size and passed back
 # over the firmware configuration channel, as scripts/vm-e2e.sh does (ADR-074).
 aarch64_pci_leg() {
-  local label="$1" raw="$WORK/dtb-raw.bin" dtb="$WORK/dtb.bin"; shift
+  local run="$1" label="$2" raw="$WORK/dtb-raw.bin" dtb="$WORK/dtb.bin"; shift 2
   local -a machine=(qemu-system-aarch64 -machine virt,iommu=smmuv3,highmem-ecam=off,gic-version=2
     -global arm-smmuv3.stage=2 -cpu cortex-a72 -smp 4 -m 128M -nographic)
   "${machine[@]}" "$@" -machine dumpdtb="$raw" >/dev/null 2>&1
@@ -224,16 +401,20 @@ aarch64_pci_leg() {
   BASE_ARGV=("${machine[@]}" -semihosting-config enable=on,target=native
     -kernel "$ROOT/kernel/target/aarch64-unknown-none-softfloat/release/aletheia-kernel"
     -fw_cfg "name=opt/org.aletheia/dtb,file=$dtb")
-  disk_leg "$label" "$@"
+  "$run" "$label" "$@"
 }
 
 mmio_leg "aarch64" kernel aarch64-unknown-none-softfloat aletheia-kernel \
   qemu-system-aarch64 -machine virt,gic-version=2 -cpu cortex-a72 -smp 4 -m 128M -nographic \
   -semihosting-config enable=on,target=native
 RESULTS+=("aarch64 : $([ $? -eq 0 ] && echo PASS || echo FAIL)")
-aarch64_pci_leg "aarch64 nvme" "${NVME_DISK[@]}"
-aarch64_pci_leg "aarch64 ahci" -device ich9-ahci,id=ahci \
+aarch64_pci_leg disk_leg "aarch64 nvme" "${NVME_DISK[@]}"
+aarch64_pci_leg disk_leg "aarch64 ahci" -device ich9-ahci,id=ahci \
   -drive "if=none,format=raw,file=$DISK,id=sata0" -device ide-hd,drive=sata0,bus=ahci.0
+[ "$DOOR_LEGS" -eq 1 ] && HOST_PORT="$(free_port)"
+aarch64_pci_leg door_disk_leg "aarch64 nvme e1000 door" "${NVME_SERVED[@]}" \
+  -netdev "$(forward)" -device e1000,netdev=n0 \
+  -global virtio-mmio.force-legacy=false -device virtio-rng-device
 
 mmio_leg "riscv64" kernel-riscv64 riscv64gc-unknown-none-elf aletheia-kernel-riscv64 \
   qemu-system-riscv64 -machine virt -cpu rv64 -smp 4 -m 128M -nographic -bios default

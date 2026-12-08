@@ -199,6 +199,22 @@ pub struct LayerSpans {
     pub ffn_up: Span,
 }
 
+/// The metadata key by which a model asks to be served over the network (ADR-277): a port, as
+/// an unsigned integer. A machine opens no port for a model that does not carry it.
+pub const SERVE_PORT_KEY: &[u8] = b"aletheia.serve.port";
+
+/// What a model says about being served over the network.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServeKey {
+    /// The model does not ask. Nothing is opened.
+    Absent,
+    /// The model asks to be served on this TCP port.
+    Port(u16),
+    /// The key is there and is not a port: not an integer, zero, or past 65535. The model is
+    /// still a model; the request is refused by name and nothing is opened.
+    Malformed,
+}
+
 /// Everything the engine needs to know about a model, as offsets into the file's own bytes.
 #[derive(Debug)]
 pub struct Model {
@@ -217,6 +233,8 @@ pub struct Model {
     pub unknown: u32,
     pub add_bos: bool,
     pub add_space_prefix: bool,
+    /// Whether the model asks to be served over the network.
+    pub serve: ServeKey,
     /// `(offset, length)` of each token's text.
     pub tokens: Vec<(u32, u32)>,
     /// Offset of the per-token F32 scores.
@@ -501,6 +519,7 @@ pub fn parse_within(buf: &[u8], total: usize) -> Result<Model, ModelRefusal> {
     let (mut bos, mut eos, mut unknown) = (None, None, None);
     let mut add_bos = true;
     let mut add_space_prefix = true;
+    let mut serve = ServeKey::Absent;
     let mut tokens: Vec<(u32, u32)> = Vec::new();
     let mut scores = None;
     let mut types = None;
@@ -542,6 +561,23 @@ pub fn parse_within(buf: &[u8], total: usize) -> Result<Model, ModelRefusal> {
             b"tokenizer.ggml.unknown_token_id" => unknown = Some(c.token_id(ty)?),
             b"tokenizer.ggml.add_bos_token" => add_bos = c.boolean(ty)?,
             b"tokenizer.ggml.add_space_prefix" => add_space_prefix = c.boolean(ty)?,
+            key if key == SERVE_PORT_KEY => {
+                serve = match scalar_width(ty) {
+                    Some(_) if ty != T_BOOL && ty != T_F32 && ty != T_F64 => match c.uint(ty) {
+                        Ok(port) => u16::try_from(port)
+                            .ok()
+                            .filter(|&p| p != 0)
+                            .map_or(ServeKey::Malformed, ServeKey::Port),
+                        // A negative number is not a port either.
+                        Err(ModelRefusal::KeyType) => ServeKey::Malformed,
+                        Err(cut_short) => return Err(cut_short),
+                    },
+                    _ => {
+                        c.skip(ty)?;
+                        ServeKey::Malformed
+                    }
+                };
+            }
             b"tokenizer.ggml.tokens" => {
                 let (et, n) = c.array(ty)?;
                 if et != T_STRING {
@@ -770,6 +806,7 @@ pub fn parse_within(buf: &[u8], total: usize) -> Result<Model, ModelRefusal> {
         unknown,
         add_bos,
         add_space_prefix,
+        serve,
         tokens,
         scores_off,
         types_off,

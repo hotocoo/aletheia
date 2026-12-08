@@ -88,6 +88,9 @@ pub enum InferRefusal {
     ContextFull,
     /// A token id outside the vocabulary.
     BadToken,
+    /// A prompt with nothing in it, from a peer on the network. The serial line treats an empty
+    /// line as nothing typed; a peer that sends nothing does not get the processor.
+    EmptyPrompt,
 }
 
 impl InferRefusal {
@@ -96,6 +99,7 @@ impl InferRefusal {
             InferRefusal::PromptTooLong => "PromptTooLong",
             InferRefusal::ContextFull => "ContextFull",
             InferRefusal::BadToken => "BadToken",
+            InferRefusal::EmptyPrompt => "EmptyPrompt",
         }
     }
 }

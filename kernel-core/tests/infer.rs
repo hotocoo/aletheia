@@ -2,7 +2,7 @@
 //! host's floating point, the GGUF reader against hostile files, and the engine against what
 //! llama.cpp answers for a real model (`docs/evidence/infer001/`).
 
-use kernel_core::appliance::{self, Input, Machine, PROMPT};
+use kernel_core::appliance::{self, Door, Input, Machine, NoDoor, PROMPT};
 use kernel_core::crypto::sha256;
 use kernel_core::fixmath::{
     exp_neg_q30, f32_bits_to_fixed, fixed_to_f32_bits, isqrt_u64, sin_cos_q30, ONE_Q30,
@@ -11,6 +11,7 @@ use kernel_core::gguf::{self, ModelRefusal};
 use kernel_core::infer::{Engine, Stop, PROMPT_CAP, W_FRAC};
 use kernel_core::infersuite::{build_model, infer_suite, N_CTX, SEED};
 use kernel_core::storage::{BlockDevice, MemBlockDevice, StorageError, BLOCK_SIZE};
+use kernel_core::tcpnet::{dialer, ServerLink};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -332,6 +333,11 @@ fn a_model_that_is_not_a_model_is_refused_by_name() {
 const SERIAL_PROMPT: &str = "Once upon a time";
 const SERIAL_DIGEST: &str = "fa0cfed627cbd935f7c2c9287933e63558a7909bfd2f2d5b801326be4e086a3e";
 
+/// The mark every line of model output is written behind.
+const MODEL_VOICE: &str = match std::str::from_utf8(appliance::MODEL_LINE) {
+    Ok(mark) => mark,
+    Err(_) => panic!("the model's mark is text"),
+};
 /// Bytes reserved for a scripted session's transcript.
 const TRANSCRIPT_CAP: usize = 1 << 16;
 
@@ -340,6 +346,11 @@ const TRANSCRIPT_CAP: usize = 1 << 16;
 struct Scripted {
     script: Vec<u8>,
     typed: usize,
+    /// Reads that find the line idle once the script is typed, before it closes.
+    idle: usize,
+    /// The allocation counter at the first and at the latest idle read: every look at the
+    /// network lies between them.
+    idle_heap: Option<(usize, usize)>,
     out: Vec<u8>,
     clock: u64,
 }
@@ -349,11 +360,17 @@ impl Scripted {
         Scripted {
             script: script.to_vec(),
             typed: 0,
+            idle: 0,
+            idle_heap: None,
             // Room for the whole transcript up front: a transcript that grew would be counted
             // as the engine's allocation.
             out: Vec::with_capacity(TRANSCRIPT_CAP),
             clock: 0,
         }
+    }
+    fn idling(mut self, reads: usize) -> Self {
+        self.idle = reads;
+        self
     }
     fn transcript(&self) -> String {
         String::from_utf8_lossy(&self.out).into_owned()
@@ -364,7 +381,15 @@ impl Machine for Scripted {
     fn input(&mut self) -> Input {
         let byte = self.script.get(self.typed).copied();
         self.typed += 1;
-        byte.map_or(Input::Closed, Input::Byte)
+        match byte {
+            Some(b) => Input::Byte(b),
+            None if self.typed <= self.script.len() + self.idle => {
+                let heap = allocated();
+                self.idle_heap = Some((self.idle_heap.map_or(heap, |(first, _)| first), heap));
+                Input::Idle
+            }
+            None => Input::Closed,
+        }
     }
     fn output(&mut self, bytes: &[u8]) {
         self.out.extend_from_slice(bytes);
@@ -411,7 +436,7 @@ fn the_machine_answers_a_prompt_over_its_serial_line() {
     script.extend_from_slice(&[b'x'; PROMPT_CAP + 1]);
     script.push(b'\n');
     let mut m = Scripted::new(&script);
-    assert_eq!(appliance::run(&dev, &mut m), Ok(()));
+    assert_eq!(appliance::run(&dev, &mut m, &mut NoDoor), Ok(()));
     let t = m.transcript();
 
     let want = engine()
@@ -458,7 +483,10 @@ fn a_refused_model_stops_the_machine_and_leaves_the_volume_alone() {
     let dev = volume(&model);
     let before = dev.snapshot();
     let mut m = Scripted::new(b"Once upon a time\n");
-    assert_eq!(appliance::run(&dev, &mut m), Err(ModelRefusal::Version));
+    assert_eq!(
+        appliance::run(&dev, &mut m, &mut NoDoor),
+        Err(ModelRefusal::Version)
+    );
     let t = m.transcript();
     assert!(
         t.contains("[infer] MODEL REFUSED: Version - the volume is untouched"),
@@ -596,4 +624,269 @@ fn a_model_over_the_bound_is_refused_before_its_tensors_are_read() {
         appliance::load_within(&watched, BLOCK_SIZE).err(),
         Some(ModelRefusal::NoMemory)
     );
+}
+
+/// The fixture or the real model with metadata inserted ahead of its first key: `kv` is one or
+/// more whole key/value records. A padding key the engine does not read rounds the insertion up
+/// to the file's alignment, so the data section stays where its directory says it is.
+fn with_metadata(model: &[u8], kv: &[u8], records: u64) -> Vec<u8> {
+    const KEYS_AT: usize = 16;
+    const FIRST_KEY_AT: usize = 24;
+    const ALIGNMENT: usize = 32;
+    let mut pad = Vec::new();
+    pad.extend_from_slice(&12u64.to_le_bytes());
+    pad.extend_from_slice(b"aletheia.pad");
+    pad.extend_from_slice(&9u32.to_le_bytes()); // an array
+    pad.extend_from_slice(&0u32.to_le_bytes()); // of u8
+    let fill = (ALIGNMENT - (kv.len() + pad.len() + 8) % ALIGNMENT) % ALIGNMENT;
+    pad.extend_from_slice(&(fill as u64).to_le_bytes());
+    pad.resize(pad.len() + fill, 0);
+    assert_eq!((kv.len() + pad.len()) % ALIGNMENT, 0);
+
+    let keys = u64::from_le_bytes(model[KEYS_AT..FIRST_KEY_AT].try_into().unwrap());
+    let mut out = model[..KEYS_AT].to_vec();
+    out.extend_from_slice(&(keys + records + 1).to_le_bytes());
+    out.extend_from_slice(kv);
+    out.extend_from_slice(&pad);
+    out.extend_from_slice(&model[FIRST_KEY_AT..]);
+    out
+}
+
+/// `aletheia.serve.port` as a record whose value is `value` of GGUF type `kind`.
+fn serve_key(kind: u32, value: &[u8]) -> Vec<u8> {
+    let key = gguf::SERVE_PORT_KEY;
+    let mut kv = (key.len() as u64).to_le_bytes().to_vec();
+    kv.extend_from_slice(key);
+    kv.extend_from_slice(&kind.to_le_bytes());
+    kv.extend_from_slice(value);
+    kv
+}
+
+const GGUF_U16: u32 = 2;
+const GGUF_U32: u32 = 4;
+const GGUF_I32: u32 = 5;
+const GGUF_BOOL: u32 = 7;
+const GGUF_STRING: u32 = 8;
+
+fn asking(model: &[u8], port: u32) -> Vec<u8> {
+    with_metadata(model, &serve_key(GGUF_U32, &port.to_le_bytes()), 1)
+}
+
+#[test]
+fn a_model_asks_to_be_served_in_one_key_and_anything_else_there_is_not_a_port() {
+    use gguf::ServeKey;
+    let model = build_model(SEED);
+    let serve = |kind: u32, value: &[u8]| {
+        gguf::parse(&with_metadata(&model, &serve_key(kind, value), 1))
+            .unwrap()
+            .serve
+    };
+    assert_eq!(gguf::parse(&model).unwrap().serve, ServeKey::Absent);
+    assert_eq!(
+        serve(GGUF_U32, &7777u32.to_le_bytes()),
+        ServeKey::Port(7777)
+    );
+    assert_eq!(serve(GGUF_U16, &443u16.to_le_bytes()), ServeKey::Port(443));
+    assert_eq!(
+        serve(GGUF_I32, &65535i32.to_le_bytes()),
+        ServeKey::Port(65535)
+    );
+    assert_eq!(serve(GGUF_U32, &0u32.to_le_bytes()), ServeKey::Malformed);
+    assert_eq!(
+        serve(GGUF_U32, &65536u32.to_le_bytes()),
+        ServeKey::Malformed
+    );
+    assert_eq!(serve(GGUF_I32, &(-1i32).to_le_bytes()), ServeKey::Malformed);
+    assert_eq!(serve(GGUF_BOOL, &[1]), ServeKey::Malformed);
+    let mut text = 4u64.to_le_bytes().to_vec();
+    text.extend_from_slice(b"7777");
+    assert_eq!(serve(GGUF_STRING, &text), ServeKey::Malformed);
+    // The key changes nothing else: the same model, the same tokens.
+    let want = Engine::load(model.clone(), N_CTX)
+        .unwrap()
+        .generate(b"ab cd", 24, |_| {})
+        .unwrap();
+    let got = Engine::load(asking(&model, 7777), N_CTX)
+        .unwrap()
+        .generate(b"ab cd", 24, |_| {})
+        .unwrap();
+    assert_eq!(got, want);
+    // A file cut inside the key is cut short, like any other.
+    let cut = with_metadata(&model, &serve_key(GGUF_U32, &7777u32.to_le_bytes()), 1);
+    assert_eq!(
+        gguf::parse(&cut[..24 + 8 + 19 + 4 + 2]).err(),
+        Some(ModelRefusal::Truncated)
+    );
+}
+
+/// A door over a scripted peer, which counts how often it was opened.
+struct PeerDoor {
+    link: &'static dialer::Dialer,
+    opened: usize,
+}
+
+impl PeerDoor {
+    fn calling(question: &'static [u8]) -> Self {
+        PeerDoor {
+            link: Box::leak(Box::new(dialer::Dialer::asking(
+                dialer::Peer::Asks,
+                question,
+                appliance::NET_REPLY_CAP,
+            ))),
+            opened: 0,
+        }
+    }
+}
+
+impl Door for PeerDoor {
+    fn open(&mut self) -> Result<&'static dyn ServerLink, &'static str> {
+        self.opened += 1;
+        Ok(self.link)
+    }
+    fn iss(&mut self, _: [u8; 4], _: u16, _: [u8; 4], _: u16) -> u32 {
+        dialer::LISTENER_ISS
+    }
+    fn seed(&mut self) -> &'static str {
+        "a test"
+    }
+}
+
+/// Serial reads that find the line idle: each is one look at the network.
+const LOOKS: usize = 64;
+const NET_PROMPT: &[u8] = b"Once upon a time\n";
+
+#[test]
+fn a_model_that_asks_is_served_on_both_doors_with_the_same_tokens() {
+    let dev = volume(&asking(
+        &std::fs::read(MODEL).unwrap(),
+        dialer::LISTEN_PORT as u32,
+    ));
+    let before = dev.snapshot();
+    let mut door = PeerDoor::calling(NET_PROMPT);
+    // The operator types a different prompt, then leaves the line idle while a peer calls.
+    let mut m = Scripted::new(b"The big dog\n").idling(LOOKS);
+    assert_eq!(appliance::run(&dev, &mut m, &mut door), Ok(()));
+    let t = m.transcript();
+    assert_eq!(door.opened, 1);
+
+    assert!(
+        t.contains("[infer] network proved: tcp 9, tcpconn 25, tcpnet 6, netguard 10 invariants"),
+        "{t}"
+    );
+    assert!(
+        t.contains("[infer] SERVING on 10.0.2.15:7777, one prompt per connection; sequence numbers keyed from a test"),
+        "{t}"
+    );
+    assert!(t.contains("[infer] no authentication:"), "{t}");
+    let ready = t.find("[infer] READY").unwrap();
+    assert!(t.find("[infer] SERVING").unwrap() < ready, "{t}");
+    // The serial door still answers, in the same boot.
+    assert!(t.contains("infer> The big dog\n| "), "{t}");
+    // The network door: who called and what it cost. Never what the peer sent.
+    let served = format!(
+        "[infer] served 10.0.2.2:49152: {} byte(s) asked, 5 prompt + 507 new tokens, stop ContextFull, ",
+        NET_PROMPT.len()
+    );
+    assert!(t.contains(&served), "{t}");
+    let line = t.lines().find(|l| l.starts_with("[infer] served")).unwrap();
+    assert!(line.contains(" 0 B allocated, 0 clamps, digest "), "{line}");
+    assert!(line.ends_with(SERIAL_DIGEST), "{line}");
+    // The model may say those words itself, behind its mark; the machine's voice never does.
+    assert!(
+        t.lines()
+            .all(|l| l.starts_with(MODEL_VOICE) || !l.contains("Once upon")),
+        "the peer's text reached the serial line: {t}"
+    );
+    // Serving the peer, and every look at a quiet network after it, allocated nothing: on a
+    // heap that never frees, a look that allocates is a machine that stops.
+    let (first, last) = m.idle_heap.unwrap();
+    assert_eq!(last - first, 0, "the looks at the network allocated");
+
+    // What the peer received: the model behind its mark, then one machine line with the digest
+    // the host computes for this prompt.
+    let answer = String::from_utf8(door.link.answer()).unwrap();
+    assert!(
+        answer.starts_with("| , there was a little girl named Lily."),
+        "{answer}"
+    );
+    assert!(
+        answer.ends_with(&format!(
+            "[infer] 5 prompt + 507 new tokens, stop ContextFull, digest {SERIAL_DIGEST}\n"
+        )),
+        "{answer}"
+    );
+    for l in answer.lines() {
+        assert!(
+            l.starts_with("| ") || l.starts_with("[infer] "),
+            "unattributed {l:?}"
+        );
+    }
+    assert!(dev.snapshot() == before);
+}
+
+#[test]
+fn a_network_device_is_not_consent_and_a_key_that_is_not_a_port_opens_nothing() {
+    let model = std::fs::read(MODEL).unwrap();
+    let mut text = 4u64.to_le_bytes().to_vec();
+    text.extend_from_slice(b"7777");
+    let cases: [(Vec<u8>, Option<&str>); 3] = [
+        (model.clone(), None),
+        (
+            with_metadata(&model, &serve_key(GGUF_STRING, &text), 1),
+            Some("[infer] NETWORK REFUSED: the model's aletheia.serve.port is not a port (1..65535) - serial only"),
+        ),
+        (asking(&model, 0), Some("[infer] NETWORK REFUSED: the model's aletheia.serve.port is not a port")),
+    ];
+    for (file, refusal) in cases {
+        let mut door = PeerDoor::calling(NET_PROMPT);
+        let mut m = Scripted::new(b"Once upon a time\n").idling(LOOKS);
+        assert_eq!(appliance::run(&volume(&file), &mut m, &mut door), Ok(()));
+        let t = m.transcript();
+        assert_eq!(door.opened, 0, "{t}");
+        assert!(door.link.answered(b""), "{t}");
+        assert!(
+            !t.contains("SERVING") && !t.contains("network proved"),
+            "{t}"
+        );
+        assert_eq!(t.contains("NETWORK"), refusal.is_some(), "{t}");
+        if let Some(line) = refusal {
+            assert!(t.contains(line), "{t}");
+        }
+        // The serial door answers all the same.
+        assert!(t.contains(SERIAL_DIGEST), "{t}");
+    }
+}
+
+#[test]
+fn a_model_that_asks_on_a_machine_with_no_network_is_told_so_and_serves_its_serial_line() {
+    let dev = volume(&asking(&std::fs::read(MODEL).unwrap(), 7777));
+    let mut m = Scripted::new(b"Once upon a time\n").idling(LOOKS);
+    assert_eq!(appliance::run(&dev, &mut m, &mut NoDoor), Ok(()));
+    let t = m.transcript();
+    assert!(
+        t.contains("[infer] NETWORK REFUSED: this machine has no network device - serial only"),
+        "{t}"
+    );
+    assert!(!t.contains("SERVING") && t.contains(SERIAL_DIGEST), "{t}");
+}
+
+#[test]
+fn a_peer_that_sends_no_prompt_or_too_long_a_one_is_refused_by_name() {
+    const NOTHING: &[u8] = b"\n";
+    const TOO_LONG: &[u8] = &[b'x'; PROMPT_CAP + 40];
+    for (question, name) in [(NOTHING, "EmptyPrompt"), (TOO_LONG, "PromptTooLong")] {
+        let dev = volume(&asking(
+            &std::fs::read(MODEL).unwrap(),
+            dialer::LISTEN_PORT as u32,
+        ));
+        let mut door = PeerDoor::calling(question);
+        let mut m = Scripted::new(b"").idling(LOOKS);
+        assert_eq!(appliance::run(&dev, &mut m, &mut door), Ok(()));
+        let t = m.transcript();
+        assert!(t.contains(&format!("byte(s) asked, refused {name}")), "{t}");
+        assert_eq!(
+            String::from_utf8(door.link.answer()).unwrap(),
+            format!("[infer] refused: {name}\n")
+        );
+    }
 }
