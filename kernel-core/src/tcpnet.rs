@@ -198,14 +198,20 @@ pub trait ServerLink {
     fn local_ip(&self) -> [u8; 4];
 }
 
-/// How long a listener waits: poll turns in all, device polls per turn, and the caller's own
-/// clock ticks in all, whichever runs out first. The ticks are what make the wait mean the same
-/// on a fast machine and a slow one; the turns bound it where the clock does not move.
+/// How long a listener waits, in the caller's own clock ticks, which are what make a wait mean
+/// the same on a fast machine and a slow one; and in poll turns, which bound it where the clock
+/// does not move.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ServePlan {
+    /// Poll turns in all.
     pub budget: u64,
+    /// Device polls one turn waits for a frame.
     pub spins_per_turn: u64,
+    /// Ticks to wait for a peer while nobody has called.
     pub ticks: u64,
+    /// Ticks a peer that completed the handshake has to be served in, restarted when its answer
+    /// is ready. One that overstays is reset.
+    pub peer_ticks: u64,
 }
 
 /// What one received Ethernet frame is to a listener.
@@ -267,13 +273,17 @@ pub struct Served {
     pub half_open_dropped: u64,
 }
 
-/// Serve one peer: listen on `conn`'s port, take the first peer that completes the handshake,
-/// collect its request into `request`, answer with `reply`, and close.
-///
-/// The request is whole when it holds a line end, when the peer closes its sending half, or
-/// when `request` is full — whichever comes first. `iss` chooses the initial sequence number
-/// for a peer once it is known (RFC 6528 keys it on the 4-tuple). Every wait is bounded by
-/// `plan`; a port nobody calls costs the budget and says so by name.
+/// What a served peer is answered with.
+pub enum Answer<'a> {
+    /// The same bytes, whatever was asked.
+    Fixed(&'a [u8]),
+    /// Computed from the request once it is whole: the function writes into the buffer and
+    /// returns how many bytes it wrote. The buffer is the caller's, so a server that answers
+    /// peer after peer allocates it once.
+    Computed(&'a mut [u8], &'a mut dyn FnMut(&[u8], &mut [u8]) -> usize),
+}
+
+/// [`serve`] with a reply that does not depend on the request.
 pub fn serve_once<L: ServerLink + ?Sized>(
     link: &L,
     conn: &mut Connection,
@@ -283,19 +293,66 @@ pub fn serve_once<L: ServerLink + ?Sized>(
     reply: &[u8],
     now: &mut dyn FnMut() -> u64,
 ) -> Result<Served, LinkError> {
+    serve(link, conn, plan, iss, request, Answer::Fixed(reply), now)
+}
+
+/// Serve one peer: listen on `conn`'s port, take the first peer that completes the handshake,
+/// collect its request into `request`, answer it, and close.
+///
+/// The request is whole when it holds a line end, when the peer closes its sending half, or
+/// when `request` is full — whichever comes first. `iss` chooses the initial sequence number
+/// for a peer once it is known (RFC 6528 keys it on the 4-tuple).
+///
+/// Every wait is bounded and each bound has one owner. Waiting for a peer costs at most
+/// `plan.ticks` and says so by name. A half-open peer holds the port for the connection's own
+/// retransmission budget. A peer that completed the handshake has `plan.peer_ticks`, restarted
+/// when its answer is ready, and is reset if it overstays: it is told, never silently dropped.
+///
+/// `conn` may already be listening, so a server that calls this again and again keeps its port
+/// open between calls.
+pub fn serve<L: ServerLink + ?Sized>(
+    link: &L,
+    conn: &mut Connection,
+    plan: ServePlan,
+    iss: &mut dyn FnMut([u8; 4], u16) -> u32,
+    request: &mut [u8],
+    mut answer: Answer<'_>,
+    now: &mut dyn FnMut() -> u64,
+) -> Result<Served, LinkError> {
     let mut tx = [0u8; TX_BUF_MIN];
     let mut rx = [0u8; TX_BUF_MIN];
     let mut out = Served::default();
-    conn.listen().map_err(|_| LinkError::ConnectionEnded)?;
+    if conn.state() != TcpState::Listen {
+        conn.listen().map_err(|_| LinkError::ConnectionEnded)?;
+    }
     let mut station = [0u8; 6];
     let mut peer_closed = false;
+    let mut answered = false;
+    let mut computed = 0usize;
     let mut offered = 0usize;
     let mut closing = false;
-    let started = now();
+    let waiting_since = now();
+    let mut peer_since: Option<u64> = None;
 
     for turn in 0..plan.budget {
-        if now().saturating_sub(started) >= plan.ticks {
-            break;
+        let t = now();
+        match conn.state() {
+            TcpState::Listen => {
+                if t.saturating_sub(waiting_since) >= plan.ticks {
+                    break;
+                }
+            }
+            // Bounded by the connection's own retransmission budget.
+            TcpState::SynReceived => {}
+            _ => {
+                let since = *peer_since.get_or_insert(t);
+                if t.saturating_sub(since) >= plan.peer_ticks {
+                    if let Some(n) = conn.abort(&mut tx) {
+                        link.send_to(station, &tx[..n])?;
+                    }
+                    return Err(LinkError::BudgetSpent);
+                }
+            }
         }
         out.turns = turn + 1;
 
@@ -360,10 +417,22 @@ pub fn serve_once<L: ServerLink + ?Sized>(
             || out.received == request.len()
             || request[..out.received].contains(&b'\n');
         let open = matches!(conn.state(), TcpState::Established | TcpState::CloseWait);
-        if open && whole && offered < reply.len() {
+        if open && whole && !answered {
+            answered = true;
+            if let Answer::Computed(buf, compute) = &mut answer {
+                computed = compute(&request[..out.received], buf).min(buf.len());
+                // Computing may take as long as it takes; the peer's time starts over.
+                peer_since = Some(now());
+            }
+        }
+        let reply: &[u8] = match &answer {
+            Answer::Fixed(reply) => reply,
+            Answer::Computed(buf, _) => &buf[..computed],
+        };
+        if open && answered && offered < reply.len() {
             offered += conn.send(&reply[offered..]).unwrap_or(0);
         }
-        if open && whole && offered == reply.len() && !closing && conn.unacked() == 0 {
+        if open && answered && offered == reply.len() && !closing && conn.unacked() == 0 {
             closing = true;
             let _ = conn.close();
         }
@@ -375,7 +444,8 @@ pub fn serve_once<L: ServerLink + ?Sized>(
     Err(LinkError::BudgetSpent)
 }
 
-/// How long the console's `listen` waits for a peer, in seconds.
+/// How long the console's `listen` waits for a peer, and how long a peer that called has to be
+/// served in, in seconds each.
 pub const LISTEN_WAIT_SECONDS: u64 = 30;
 /// Device polls one turn of a listener waits for a frame.
 pub const LISTEN_SPINS_PER_TURN: u64 = 20_000;
@@ -400,6 +470,7 @@ pub fn listen_once<L: ServerLink + ?Sized>(
         budget: u64::MAX,
         spins_per_turn: LISTEN_SPINS_PER_TURN,
         ticks: hz.saturating_mul(LISTEN_WAIT_SECONDS),
+        peer_ticks: hz.saturating_mul(LISTEN_WAIT_SECONDS),
     };
     match serve_once(link, &mut conn, plan, iss, request, reply, now) {
         Ok(served) => Ok(served),
@@ -456,6 +527,7 @@ pub mod dialer {
         budget: 1200,
         spins_per_turn: 1,
         ticks: u64::MAX,
+        peer_ticks: u64::MAX,
     };
 
     /// What the peer does.
@@ -475,6 +547,8 @@ pub mod dialer {
         ClosesWithoutLineEnd,
         /// A stranger's lone SYN arrives first; the real caller dials long afterwards.
         StrangerFirst,
+        /// Completes the handshake and then says nothing at all.
+        ConnectsAndSaysNothing,
     }
 
     struct State {
@@ -531,6 +605,11 @@ pub mod dialer {
             st.answer[..st.answer_len] == *expected
         }
 
+        /// Where the caller's own connection stands.
+        pub fn caller_state(&self) -> TcpState {
+            self.state.borrow().client.state()
+        }
+
         /// The station the listener last sent a datagram to.
         pub fn station_answered(&self) -> [u8; 6] {
             self.state.borrow().station_answered
@@ -574,7 +653,8 @@ pub mod dialer {
             } else if self.peer == Peer::SilentAfterSyn {
                 return Ok(None);
             }
-            if st.client.state() == TcpState::Established && !st.asked {
+            let speaks = self.peer != Peer::ConnectsAndSaysNothing;
+            if st.client.state() == TcpState::Established && !st.asked && speaks {
                 let question = match self.peer {
                     Peer::ClosesWithoutLineEnd => &QUESTION[..QUESTION.len() - 1],
                     _ => QUESTION,
@@ -923,11 +1003,13 @@ pub fn tcpnet_suite(
             budget: 12,
             spins_per_turn: 1,
             ticks: u64::MAX,
+            peer_ticks: u64::MAX,
         });
         let by_clock = silence(ServePlan {
             budget: u64::MAX,
             spins_per_turn: 1,
             ticks: 9,
+            peer_ticks: u64::MAX,
         });
         let unserved = (Err(LinkError::BudgetSpent), TcpState::Listen, 0);
         check!(
@@ -1096,6 +1178,116 @@ mod tests {
         let (full, link) = served(dialer::Peer::Asks, 3);
         assert_eq!(full.map(|s| s.received), Ok(3));
         assert!(link.answered(dialer::ANSWER));
+    }
+
+    /// A peer that completed the handshake has its own time, and one that overstays is RESET:
+    /// it learns the connection is over instead of retransmitting to a machine that left.
+    #[test]
+    fn a_peer_that_connects_and_says_nothing_is_reset_when_its_time_is_up() {
+        let link = dialer::Dialer::new(dialer::Peer::ConnectsAndSaysNothing);
+        let mut conn = Connection::listener(dialer::LISTENER, dialer::LISTEN_PORT, dialer::RTO);
+        let mut request = [0u8; 16];
+        let mut tick = 0u64;
+        let plan = ServePlan {
+            peer_ticks: 200,
+            ..dialer::PLAN
+        };
+        let got = serve_once(
+            &link,
+            &mut conn,
+            plan,
+            &mut |_, _| dialer::LISTENER_ISS,
+            &mut request,
+            dialer::ANSWER,
+            &mut || {
+                tick += 1;
+                tick
+            },
+        );
+        assert_eq!(got, Err(LinkError::BudgetSpent));
+        assert_eq!(conn.state(), TcpState::Closed);
+        assert_eq!(link.caller_state(), TcpState::Closed);
+    }
+
+    /// The wait for a peer does not cut a peer that has already called: the caller's clock is
+    /// far past `ticks` before this peer is done, and it is served all the same.
+    #[test]
+    fn the_wait_for_a_peer_does_not_cut_one_that_is_being_served() {
+        let link = dialer::Dialer::new(dialer::Peer::Asks);
+        let mut conn = Connection::listener(dialer::LISTENER, dialer::LISTEN_PORT, dialer::RTO);
+        let mut request = [0u8; 16];
+        let mut tick = 0u64;
+        let plan = ServePlan {
+            ticks: 8,
+            ..dialer::PLAN
+        };
+        let got = serve_once(
+            &link,
+            &mut conn,
+            plan,
+            &mut |_, _| dialer::LISTENER_ISS,
+            &mut request,
+            dialer::ANSWER,
+            &mut || {
+                tick += 1;
+                tick
+            },
+        );
+        assert!(got.is_ok(), "{got:?}");
+        assert!(tick > 8 && link.answered(dialer::ANSWER));
+    }
+
+    /// An answer computed from the request, and a listener that keeps its port between calls:
+    /// one connection value serves a first peer, waits out a silence still listening, and serves
+    /// a second.
+    #[test]
+    fn a_listener_computes_its_answer_and_keeps_its_port_between_peers() {
+        let mut conn = Connection::listener(dialer::LISTENER, dialer::LISTEN_PORT, dialer::RTO);
+        let mut tick = 0u64;
+        let mut answer_buf = [0u8; 16];
+        let mut round = |link: &dialer::Dialer, conn: &mut Connection, plan: ServePlan| {
+            let mut request = [0u8; 16];
+            let mut shout = |asked: &[u8], out: &mut [u8]| {
+                out[..asked.len()].copy_from_slice(asked);
+                out[..asked.len()].make_ascii_uppercase();
+                asked.len()
+            };
+            serve(
+                link,
+                conn,
+                plan,
+                &mut |_, _| dialer::LISTENER_ISS,
+                &mut request,
+                Answer::Computed(&mut answer_buf, &mut shout),
+                &mut || {
+                    tick += 1;
+                    tick
+                },
+            )
+        };
+        let first = dialer::Dialer::new(dialer::Peer::Asks);
+        assert!(round(&first, &mut conn, dialer::PLAN).is_ok());
+        assert!(first.answered(b"PING\n"));
+
+        let nobody = dialer::Dialer::new(dialer::Peer::Absent);
+        let brief = ServePlan {
+            ticks: 20,
+            ..dialer::PLAN
+        };
+        assert_eq!(
+            round(&nobody, &mut conn, brief),
+            Err(LinkError::BudgetSpent)
+        );
+        assert_eq!(conn.state(), TcpState::Listen);
+        // Still listening: the next call takes a peer without closing the port in between.
+        assert_eq!(
+            round(&nobody, &mut conn, brief),
+            Err(LinkError::BudgetSpent)
+        );
+
+        let second = dialer::Dialer::new(dialer::Peer::Asks);
+        assert!(round(&second, &mut conn, dialer::PLAN).is_ok());
+        assert!(second.answered(b"PING\n"));
     }
 
     /// A link that records what was sent and plays back a fixed list of arrivals.

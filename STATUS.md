@@ -1271,6 +1271,16 @@ scripts/vm-e2e-vbox.sh (VirtualBox, the second-hypervisor rung), and scripts/des
 - Fresh same-host/same-QEMU comparative measurement (`BOOT_SAMPLES=3`, `WORKLOAD_OPS=12`) passed: Aletheia median boot **8,193 ms** vs Linux **4,149 ms**, idle host CPU **5.3%** vs **1.1%**, typed echo **7 ms/op** vs **39 ms/op**. The boot-path asymmetry and TCG variability remain documented; no overall speed winner is claimed.
 - QEMU still reports no architectural HWP actuator. Physical unlocked-ratio/voltage overclocking remains hardware-qualified work only; no unsafe or synthetic OC claim was introduced.
 
+### 2026-12-08 — the peer's FIN is acknowledged; a pump a server can loop on (ADR-276 addendum)
+
+- A bug as old as the TCP stack (ADR-138): in TIME-WAIT the acknowledgement of the peer's FIN was
+  marked due and never sent, so every peer of `tcp`, `tls`, `https` and the browser retransmitted
+  its FIN to a machine that had stopped answering. It is sent now, and again for a retransmitted
+  FIN. No gate had seen it; a host test fails on the old code.
+- The server pump no longer cuts a live peer when the wait for a peer runs out: each bound has one
+  owner, and a peer that overstays its own is reset, not dropped. The pump is re-enterable and can
+  compute its answer from the request. Boot invariant names and counts are unchanged.
+
 ### 2026-12-08 — a listening socket (ADR-276)
 
 - The TCP stack can be dialled: `Connection` gains LISTEN and SYN-RECEIVED, `listen()` and

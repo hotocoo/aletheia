@@ -53,8 +53,8 @@ This machine could dial out and could not be dialled. Every network feature so f
   asked, and nothing else. It is called from the listener's receive path, so the machine answers
   ARP only while a `listen` is waiting, which is exactly when a peer needs it; a sender that is a group or zero address, or is not the frame's own
   source, is not answered (the tests a reply's sender already had to pass).
-* **`listen PORT TEXT`** on the console: wait up to 30 s for one peer, print who called and what
-  it sent (shown, never executed, like `tcp`'s answer), answer `TEXT`, close. A write to the
+* **`listen PORT TEXT`** on the console: wait up to 30 s for a peer to call (a peer that called
+  has 30 s of its own, see the addendum), print who called and what it sent (shown, never executed, like `tcp`'s answer), answer `TEXT`, close. A write to the
   world, authorized and classified as one (`aletheia/src/console_ops.rs`: destructive, so the
   hosted Core asks for approval).
 
@@ -112,3 +112,35 @@ and the e1000 agree on what a listener hears.
 * **Not yet the inference engine's network door.** Serving prompts over TCP is now possible to
   build and is not built here: the engine's mode starts no network (ADR-274).
 * **No TLS server.** The TLS stack is a client.
+
+## Addendum (2026-12-08): what a pump needs before a server can loop on it
+
+Written the same day, before anything was built on `serve_once`. Four things, one of them a bug
+far older than this ADR.
+
+* **The peer's FIN was never acknowledged.** Since ADR-138, a connection that reached TIME-WAIT
+  marked the acknowledgement of the peer's FIN as due and then transmitted nothing: `poll_transmit`
+  answered `None` in that state. Every peer of every conversation this stack has had (`tcp`, `tls`,
+  `https`, the browser) retransmitted its FIN to a machine that had stopped answering, until its
+  own timer gave up. No gate saw it, because each gate's peer had its answer by then. The
+  acknowledgement is now sent once, and once more for each retransmitted FIN.
+  `kernel-core/tests/tcp.rs` `the_peers_fin_is_acknowledged_once_and_again_when_it_is_retransmitted`
+  fails on the old code.
+* **The wait cut live peers.** `ServePlan::ticks` ended the pump in any state, so `listen` dropped
+  a peer that called at second 29, mid-answer, with no reset. Each bound now has one owner: `ticks`
+  bounds the wait while nobody has called; a half-open peer is bounded by the connection's own
+  retransmission budget; a peer that completed the handshake has `peer_ticks`, restarted when its
+  answer is ready. One that overstays is **reset** (`Connection::abort`), so it is told.
+* **The pump is re-enterable.** `serve` leaves a listening connection listening, so a server that
+  calls it again and again keeps its port between calls.
+* **The answer can be computed from the request** (`Answer::Computed`), into a buffer the caller
+  owns. `serve_once` is `serve` with a fixed answer.
+
+The six `tcpnet` and twenty-five `tcpconn` boot invariants pass unchanged, by name and count.
+Unit tests added in `kernel-core/src/tcpnet.rs`: a peer that connects and says nothing is reset
+when its time is up and its own connection ends; a peer already being served is not cut by the
+wait for a peer; one connection value serves a peer with a computed answer, waits out two silences
+still listening, and serves a second.
+
+Still not done: no TIME-WAIT linger. A listener that is asked to listen again forgets the last
+peer at once, so a FIN retransmitted after that is not acknowledged a second time.

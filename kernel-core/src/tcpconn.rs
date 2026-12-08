@@ -292,6 +292,29 @@ impl Connection {
         TcpEvent::Incoming
     }
 
+    /// Give up on the peer and TELL it: one reset at the next byte this side would send (RFC 793
+    /// section 3.4), then closed. For a peer that is still there but has had its time; a peer that
+    /// is simply dropped keeps retransmitting to a machine that has stopped answering.
+    pub fn abort(&mut self, buf: &mut [u8]) -> Option<usize> {
+        if matches!(
+            self.state,
+            TcpState::Closed | TcpState::Listen | TcpState::TimeWait
+        ) {
+            return None;
+        }
+        let seg = Segment {
+            seq: self.snd_nxt,
+            ack: self.rcv_nxt,
+            flags: RST | ACK,
+            window: 0,
+            payload: &[],
+        };
+        self.state = TcpState::Closed;
+        self.send_len = 0;
+        self.in_flight = 0;
+        self.emit(buf, seg)
+    }
+
     /// Give up on a peer whose handshake never finished, and listen again.
     fn back_to_listen(&mut self) {
         self.remote = [0; 4];
@@ -424,7 +447,14 @@ impl Connection {
             return self.on_reset(seg);
         }
         match self.state {
-            TcpState::Closed | TcpState::TimeWait => TcpEvent::Nothing,
+            TcpState::Closed => TcpEvent::Nothing,
+            // The peer's FIN again: it did not hear our acknowledgement, so it is owed another.
+            TcpState::TimeWait => {
+                if seg.has(FIN) && seg.seq.wrapping_add(1) == self.rcv_nxt {
+                    self.ack_due = true;
+                }
+                TcpEvent::Nothing
+            }
             // A listener has no peer, so the 4-tuple check above already refused this segment;
             // a peer is only ever taken through `accept`.
             TcpState::Listen => TcpEvent::Refused(TcpRefusal::NotASyn),
@@ -646,7 +676,10 @@ impl Connection {
         }
         let expired = now.saturating_sub(self.last_tx) >= self.rto;
         match self.state {
-            TcpState::Closed | TcpState::TimeWait | TcpState::Listen => None,
+            TcpState::Closed | TcpState::Listen => None,
+            // Over for this stack, but the peer's FIN is still acknowledged: without that the
+            // peer retransmits its FIN to a machine that has stopped answering.
+            TcpState::TimeWait => self.ack_due.then(|| self.poll_open(now, false, buf))?,
             TcpState::SynSent | TcpState::SynReceived => {
                 // The SYN backs off (RFC 6298 section 5.5): each unanswered SYN doubles the wait
                 // before the next, so five tries cover ~31 RTOs rather than 5. With a fixed RTO a

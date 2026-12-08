@@ -511,3 +511,50 @@ fn a_blind_reset_must_hit_the_exact_sequence_number() {
         TcpEvent::Ended(TcpRefusal::Reset)
     );
 }
+
+/// The peer's FIN is acknowledged even after this side considers the connection over. Before
+/// ADR-277 the acknowledgement was marked due and never sent: `poll_transmit` answered nothing
+/// in TIME-WAIT, so every peer retransmitted its FIN to a machine that had stopped answering.
+#[test]
+fn the_peers_fin_is_acknowledged_once_and_again_when_it_is_retransmitted() {
+    let mut c = Connection::new(CLIENT, CPORT, SERVER, SPORT, RTO);
+    let mut tx = [0u8; TX_BUF_MIN];
+    // A segment as the server would send it, through the real builder and parser.
+    let from_server = |c: &mut Connection, seq: u32, ack: u32, flags: u8, now: u64| {
+        let mut wire = [0u8; TX_BUF_MIN];
+        let seg = Segment {
+            seq,
+            ack,
+            flags,
+            window: 4096,
+            payload: &[],
+        };
+        let n = build_segment(&mut wire, 1, SERVER, CLIENT, SPORT, CPORT, &seg)
+            .unwrap()
+            .len();
+        feed(c, &wire[..n], now)
+    };
+    c.open(0x1000, 0).unwrap();
+    c.poll_transmit(0, &mut tx);
+    from_server(&mut c, 0x5000, 0x1001, SYN | ACK, 1);
+    while c.poll_transmit(1, &mut tx).is_some() {}
+    c.close().unwrap();
+    c.poll_transmit(2, &mut tx).expect("our FIN");
+    from_server(&mut c, 0x5001, 0x1002, ACK, 3);
+    assert_eq!(c.state(), TcpState::FinWait2);
+    from_server(&mut c, 0x5001, 0x1002, ACK | FIN, 4);
+    assert_eq!(c.state(), TcpState::TimeWait);
+
+    let fin_acked = |c: &mut Connection, tx: &mut [u8], now: u64| {
+        let n = c.poll_transmit(now, tx)?;
+        let ip = parse_ipv4(&tx[..n]).ok()?;
+        let seg = parse_tcp(&ip).ok()?;
+        Some(seg.flags == ACK && seg.ack == 0x5002 && seg.seq == 0x1002)
+    };
+    assert_eq!(fin_acked(&mut c, &mut tx, 5), Some(true));
+    assert_eq!(c.poll_transmit(6, &mut tx), None, "once, not on every poll");
+    // The peer did not hear it and sends its FIN again.
+    from_server(&mut c, 0x5001, 0x1002, ACK | FIN, 7);
+    assert_eq!(fin_acked(&mut c, &mut tx, 8), Some(true));
+    assert_eq!(c.poll_transmit(9, &mut tx), None);
+}
