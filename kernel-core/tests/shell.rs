@@ -1881,3 +1881,75 @@ fn an_unreadable_account_record_keeps_the_console_locked() {
     assert!(log.contains("this console is locked"), "{log}");
     assert!(!log.contains("nobody"), "{log}");
 }
+
+/// A machine with a network on which one peer is already waiting to be served.
+struct ListeningHost;
+
+impl ShellHost for ListeningHost {
+    fn arch(&self) -> &str {
+        "test-host"
+    }
+    fn uptime_ns(&self) -> u64 {
+        0
+    }
+    fn free_frames(&self) -> usize {
+        1
+    }
+    fn total_frames(&self) -> usize {
+        1
+    }
+    fn privilege(&self) -> u64 {
+        1
+    }
+    fn authorize(&self, _action: ShellAction) -> bool {
+        true
+    }
+    fn tcp_serve(
+        &self,
+        port: u16,
+        reply: &[u8],
+        request: &mut [u8],
+    ) -> Result<kernel_core::tcpnet::Served, &'static str> {
+        assert_eq!((port, reply), (7777, &b"two words"[..]));
+        let sent = b"hello\n";
+        request[..sent.len()].copy_from_slice(sent);
+        Ok(kernel_core::tcpnet::Served {
+            peer: [10, 0, 2, 2],
+            peer_port: 51000,
+            received: sent.len(),
+            ..Default::default()
+        })
+    }
+}
+
+#[test]
+fn listen_names_the_peer_and_prints_what_it_sent() {
+    let out = run_on(&ListeningHost, "listen 7777 two words\n");
+    assert!(
+        out.contains("listen 7777: 10.0.2.2:51000 sent 6 byte(s), answered 9"),
+        "{out}"
+    );
+    assert!(out.contains("hello"), "{out}");
+}
+
+#[test]
+fn listen_refuses_a_bad_port_by_usage_a_missing_network_by_name_and_a_viewer_by_role() {
+    for bad in [
+        "listen\n",
+        "listen 0 x\n",
+        "listen 70000 x\n",
+        "listen seven x\n",
+        "listen 7777\n",
+    ] {
+        assert!(
+            run_on(&ListeningHost, bad).contains("usage: listen PORT TEXT"),
+            "{bad}"
+        );
+    }
+    assert!(run("listen 7777 x\n").contains("listen: this machine has no network device"));
+    let denied = run_on(&DenyWritesHost, "listen 7777 x\n");
+    assert!(
+        !denied.contains("listen 7777:") && !denied.contains("no network device"),
+        "{denied}"
+    );
+}

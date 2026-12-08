@@ -951,6 +951,18 @@ pub trait ShellHost {
         Err("this machine has no network device")
     }
 
+    /// Wait for one peer to open a TCP connection to `port`, copy its request into `request`,
+    /// answer it with `reply` and close (ADR-276). Defaulted to a named refusal for the same
+    /// reason as `tcp_fetch`. The target owns the device, the wait and the sequence numbers.
+    fn tcp_serve(
+        &self,
+        _port: u16,
+        _reply: &[u8],
+        _request: &mut [u8],
+    ) -> Result<crate::tcpnet::Served, &'static str> {
+        Err("this machine has no network device")
+    }
+
     /// Open a TLS 1.3 conversation with `ip:port` as `server_name`, trusting exactly the Ed25519
     /// root whose public key is `pin`, send `request` protected, and copy the protected answer
     /// into `reply` (ADR-151). The operator states whom to trust on the command line; this console
@@ -1132,6 +1144,9 @@ pub const PROMPT: &str = "aletheia> ";
 
 /// Every command name, in help order. Kept next to the dispatcher so a command cannot be added
 /// without appearing in `help` (the live suite asserts the two agree).
+/// The most a peer's text the console prints for one `tcp` answer or one `listen` request.
+const NET_TEXT_CAP: usize = 512;
+
 pub const COMMANDS: &[(&str, &str)] = &[
     ("help", "list commands"),
     ("ver", "what this system is, and what it is not"),
@@ -1158,6 +1173,10 @@ pub const COMMANDS: &[(&str, &str)] = &[
     (
         "tcp ADDR PORT TEXT",
         "open a TCP connection, send TEXT, print what comes back",
+    ),
+    (
+        "listen PORT TEXT",
+        "wait for one TCP peer on PORT, print what it sends, answer TEXT and close",
     ),
     (
         "tls ADDR PORT NAME PIN TEXT",
@@ -2978,7 +2997,7 @@ pub fn execute_as<H: ShellHost, D: BlockDevice>(
             }
             // Bounded here as well as inside the stack: the console prints what comes back, and a
             // terminal is not a place to put an unbounded answer.
-            let mut reply = [0u8; 512];
+            let mut reply = [0u8; NET_TEXT_CAP];
             match host.tcp_fetch(ip, port, text.as_bytes(), &mut reply) {
                 Ok(n) => {
                     outf!(out, "tcp {}: {} byte(s) back", port, n);
@@ -2990,6 +3009,51 @@ pub fn execute_as<H: ShellHost, D: BlockDevice>(
                     }
                 }
                 Err(why) => outf!(out, "tcp: {}", why),
+            }
+        }
+        "listen" => {
+            // Listening OPENS this machine to whoever dials it, and answers them: a write to
+            // the world, authorized as one.
+            if !authorize(host, role, ShellAction::Write, out) {
+                return Outcome::Continue;
+            }
+            let (port_text, text) = split_first(rest);
+            let port = port_text.parse::<u16>().unwrap_or(0);
+            if port == 0 || text.is_empty() {
+                out("usage: listen PORT TEXT (PORT is 1..65535, TEXT is what to answer)");
+                return Outcome::Continue;
+            }
+            // Bounded here as well as inside the stack, like `tcp`'s answer.
+            let mut request = [0u8; NET_TEXT_CAP];
+            match host.tcp_serve(port, text.as_bytes(), &mut request) {
+                Ok(served) => {
+                    let p = served.peer;
+                    outf!(
+                        out,
+                        "listen {}: {}.{}.{}.{}:{} sent {} byte(s), answered {}",
+                        port,
+                        p[0],
+                        p[1],
+                        p[2],
+                        p[3],
+                        served.peer_port,
+                        served.received,
+                        text.len()
+                    );
+                    match terminal_text(&request[..served.received]) {
+                        Ok(asked) => out(asked.trim_end()),
+                        // A peer may send anything at all: shown, never executed.
+                        Err(_) => out("(the request is not text)"),
+                    }
+                    if served.half_open_dropped > 0 {
+                        outf!(
+                            out,
+                            "listen: {} peer(s) began a connection and never finished it first",
+                            served.half_open_dropped
+                        );
+                    }
+                }
+                Err(why) => outf!(out, "listen: {}", why),
             }
         }
         "tls" => {

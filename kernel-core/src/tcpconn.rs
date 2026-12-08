@@ -40,17 +40,24 @@ pub const RECV_CAP: usize = 2048;
 pub const MSS: usize = 536;
 /// The smallest buffer `poll_transmit` can ever need.
 pub const TX_BUF_MIN: usize = IPV4_HDR_MIN + TCP_HDR_MIN + MSS;
+/// The first octet from which an IPv4 address is no single host's: 224.0.0.0 and above are
+/// multicast, reserved and the broadcast address.
+const FIRST_GROUP_OCTET: u8 = 224;
 /// How many times one segment is retransmitted before the connection declares the peer gone.
 pub const MAX_RETRIES: u8 = 5;
 /// The estimated timeout never exceeds this many initial timeouts (60 s at the console's 200 ms).
 pub const RTO_CEILING: u64 = 300;
 
-/// Where the connection is. RFC 793's state names, minus the ones a client that never listens can
-/// never reach (LISTEN, SYN_RECEIVED).
+/// Where the connection is. RFC 793's state names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TcpState {
     Closed,
+    /// Waiting for any peer's SYN on this port (a passive open, ADR-276). No peer is known yet.
+    Listen,
     SynSent,
+    /// A peer's SYN was accepted and answered; its acknowledgement of ours is awaited. Bounded
+    /// in time: an unanswered SYN+ACK returns the listener to [`TcpState::Listen`].
+    SynReceived,
     Established,
     /// Our FIN is sent and unacknowledged.
     FinWait1,
@@ -94,6 +101,15 @@ pub enum TcpRefusal {
     /// a peer that sees our acknowledgements can send the exact one, so this one is answered with
     /// a challenge acknowledgement and the connection stays.
     ResetNotExact,
+    /// A listener was sent something other than a bare SYN: an acknowledgement, a reset, a FIN,
+    /// or a second SYN that is not the first one again. Dropped, and nothing is sent back.
+    NotASyn,
+    /// A SYN carrying payload. This stack keeps no bytes for a connection that does not exist.
+    SynWithData,
+    /// A SYN whose source no host can have: the zero address, a broadcast or multicast one, or
+    /// this machine's own. Answering it would send a SYN+ACK to everyone, to nobody, or to
+    /// this listener itself.
+    NoSuchPeer,
 }
 
 /// What a received segment meant to the layer above.
@@ -101,6 +117,8 @@ pub enum TcpRefusal {
 pub enum TcpEvent {
     /// Nothing that changes the caller's world.
     Nothing,
+    /// A listener accepted a peer's SYN; its own SYN+ACK is owed to the wire.
+    Incoming,
     /// The handshake completed; the connection may now carry bytes.
     Connected,
     /// Payload arrived and is readable with [`Connection::recv`].
@@ -113,7 +131,8 @@ pub enum TcpEvent {
     Refused(TcpRefusal),
 }
 
-/// One client connection.
+/// One connection: opened by this machine ([`Connection::open`]) or by a peer
+/// ([`Connection::listen`], ADR-276).
 pub struct Connection {
     state: TcpState,
     local: [u8; 4],
@@ -212,6 +231,74 @@ impl Connection {
             bytes_in: 0,
             bytes_out: 0,
         }
+    }
+
+    /// A closed listener on `local:lport`. It has no peer until [`Connection::accept`] takes one.
+    pub fn listener(local: [u8; 4], lport: u16, rto: u64) -> Self {
+        Connection::new(local, lport, [0; 4], 0, rto)
+    }
+
+    /// Wait for a peer to open a connection to this port (RFC 793's passive OPEN). Whatever an
+    /// earlier connection left in the buffers and counters is discarded: one listener serves
+    /// one peer after another, and no peer sees the last one's bytes.
+    pub fn listen(&mut self) -> Result<(), TcpRefusal> {
+        if !matches!(self.state, TcpState::Closed | TcpState::TimeWait) {
+            self.refusals += 1;
+            return Err(TcpRefusal::AlreadyOpen);
+        }
+        *self = Connection::listener(self.local, self.lport, self.rto_floor);
+        self.state = TcpState::Listen;
+        Ok(())
+    }
+
+    /// The peer this connection is with: its address and port. Zero while listening.
+    pub fn peer(&self) -> ([u8; 4], u16) {
+        (self.remote, self.rport)
+    }
+
+    /// Take a peer's SYN while listening, with the initial sequence number the caller chose for
+    /// THIS peer (RFC 6528 keys it on the 4-tuple, which is only known now). Only a bare SYN to
+    /// this port is taken; everything else is refused by name and nothing is sent back, so a
+    /// listener gives a scanner no reset to count.
+    pub fn accept(&mut self, seg: &TcpView<'_>, iss: u32, now: u64) -> TcpEvent {
+        if self.state != TcpState::Listen || seg.dport != self.lport {
+            self.refusals += 1;
+            return TcpEvent::Refused(TcpRefusal::NotOurs);
+        }
+        if seg.flags & (SYN | ACK | RST | FIN) != SYN {
+            self.refusals += 1;
+            return TcpEvent::Refused(TcpRefusal::NotASyn);
+        }
+        if !seg.payload.is_empty() {
+            self.refusals += 1;
+            return TcpEvent::Refused(TcpRefusal::SynWithData);
+        }
+        let group = seg.src[0] >= FIRST_GROUP_OCTET;
+        if seg.src == [0; 4] || group || seg.src == self.local {
+            self.refusals += 1;
+            return TcpEvent::Refused(TcpRefusal::NoSuchPeer);
+        }
+        self.remote = seg.src;
+        self.rport = seg.sport;
+        self.rcv_nxt = seg.seq.wrapping_add(1);
+        self.snd_una = iss;
+        self.snd_nxt = iss;
+        self.snd_wnd = seg.window as u32;
+        self.state = TcpState::SynReceived;
+        self.syn_due = true;
+        self.retries = 0;
+        self.last_tx = now;
+        self.segments_in += 1;
+        TcpEvent::Incoming
+    }
+
+    /// Give up on a peer whose handshake never finished, and listen again.
+    fn back_to_listen(&mut self) {
+        self.remote = [0; 4];
+        self.rport = 0;
+        self.syn_due = false;
+        self.rto = self.rto_floor;
+        self.state = TcpState::Listen;
     }
 
     pub fn state(&self) -> TcpState {
@@ -338,8 +425,47 @@ impl Connection {
         }
         match self.state {
             TcpState::Closed | TcpState::TimeWait => TcpEvent::Nothing,
+            // A listener has no peer, so the 4-tuple check above already refused this segment;
+            // a peer is only ever taken through `accept`.
+            TcpState::Listen => TcpEvent::Refused(TcpRefusal::NotASyn),
             TcpState::SynSent => self.on_syn_ack(seg, now),
+            TcpState::SynReceived => self.on_handshake_ack(seg, now),
             _ => self.on_open_segment(seg, now),
+        }
+    }
+
+    /// The handshake's third segment, on the accepting side. Only an acknowledgement of exactly
+    /// our SYN, at the next byte we expect, opens the connection; the peer's first SYN arriving
+    /// again is its retransmission and is answered by ours, on the timer.
+    fn on_handshake_ack(&mut self, seg: &TcpView<'_>, now: u64) -> TcpEvent {
+        if seg.has(SYN) {
+            if !seg.has(ACK) && seg.seq.wrapping_add(1) == self.rcv_nxt {
+                return TcpEvent::Nothing;
+            }
+            self.refusals += 1;
+            return TcpEvent::Refused(TcpRefusal::NotASyn);
+        }
+        if !seg.has(ACK) || seg.ack != self.snd_nxt.wrapping_add(1) {
+            self.refusals += 1;
+            return TcpEvent::Refused(TcpRefusal::AckTooHigh);
+        }
+        if seg.seq != self.rcv_nxt {
+            self.refusals += 1;
+            return TcpEvent::Refused(TcpRefusal::OutOfWindow);
+        }
+        self.snd_una = seg.ack;
+        self.snd_nxt = seg.ack;
+        self.state = TcpState::Established;
+        // A SYN+ACK that went out once times the path; a retransmitted one is ambiguous (Karn).
+        if self.retries == 1 && self.retransmits == 0 {
+            self.sample_rtt(now.saturating_sub(self.last_tx));
+        }
+        self.retries = 0;
+        self.last_tx = now;
+        // The acknowledgement may carry the peer's first bytes.
+        match self.on_open_segment(seg, now) {
+            TcpEvent::Nothing => TcpEvent::Connected,
+            other => other,
         }
     }
 
@@ -350,19 +476,26 @@ impl Connection {
     /// outside the window is dropped. Guessing a port pair is no longer enough to end a connection.
     fn on_reset(&mut self, seg: &TcpView<'_>) -> TcpEvent {
         let believed = match self.state {
-            TcpState::Closed | TcpState::TimeWait => return TcpEvent::Nothing,
+            TcpState::Closed | TcpState::TimeWait | TcpState::Listen => return TcpEvent::Nothing,
             TcpState::SynSent => seg.has(ACK) && seg.ack == self.snd_nxt.wrapping_add(1),
             _ => seg.seq == self.rcv_nxt,
         };
         self.refusals += 1;
         if believed {
-            self.state = TcpState::Closed;
+            // A half-open connection that is reset returns the listener to listening (RFC 793);
+            // any other ends.
+            if self.state == TcpState::SynReceived {
+                self.back_to_listen();
+            } else {
+                self.state = TcpState::Closed;
+            }
             self.send_len = 0;
             self.in_flight = 0;
             return TcpEvent::Ended(TcpRefusal::Reset);
         }
         let window = (RECV_CAP - self.recv_len) as u32;
-        if self.state != TcpState::SynSent && seg.seq.wrapping_sub(self.rcv_nxt) < window {
+        let handshaking = matches!(self.state, TcpState::SynSent | TcpState::SynReceived);
+        if !handshaking && seg.seq.wrapping_sub(self.rcv_nxt) < window {
             self.ack_due = true;
             return TcpEvent::Refused(TcpRefusal::ResetNotExact);
         }
@@ -513,8 +646,8 @@ impl Connection {
         }
         let expired = now.saturating_sub(self.last_tx) >= self.rto;
         match self.state {
-            TcpState::Closed | TcpState::TimeWait => None,
-            TcpState::SynSent => {
+            TcpState::Closed | TcpState::TimeWait | TcpState::Listen => None,
+            TcpState::SynSent | TcpState::SynReceived => {
                 // The SYN backs off (RFC 6298 section 5.5): each unanswered SYN doubles the wait
                 // before the next, so five tries cover ~31 RTOs rather than 5. With a fixed RTO a
                 // peer - or an emulator's NAT on a loaded host - that took longer than a second to
@@ -522,8 +655,16 @@ impl Connection {
                 if !self.syn_due && !expired {
                     return None;
                 }
+                let accepting = self.state == TcpState::SynReceived;
                 if self.retries >= MAX_RETRIES {
-                    self.state = TcpState::Closed;
+                    // An unanswered SYN ends the connection. An unanswered SYN+ACK frees the
+                    // listener for the next peer: a SYN from an address that never answers
+                    // (a spoofed one) holds the port for this budget and no longer.
+                    if accepting {
+                        self.back_to_listen();
+                    } else {
+                        self.state = TcpState::Closed;
+                    }
                     self.refusals += 1;
                     return None;
                 }
@@ -534,12 +675,17 @@ impl Connection {
                 self.syn_due = false;
                 self.retries += 1;
                 self.last_tx = now;
+                let (flags, ack) = if accepting {
+                    (SYN | ACK, self.rcv_nxt)
+                } else {
+                    (SYN, 0)
+                };
                 self.emit(
                     buf,
                     Segment {
                         seq: self.snd_nxt,
-                        ack: 0,
-                        flags: SYN,
+                        ack,
+                        flags,
                         window: RECV_CAP as u16,
                         payload: &[],
                     },

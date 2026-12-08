@@ -69,7 +69,7 @@ aletheia> wc backup
 aletheia> halt
 ```
 
-Twenty-seven commands, arrow keys, `Home`/`End`, history on the up arrow, `Tab` completion over names
+Sixty-four commands, arrow keys, `Home`/`End`, history on the up arrow, `Tab` completion over names
 that actually exist. The disk persists between runs at
 `kernel*/target/interactive-persistent.img` — boot again and `ls` still shows what you wrote. Delete
 that file for an empty namespace. **`Ctrl-A X` quits QEMU.**

@@ -1335,7 +1335,7 @@ pub extern "C" fn kmain() -> ! {
     kprintln!(
         "--- tcp pump selftests (where a connection meets a link: bounded, never overflowing) ---"
     );
-    match kernel_core::tcpnet::tcpnet_suite(|n, passed, name| {
+    match kernel_core::tcpnet::tcpnet_suite(&mut || crate::heap::used_bytes(), |n, passed, name| {
         if passed {
             kprintln!("  [pass {:>2}] {}", n, name);
         } else {

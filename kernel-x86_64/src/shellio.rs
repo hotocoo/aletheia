@@ -237,6 +237,16 @@ impl ShellHost for Host {
         crate::netstatic::fetch(ip, port, request, reply)
     }
 
+    /// One peer served on a port, over the same device (ADR-276).
+    fn tcp_serve(
+        &self,
+        port: u16,
+        reply: &[u8],
+        request: &mut [u8],
+    ) -> Result<kernel_core::tcpnet::Served, &'static str> {
+        crate::netstatic::serve(port, reply, request)
+    }
+
     fn dns_resolve(
         &self,
         server: [u8; 4],

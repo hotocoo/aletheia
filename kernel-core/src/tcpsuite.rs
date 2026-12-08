@@ -19,6 +19,8 @@ const SERVER: [u8; 4] = [10, 0, 2, 2];
 const CPORT: u16 = 49152;
 const SPORT: u16 = 80;
 const RTO: u64 = 100;
+/// Peers the allocation invariant accepts and serves, one after another.
+const PASSIVE_ROUNDS: u32 = 50;
 
 /// Build a segment as the SERVER would send it, parse it back, and hand it to the connection. The
 /// round trip through the wire is the point: the suite tests the stack, not a mock of it.
@@ -68,6 +70,57 @@ fn deliver_from(
     };
     conn.on_segment(&view, now)
 }
+
+/// A segment from `src` for a LISTENER: taken by `accept` while it listens (with `iss` as the
+/// initial sequence number the platform would choose), by `on_segment` once it has a peer.
+#[allow(clippy::too_many_arguments)]
+fn knock(
+    src: [u8; 4],
+    conn: &mut Connection,
+    wire: &mut [u8],
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    payload: &[u8],
+    iss: u32,
+    now: u64,
+) -> TcpEvent {
+    let seg = Segment {
+        seq,
+        ack,
+        flags,
+        window: 4096,
+        payload,
+    };
+    let Some(bytes) = build_segment(wire, 1, src, CLIENT, SPORT, CPORT, &seg) else {
+        return TcpEvent::Refused(TcpRefusal::NotOurs);
+    };
+    let n = bytes.len();
+    let Ok(ip) = parse_ipv4(&wire[..n]) else {
+        return TcpEvent::Refused(TcpRefusal::NotOurs);
+    };
+    let Ok(view) = parse_tcp(&ip) else {
+        return TcpEvent::Refused(TcpRefusal::NotOurs);
+    };
+    if conn.state() == TcpState::Listen {
+        conn.accept(&view, iss, now)
+    } else {
+        conn.on_segment(&view, now)
+    }
+}
+
+/// A listener on the suite's own address and port, already listening.
+fn listening() -> Connection {
+    let mut c = Connection::listener(CLIENT, CPORT, RTO);
+    c.listen().ok();
+    c
+}
+
+/// The peer's and the listener's initial sequence numbers in the passive-open invariants.
+const PEER_ISS: u32 = 0x9000;
+const OUR_ISS: u32 = 0x4400;
+/// A second host on the same network, for the cases about who may take a listener.
+const OTHER: [u8; 4] = [10, 0, 2, 77];
 
 /// Parse a segment the CONNECTION produced, so an assertion is about the bytes it put on the wire.
 fn sent<'a>(buf: &'a [u8], n: usize) -> Option<TcpView<'a>> {
@@ -564,6 +617,284 @@ pub fn tcpconn_suite(
         );
     }
 
+    // 19 — a passive open (ADR-276): a listener owes the wire nothing until a peer's bare SYN
+    //      arrives, then exactly one SYN+ACK that acknowledges it, and nothing more until the
+    //      timer. A listener that answered every poll would flood a peer it has not heard from.
+    {
+        let mut c = listening();
+        let idle = c.poll_transmit(10, &mut tx).is_none() && c.peer() == ([0; 4], 0);
+        let taken = knock(SERVER, &mut c, &mut rx, PEER_ISS, 0, SYN, &[], OUR_ISS, 20);
+        let k = c.poll_transmit(20, &mut tx).unwrap_or(0);
+        let answered = sent(&tx, k).is_some_and(|s| {
+            s.flags & (SYN | ACK | RST | FIN) == SYN | ACK
+                && s.seq == OUR_ISS
+                && s.ack == PEER_ISS.wrapping_add(1)
+                && s.sport == CPORT
+                && s.dport == SPORT
+        });
+        let quiet = c.poll_transmit(20 + RTO - 1, &mut tx).is_none();
+        check!(
+            idle && taken == TcpEvent::Incoming
+                && c.state() == TcpState::SynReceived
+                && c.peer() == (SERVER, SPORT)
+                && answered
+                && quiet,
+            "tcpconn: a listener answers a bare SYN with one SYN+ACK and takes that peer"
+        );
+    }
+
+    // 20 — only the acknowledgement of OUR SYN, at the byte we expect, opens the connection;
+    //      the peer's first bytes may ride on it. An acknowledgement of a number we never sent
+    //      is a peer guessing, exactly as on the client side.
+    {
+        let mut c = listening();
+        knock(SERVER, &mut c, &mut rx, PEER_ISS, 0, SYN, &[], OUR_ISS, 0);
+        c.poll_transmit(0, &mut tx);
+        let guess = knock(
+            SERVER,
+            &mut c,
+            &mut rx,
+            PEER_ISS + 1,
+            OUR_ISS + 9,
+            ACK,
+            &[],
+            0,
+            1,
+        );
+        let held = c.state() == TcpState::SynReceived;
+        let stale = knock(
+            SERVER,
+            &mut c,
+            &mut rx,
+            PEER_ISS + 5,
+            OUR_ISS + 1,
+            ACK,
+            &[],
+            0,
+            1,
+        );
+        let opened = knock(
+            SERVER,
+            &mut c,
+            &mut rx,
+            PEER_ISS + 1,
+            OUR_ISS + 1,
+            ACK,
+            b"hi",
+            0,
+            2,
+        );
+        let mut got = [0u8; 4];
+        let read = c.recv(&mut got);
+
+        let mut plain = listening();
+        knock(
+            SERVER,
+            &mut plain,
+            &mut rx,
+            PEER_ISS,
+            0,
+            SYN,
+            &[],
+            OUR_ISS,
+            0,
+        );
+        plain.poll_transmit(0, &mut tx);
+        let connected = knock(
+            SERVER,
+            &mut plain,
+            &mut rx,
+            PEER_ISS + 1,
+            OUR_ISS + 1,
+            ACK,
+            &[],
+            0,
+            2,
+        );
+        check!(
+            guess == TcpEvent::Refused(TcpRefusal::AckTooHigh)
+                && held
+                && stale == TcpEvent::Refused(TcpRefusal::OutOfWindow)
+                && opened == TcpEvent::Data(2)
+                && c.state() == TcpState::Established
+                && &got[..read] == b"hi"
+                && connected == TcpEvent::Connected
+                && plain.state() == TcpState::Established,
+            "tcpconn: only the acknowledgement of its own SYN opens an accepted connection"
+        );
+    }
+
+    // 21 — what is not a bare SYN is refused by name and NOTHING goes back: no reset for a
+    //      scanner to count, no state for a stray segment to create.
+    {
+        let mut c = listening();
+        let bare_ack = knock(SERVER, &mut c, &mut rx, 1, 1, ACK, &[], OUR_ISS, 0);
+        let syn_ack = knock(SERVER, &mut c, &mut rx, 1, 1, SYN | ACK, &[], OUR_ISS, 0);
+        let reset = knock(SERVER, &mut c, &mut rx, 1, 0, RST, &[], OUR_ISS, 0);
+        let fin = knock(SERVER, &mut c, &mut rx, 1, 0, SYN | FIN, &[], OUR_ISS, 0);
+        let loaded = knock(SERVER, &mut c, &mut rx, 1, 0, SYN, b"early", OUR_ISS, 0);
+        // A SYN from a source no host can have: nobody, everybody, a group, this machine.
+        let nobody = [[0; 4], [255; 4], [224, 0, 0, 1], CLIENT]
+            .iter()
+            .filter(|&&src| {
+                knock(src, &mut c, &mut rx, 1, 0, SYN, &[], OUR_ISS, 0)
+                    == TcpEvent::Refused(TcpRefusal::NoSuchPeer)
+            })
+            .count();
+        let not_a_syn = TcpEvent::Refused(TcpRefusal::NotASyn);
+        check!(
+            bare_ack == not_a_syn
+                && syn_ack == not_a_syn
+                && reset == not_a_syn
+                && fin == not_a_syn
+                && loaded == TcpEvent::Refused(TcpRefusal::SynWithData)
+                && nobody == 4
+                && c.state() == TcpState::Listen
+                && c.refusals == 9
+                && c.segments_out == 0
+                && c.poll_transmit(RTO * 64, &mut tx).is_none(),
+            "tcpconn: what is not a bare SYN is refused by a listener by name and nothing is sent back"
+        );
+    }
+
+    // 22 — a handshake that is never finished holds the port for the retransmission budget and
+    //      no longer, and nobody else can take it meanwhile. One SYN from an address that never
+    //      answers must not be the end of a listener.
+    {
+        let mut c = listening();
+        knock(SERVER, &mut c, &mut rx, PEER_ISS, 0, SYN, &[], OUR_ISS, 0);
+        let intruder_syn = knock(OTHER, &mut c, &mut rx, 7, 0, SYN, &[], 0, 1);
+        let intruder_ack = knock(OTHER, &mut c, &mut rx, 8, OUR_ISS + 1, ACK, &[], 0, 1);
+        let again = knock(SERVER, &mut c, &mut rx, PEER_ISS, 0, SYN, &[], 0, 1);
+        let mut offers = 0usize;
+        let mut now = 0u64;
+        while now <= RTO * 64 && c.state() == TcpState::SynReceived {
+            if c.poll_transmit(now, &mut tx).is_some() {
+                offers += 1;
+            }
+            now += 1;
+        }
+        let freed = c.state() == TcpState::Listen && c.peer() == ([0; 4], 0);
+        let next = knock(OTHER, &mut c, &mut rx, 7, 0, SYN, &[], OUR_ISS, now);
+        check!(
+            intruder_syn == TcpEvent::Refused(TcpRefusal::NotOurs)
+                && intruder_ack == TcpEvent::Refused(TcpRefusal::NotOurs)
+                && again == TcpEvent::Nothing
+                && offers == MAX_RETRIES as usize
+                && freed
+                && next == TcpEvent::Incoming
+                && c.peer() == (OTHER, SPORT),
+            "tcpconn: an unfinished handshake frees the listener after the budget and nobody takes it meanwhile"
+        );
+    }
+
+    // 23 — a half-open connection is reset only by a reset at the byte we expect next (RFC 5961),
+    //      and then the listener listens again (RFC 793). Any other reset changes nothing.
+    {
+        let mut c = listening();
+        knock(SERVER, &mut c, &mut rx, PEER_ISS, 0, SYN, &[], OUR_ISS, 0);
+        c.poll_transmit(0, &mut tx);
+        let guessed = knock(SERVER, &mut c, &mut rx, PEER_ISS + 40, 0, RST, &[], 0, 1);
+        let held = c.state() == TcpState::SynReceived;
+        let exact = knock(SERVER, &mut c, &mut rx, PEER_ISS + 1, 0, RST, &[], 0, 2);
+        check!(
+            guessed == TcpEvent::Refused(TcpRefusal::OutOfWindow)
+                && held
+                && exact == TcpEvent::Ended(TcpRefusal::Reset)
+                && c.state() == TcpState::Listen
+                && c.poll_transmit(RTO * 64, &mut tx).is_none(),
+            "tcpconn: an exact reset returns a half-open listener to listening and any other is dropped"
+        );
+    }
+
+    // 24 — one listener, one peer after another, and the second sees nothing of the first: not
+    //      its bytes, not its sequence numbers, not its counters.
+    {
+        let mut c = listening();
+        let busy = c.listen() == Err(TcpRefusal::AlreadyOpen);
+        knock(SERVER, &mut c, &mut rx, PEER_ISS, 0, SYN, &[], OUR_ISS, 0);
+        c.poll_transmit(0, &mut tx);
+        knock(
+            SERVER,
+            &mut c,
+            &mut rx,
+            PEER_ISS + 1,
+            OUR_ISS + 1,
+            ACK,
+            b"first",
+            0,
+            1,
+        );
+        c.send(b"reply").ok();
+        let unread = c.readable() == 5 && c.unacked() == 5;
+        let ended = knock(SERVER, &mut c, &mut rx, PEER_ISS + 6, 0, RST, &[], 0, 2);
+        let relisten = c.listen().is_ok();
+        let clean = c.readable() == 0
+            && c.unacked() == 0
+            && c.segments_in == 0
+            && c.peer() == ([0; 4], 0)
+            && c.state() == TcpState::Listen;
+        let second = knock(OTHER, &mut c, &mut rx, 0x100, 0, SYN, &[], 0x7700, 3);
+        let k = c.poll_transmit(3, &mut tx).unwrap_or(0);
+        let fresh = sent(&tx, k).is_some_and(|s| s.seq == 0x7700 && s.ack == 0x101);
+        check!(
+            busy && unread
+                && ended == TcpEvent::Ended(TcpRefusal::Reset)
+                && relisten
+                && clean
+                && second == TcpEvent::Incoming
+                && fresh,
+            "tcpconn: one listener serves a second peer and keeps nothing of the first"
+        );
+    }
+
+    // 25 — accepting, serving and listening again allocate NOTHING, peer after peer.
+    {
+        let mut c = listening();
+        let before = used_bytes();
+        let mut served = 0u32;
+        for round in 0..PASSIVE_ROUNDS {
+            let iss = OUR_ISS.wrapping_add(round);
+            let now = round as u64 * 10;
+            knock(SERVER, &mut c, &mut rx, PEER_ISS, 0, SYN, &[], iss, now);
+            c.poll_transmit(now, &mut tx);
+            knock(
+                SERVER,
+                &mut c,
+                &mut rx,
+                PEER_ISS + 1,
+                iss.wrapping_add(1),
+                ACK,
+                b"ping",
+                0,
+                now + 1,
+            );
+            let mut sink = [0u8; 8];
+            c.recv(&mut sink);
+            c.send(b"pong").ok();
+            c.poll_transmit(now + 2, &mut tx);
+            knock(
+                SERVER,
+                &mut c,
+                &mut rx,
+                PEER_ISS + 5,
+                0,
+                RST,
+                &[],
+                0,
+                now + 3,
+            );
+            if c.listen().is_ok() {
+                served += 1;
+            }
+        }
+        let after = used_bytes();
+        check!(
+            after == before && served == PASSIVE_ROUNDS,
+            "tcpconn: accepting, serving and listening again allocate nothing"
+        );
+    }
+
     Ok(n)
 }
 
@@ -579,7 +910,7 @@ mod tests {
             seen += 1;
         })
         .expect("the tcp connection suite should hold");
-        assert_eq!(n, 18);
-        assert_eq!(seen, 18);
+        assert_eq!(n, 25);
+        assert_eq!(seen, 25);
     }
 }

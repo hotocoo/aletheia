@@ -106,8 +106,9 @@ fn risk_of(name: &str) -> Risk {
         // operator typed (`tls` protected, but sent all the same). Nothing on this medium changes,
         // and both still require approval.
         // `resolve` too: a DNS query announces this machine to a server (ADR-176).
+        // `listen` opens this machine to whoever dials it, and answers them (ADR-276).
         "write" | "append" | "touch" | "cp" | "mv" | "rm" | "reboot" | "halt" | "tcp" | "tls"
-        | "https" | "resolve" | "nameserver" => Risk::Destructive,
+        | "https" | "resolve" | "nameserver" | "listen" => Risk::Destructive,
         // `oc` moves silicon — into the overclock band when asked — so a human answers for it
         // (ADR-184), exactly as for anything else that changes what the machine is doing.
         "oc" => Risk::Destructive,
@@ -334,6 +335,7 @@ mod tests {
                     | "reboot"
                     | "halt"
                     | "tcp"
+                    | "listen"
                     | "tls"
                     | "https"
                     | "resolve"

@@ -144,6 +144,8 @@ pub const ARP_LEN: usize = 28;
 pub const ARP_FRAME_LEN: usize = ETH_HDR_LEN + ARP_LEN;
 const ETHERTYPE_ARP: u16 = 0x0806;
 const ETHERTYPE_IPV4: u16 = 0x0800;
+/// The IPv4 EtherType as it lies in a frame.
+pub const ETHERTYPE_IPV4_BYTES: [u8; 2] = ETHERTYPE_IPV4.to_be_bytes();
 const HTYPE_ETHERNET: u16 = 1;
 const OP_REQUEST: u16 = 1;
 const OP_REPLY: u16 = 2;
@@ -222,6 +224,45 @@ pub fn arp_reply(
     let mut m = [0u8; 6];
     m.copy_from_slice(sender);
     Ok(m)
+}
+
+/// The answer to `frame` when it is a station asking, by ARP, who has this machine's address
+/// `ip`: "`ip` is at `mac`", addressed to the station that asked. `None` for anything else — a
+/// question about another address, a reply, a frame that is not ARP, or a question from a sender
+/// no station can be. A machine that never answers this cannot be dialled: the peer's first
+/// packet has nowhere to go (ADR-276).
+pub fn arp_answer(frame: &[u8], mac: [u8; 6], ip: [u8; 4]) -> Option<[u8; ARP_FRAME_LEN]> {
+    if frame.len() < ARP_FRAME_LEN || be16(frame, 12) != ETHERTYPE_ARP {
+        return None;
+    }
+    let a = &frame[ETH_HDR_LEN..];
+    if be16(a, 0) != HTYPE_ETHERNET || be16(a, 2) != ETHERTYPE_IPV4 || a[4] != 6 || a[5] != 4 {
+        return None;
+    }
+    if be16(a, 6) != OP_REQUEST || a[24..28] != ip {
+        return None;
+    }
+    let asker = &a[8..14];
+    // The same test a reply's sender must pass: a group or zero address is nobody's, and a
+    // sender that is not the frame's own source is someone speaking for another station.
+    if asker[0] & 1 != 0 || asker.iter().all(|&b| b == 0) || frame[6..12] != *asker {
+        return None;
+    }
+    let mut f = [0u8; ARP_FRAME_LEN];
+    f[0..6].copy_from_slice(asker);
+    f[6..12].copy_from_slice(&mac);
+    f[12..14].copy_from_slice(&ETHERTYPE_ARP.to_be_bytes());
+    let r = &mut f[ETH_HDR_LEN..];
+    r[0..2].copy_from_slice(&HTYPE_ETHERNET.to_be_bytes());
+    r[2..4].copy_from_slice(&ETHERTYPE_IPV4.to_be_bytes());
+    r[4] = 6;
+    r[5] = 4;
+    r[6..8].copy_from_slice(&OP_REPLY.to_be_bytes());
+    r[8..14].copy_from_slice(&mac);
+    r[14..18].copy_from_slice(&ip);
+    r[18..24].copy_from_slice(asker);
+    r[24..28].copy_from_slice(&a[14..18]);
+    Some(f)
 }
 
 /// The contract, proved at boot on every CPU. Pure: no device, fixed keys, so every check is
@@ -352,6 +393,22 @@ pub fn netguard_suite(
             && arp_reply(&spoofed_source, mac, local, peer) == Err(ArpRefusal::ImpossibleSender),
         "netguard: a reply naming a broadcast, zero, or other-than-its-own sender is not believed"
     );
+    // A machine that is to be dialled must say where it is (ADR-276). Its answer is checked with
+    // the asker's own eyes: the reply validator above, run as the station that asked.
+    let asked = arp_request(gw_mac, peer, local);
+    let answer = arp_answer(&asked, mac, local);
+    let about_another = arp_request(gw_mac, peer, [10, 0, 2, 99]);
+    let mut group_asker = asked;
+    group_asker[6..12].copy_from_slice(&BROADCAST);
+    group_asker[ETH_HDR_LEN + 8..ETH_HDR_LEN + 14].copy_from_slice(&BROADCAST);
+    check!(
+        answer.is_some_and(|a| a[0..6] == gw_mac && arp_reply(&a, gw_mac, peer, local) == Ok(mac))
+            && arp_answer(&about_another, mac, local).is_none()
+            && arp_answer(&reply, mac, local).is_none()
+            && arp_answer(&group_asker, mac, local).is_none()
+            && arp_answer(&asked[..ARP_FRAME_LEN - 1], mac, local).is_none(),
+        "netguard: a question about this machine's address is answered to its asker, and no other is"
+    );
     Ok(n)
 }
 
@@ -362,7 +419,7 @@ mod tests {
     #[test]
     fn the_boot_suite_proves_every_netguard_invariant() {
         let n = netguard_suite(|_, passed, name| assert!(passed, "{name}"));
-        assert_eq!(n, Ok(9));
+        assert_eq!(n, Ok(10));
     }
 
     #[test]

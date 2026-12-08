@@ -911,6 +911,57 @@ impl<H: VirtioHal, T: Transport> crate::tcpnet::Ipv4Link for NetLink<'_, H, T> {
     }
 }
 
+/// The device as a TCP listener sees it (ADR-276): datagrams from any station, each answered
+/// to the station it came from, and address-resolution questions about this machine answered.
+pub struct NetListener<'a, H: VirtioHal, T: Transport> {
+    dev: &'a VirtioNet<H, T>,
+}
+
+impl<'a, H: VirtioHal, T: Transport> NetListener<'a, H, T> {
+    /// # Safety
+    /// The device must be live: queues published and buffers posted.
+    pub unsafe fn new(dev: &'a VirtioNet<H, T>) -> Self {
+        NetListener { dev }
+    }
+}
+
+impl<H: VirtioHal, T: Transport> crate::tcpnet::ServerLink for NetListener<'_, H, T> {
+    fn recv_from(
+        &self,
+        spins: u64,
+        protocol: u8,
+        out: &mut [u8],
+    ) -> Result<Option<(usize, [u8; 6])>, crate::tcpnet::LinkError> {
+        use crate::tcpnet::{arrival, Arrival, LinkError};
+        let (mac, ip) = (self.dev.mac, self.dev.ip());
+        // SAFETY: `new` requires a live device, which outlives this borrow.
+        match unsafe {
+            self.dev
+                .recv_until(spins, |f| arrival(f, mac, ip, protocol, out))
+        } {
+            Ok(Arrival::Datagram(n, from)) => Ok(Some((n, from))),
+            // SAFETY: as above.
+            Ok(Arrival::Question(answer)) => unsafe { self.dev.send(&answer) }
+                .map(|()| None)
+                .map_err(|_| LinkError::Device),
+            Err(NetError::Timeout) => Ok(None),
+            Err(_) => Err(LinkError::Device),
+        }
+    }
+
+    fn send_to(&self, station: [u8; 6], datagram: &[u8]) -> Result<(), crate::tcpnet::LinkError> {
+        // SAFETY: as above.
+        unsafe { self.dev.send_ipv4_to(station, datagram) }.map_err(|e| match e {
+            NetError::TooLong => crate::tcpnet::LinkError::TooLong,
+            _ => crate::tcpnet::LinkError::Device,
+        })
+    }
+
+    fn local_ip(&self) -> [u8; 4] {
+        self.dev.ip()
+    }
+}
+
 /// What the network suite returns: how many invariants held, and the device itself.
 ///
 /// Named because the pair is the whole point of ADR-140 — a suite that consumed the only NIC meant

@@ -259,6 +259,37 @@ pub fn fetch(
     }
 }
 
+/// Wait for one peer to dial `port`, copy its request into `request`, answer `reply` and close
+/// (ADR-276). The initial sequence number is keyed on the peer once it is known (RFC 6528), from
+/// the same secret every outbound conversation uses.
+pub fn serve(
+    port: u16,
+    reply: &[u8],
+    request: &mut [u8],
+) -> Result<kernel_core::tcpnet::Served, &'static str> {
+    let nic = Nic::kept()?;
+    let local = nic.ip();
+    let hz = ActiveHal::timer_freq_hz().max(1);
+    let mut iss = |peer: [u8; 4], peer_port: u16| {
+        let clock = netguard::iss_clock(ActiveHal::timer_ticks(), hz);
+        secret().iss(local, port, peer, peer_port, clock)
+    };
+    let mut now = || ActiveHal::timer_ticks();
+    match nic {
+        // SAFETY: the device was brought up by the boot and its queues are live.
+        Nic::Virtio(d) => tcpnet::listen_once(
+            &unsafe { kernel_core::virtionet::NetListener::new(d) },
+            port,
+            hz,
+            &mut iss,
+            request,
+            reply,
+            &mut now,
+        ),
+        Nic::E1000(d) => tcpnet::listen_once(d, port, hz, &mut iss, request, reply, &mut now),
+    }
+}
+
 /// Ask the DNS server at `server:port` for `name`'s addresses (ADR-176), over the same device.
 /// The query id and source port come from the network secret (ADR-265), so an off-path forger
 /// must guess both.

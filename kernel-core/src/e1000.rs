@@ -415,6 +415,43 @@ impl<H: VirtioHal, R: Regs> Drop for E1000<H, R> {
     }
 }
 
+/// The NIC as a TCP listener sees it (ADR-276): datagrams from any station, each answered to the
+/// station it came from, and address-resolution questions about this machine answered.
+impl<H: VirtioHal, R: Regs> crate::tcpnet::ServerLink for E1000<H, R> {
+    fn recv_from(
+        &self,
+        spins: u64,
+        protocol: u8,
+        out: &mut [u8],
+    ) -> Result<Option<(usize, [u8; 6])>, crate::tcpnet::LinkError> {
+        use crate::tcpnet::{arrival, Arrival, LinkError};
+        let (mac, ip) = (self.mac, self.ip());
+        match self.recv_until(spins, |f| arrival(f, mac, ip, protocol, out)) {
+            Ok(Arrival::Datagram(n, from)) => Ok(Some((n, from))),
+            Ok(Arrival::Question(answer)) => self
+                .send(&answer)
+                .map(|()| None)
+                .map_err(|_| LinkError::Device),
+            Err(E1000Error::Timeout) => Ok(None),
+            Err(_) => Err(LinkError::Device),
+        }
+    }
+
+    fn send_to(&self, station: [u8; 6], datagram: &[u8]) -> Result<(), crate::tcpnet::LinkError> {
+        crate::tcpnet::Ipv4Link::send_ipv4(
+            &E1000Link {
+                dev: self,
+                peer_mac: station,
+            },
+            datagram,
+        )
+    }
+
+    fn local_ip(&self) -> [u8; 4] {
+        self.ip()
+    }
+}
+
 /// The TCP stack's link (ADR-227): IPv4 datagrams to one on-link peer over this NIC.
 pub struct E1000Link<'a, H: VirtioHal, R: Regs> {
     pub dev: &'a E1000<H, R>,

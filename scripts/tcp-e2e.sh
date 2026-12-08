@@ -10,6 +10,10 @@
 # the host, so the guest dials a port this script opened moments earlier — nothing is emulated on
 # the guest's behalf, and nothing about the answer is arranged by the gate except its text.
 #
+# And the other direction (ADR-276): the operator types `listen`, and a client on THIS host dials
+# IN through QEMU's port forward. The guest must take the connection, print what the client sent
+# and where it came from, and the client must receive the text the operator chose.
+#
 # A guest that cannot reach the peer must FAIL here rather than print a friendly refusal: a console
 # that says "the peer did not answer" when a peer is answering is exactly the bug this gate exists
 # to catch.
@@ -24,6 +28,41 @@ command -v python3 >/dev/null 2>&1 || { echo "TCP-E2E: SKIP (python3 is needed f
 # printed what was typed".
 REQUEST="hello-from-aletheia"
 ANSWER_PREFIX="peer-saw:"
+
+# The inbound leg: the port the guest listens on, what the host client sends, and what the
+# operator answers with. Neither text is the other's echo.
+LISTEN_PORT=7777
+KNOCK="knock-from-the-host"
+LISTEN_ANSWER="aletheia-answers"
+DIAL_LOG="$(mktemp)"
+DIAL_PY="$(mktemp)"
+cat > "$DIAL_PY" <<'PYSRC'
+import socket, sys, time
+
+port, knock = int(sys.argv[1]), sys.argv[2].encode()
+# The forward accepts at once whether or not the guest is listening yet; the answer is what says
+# the guest took the connection. Two attempts, each waiting most of the guest's own wait.
+for attempt in range(2):
+    try:
+        c = socket.create_connection(("127.0.0.1", port), timeout=10)
+        c.settimeout(25)
+        c.sendall(knock + b"\n")
+        data = b""
+        while True:
+            chunk = c.recv(1024)
+            if not chunk:
+                break
+            data += chunk
+        c.close()
+        print("dialer got:", data, flush=True)
+        if data:
+            break
+    except Exception as exc:
+        print("dialer error:", exc, flush=True)
+    time.sleep(1)
+PYSRC
+free_port() { python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])'; }
+HOST_PORT=0
 
 PEER_LOG="$(mktemp)"
 PORT_FILE="$(mktemp)"
@@ -90,7 +129,7 @@ echo "==> the peer is listening on 127.0.0.1:$PEER_PORT (the guest dials 10.0.2.
 
 cleanup() {
   kill "$PEER_PID" 2>/dev/null
-  rm -f "$PORT_FILE" "$PEER_PY"
+  rm -f "$PORT_FILE" "$PEER_PY" "$DIAL_PY"
 }
 trap cleanup EXIT
 
@@ -126,8 +165,13 @@ drive_session() {
   for line in "$@"; do
     local want cur spun=0
     want=$(( $(prompt_count "$log") + 1 ))
+    # The host client dials in once the guest has had a moment to start listening.
+    case "$line" in "listen $LISTEN_PORT "*)
+      ( sleep 3; python3 "$DIAL_PY" "$HOST_PORT" "$KNOCK" >> "$DIAL_LOG" 2>&1 ) & ;;
+    esac
     printf '%s\r' "$line" >&3
     [ "$line" = "halt" ] && break
+    local retyped=0
     while : ; do
       cur="$(prompt_count "$log")"
       [ "$cur" -ge "$want" ] && break
@@ -136,6 +180,21 @@ drive_session() {
       spun=$((spun + 1))
       [ "$spun" -ge 60 ] && break
     done
+    # The forwarded port is open to every process on this host, and the listener serves ONE peer.
+    # If another program dialled it first (seen 2026-12-08: a local model-server prober's
+    # `GET /api/version`), the guest served that one correctly and the client this gate started
+    # is still waiting: listen once more, for it.
+    case "$line" in "listen $LISTEN_PORT "*)
+      if [ "$retyped" -eq 0 ] && ! grep -q "^$KNOCK" "$log"; then
+        echo "  note: another host process took the forwarded port first; listening once more" >&2
+        retyped=1
+        want=$(( $(prompt_count "$log") + 1 )); spun=0
+        printf '%s\r' "$line" >&3
+        while [ "$(prompt_count "$log")" -lt "$want" ] && kill -0 "$qpid" 2>/dev/null && [ "$spun" -lt 60 ]; do
+          sleep 1; spun=$((spun + 1))
+        done
+      fi ;;
+    esac
   done
   wait "$qpid"; CONSOLE_RC=$?
   kill "$wpid" 2>/dev/null
@@ -146,7 +205,9 @@ drive_session() {
 fail=0
 declare -a RESULTS=()
 PEER_SEEN=0
-SESSION_CMDS=("tcp 10.0.2.2 1 nobody-listens-here" "tcp 10.0.2.2 $PEER_PORT $REQUEST" "halt")
+DIALS_SEEN=0
+SESSION_CMDS=("tcp 10.0.2.2 1 nobody-listens-here" "tcp 10.0.2.2 $PEER_PORT $REQUEST"
+  "listen 0 nothing" "listen $LISTEN_PORT $LISTEN_ANSWER" "halt")
 
 check_transcript() {
   local label="$1" log="$2" bad=0
@@ -163,6 +224,15 @@ check_transcript() {
   # grep would let a later leg pass on an earlier leg's conversation.
   [ "$(grep -c "peer received: b'$REQUEST'" "$PEER_LOG")" -gt "$PEER_SEEN" ] \
     || { echo "  FAIL [$label] the peer never received the request"; bad=1; }
+  # Inbound (ADR-276): the guest names the peer that called (QEMU's forward dials from 10.0.2.2),
+  # prints what it sent, and the host client received the operator's text - counted against this
+  # leg's own starting point, like the peer's log above.
+  grep -q "usage: listen PORT TEXT"      <<<"$log" || { echo "  FAIL [$label] listening on port 0 was not refused by usage"; bad=1; }
+  grep -Eq "listen $LISTEN_PORT: 10\.0\.2\.2:[0-9]+ sent $(( ${#KNOCK} + 1 )) byte\(s\), answered ${#LISTEN_ANSWER}" <<<"$log" \
+    || { echo "  FAIL [$label] the guest did not take a connection dialled from the host"; bad=1; }
+  grep -q "^$KNOCK"                      <<<"$log" || { echo "  FAIL [$label] what the host client sent never reached the console"; bad=1; }
+  [ "$(grep -c "dialer got: b'$LISTEN_ANSWER'" "$DIAL_LOG")" -gt "$DIALS_SEEN" ] \
+    || { echo "  FAIL [$label] the host client never received the guest's answer"; bad=1; }
   [ "$bad" -eq 0 ] || fail=1
   return $bad
 }
@@ -180,15 +250,17 @@ mmio_leg() {
   local img="$ROOT/$dir/target/tcp-scratch.img"
   dd if=/dev/zero of="$img" bs=1048576 count=1 2>/dev/null
 
+  HOST_PORT="$(free_port)"
   SESSION_ARGV=("${QEMU[@]}" -kernel "$elf"
     -global virtio-mmio.force-legacy=false
     -drive "if=none,format=raw,file=$img,id=blk0" -device virtio-blk-device,drive=blk0
-    -netdev user,id=n0 -device virtio-net-device,netdev=n0
+    -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$HOST_PORT-:$LISTEN_PORT" -device virtio-net-device,netdev=n0
     -device virtio-rng-device)
   local log; log="$(mktemp)"
 
   # A dead port first (the refusal must be named), then the live peer.
   PEER_SEEN="$(grep -c "peer received: b'$REQUEST'" "$PEER_LOG")"
+  DIALS_SEEN="$(grep -c "dialer got: b'$LISTEN_ANSWER'" "$DIAL_LOG")"
   drive_session "$log" 240 "${SESSION_CMDS[@]}"
   sed -n '/interactive console/,$p' "$log"
   check_transcript "$label" "$(cat "$log")"
@@ -225,17 +297,19 @@ x86_leg() {
   dd if=/dev/zero of="$work/scratch.img" bs=1048576 count=1 2>/dev/null
   dd if=/dev/zero of="$work/persist.img" bs=1048576 count=1 2>/dev/null
   cp "$vars" "$work/vars.fd"
+  HOST_PORT="$(free_port)"
   SESSION_ARGV=(qemu-system-x86_64 -machine q35 -m 256 -smp 4 -cpu qemu64,+smep -nographic
     -drive "if=pflash,format=raw,unit=0,file=$code,readonly=on"
     -drive "if=pflash,format=raw,unit=1,file=$work/vars.fd"
     -drive "format=raw,file=$img"
     -drive "if=none,format=raw,file=$work/scratch.img,id=blk0" -device virtio-blk-pci,drive=blk0
     -drive "if=none,format=raw,file=$work/persist.img,id=blk1" -device virtio-blk-pci,drive=blk1
-    -netdev user,id=n0 -device "$nic",netdev=n0
+    -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$HOST_PORT-:$LISTEN_PORT" -device "$nic",netdev=n0
     -device virtio-rng-pci,disable-legacy=on
     -device isa-debug-exit,iobase=0xf4,iosize=0x04 -no-reboot)
   local log="$work/serial.log"
   PEER_SEEN="$(grep -c "peer received: b'$REQUEST'" "$PEER_LOG")"
+  DIALS_SEEN="$(grep -c "dialer got: b'$LISTEN_ANSWER'" "$DIAL_LOG")"
   drive_session "$log" 400 "${SESSION_CMDS[@]}"
   sed -n '/interactive console/,$p' "$log"
   check_transcript "$label" "$(cat "$log")"
@@ -264,6 +338,9 @@ for nic in virtio-net-pci e1000; do
   esac
 done
 
+printf '========================================================================\n'
+echo "DIALER TRANSCRIPT"
+cat "$DIAL_LOG"
 printf '========================================================================\n'
 echo "PEER TRANSCRIPT"
 cat "$PEER_LOG"

@@ -378,6 +378,18 @@ CONTRACT=(
   "tcpconn: a reset not at the next expected byte is challenged or dropped, never believed"
   "tcpconn: a reset before the handshake ends it only when it acknowledges our SYN"
   "tcpconn: two hundred segments in and out allocate nothing at all"
+  # A listening socket (ADR-276): the passive open, the server pump, the ARP answer.
+  "tcpconn: a listener answers a bare SYN with one SYN+ACK and takes that peer"
+  "tcpconn: only the acknowledgement of its own SYN opens an accepted connection"
+  "tcpconn: what is not a bare SYN is refused by a listener by name and nothing is sent back"
+  "tcpconn: an unfinished handshake frees the listener after the budget and nobody takes it meanwhile"
+  "tcpconn: an exact reset returns a half-open listener to listening and any other is dropped"
+  "tcpconn: one listener serves a second peer and keeps nothing of the first"
+  "tcpconn: accepting, serving and listening again allocate nothing"
+  "tcpnet: a peer that dials in is answered through the station it called from"
+  "tcpnet: a port nobody calls costs the budget and says so by name"
+  "tcpnet: a peer that never finishes its handshake leaves the listener listening"
+  "netguard: a question about this machine's address is answered to its asker, and no other is"
   # The inference engine (ADR-273): a transformer in integers, a model file read as hostile.
   "infer: exp is exact at zero, known at one and ln 2, and never rises"
   "infer: sine and cosine are known at the corners and stay on the unit circle"
