@@ -101,8 +101,11 @@ infer> Once upon a time
 
 Lines behind `| ` are the model's; lines starting `[infer]` are the machine's. The digest is the same
 on all three CPUs and on the host. `./scripts/infer-e2e.sh` runs this on aarch64, RISC-V and x86-64
-and checks it. What it is not: fast (scalar integers, no vector unit, no GPU), or general (F32
-`llama`-architecture files that fit a 16 MiB heap; anything else is refused by name).
+and checks it. On x86-64 and aarch64 the model may instead be at the start of an NVMe or SATA disk
+of any size (ADR-275), which is how a VMware or VirtualBox machine would carry it; that is gated on
+QEMU's controllers, not under those hypervisors. What it is not: fast (scalar integers, no vector
+unit, no GPU), or general (F32 `llama`-architecture files up to 8 MiB; anything else is refused by
+name).
 
 ---
 

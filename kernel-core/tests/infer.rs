@@ -10,7 +10,7 @@ use kernel_core::fixmath::{
 use kernel_core::gguf::{self, ModelRefusal};
 use kernel_core::infer::{Engine, Stop, PROMPT_CAP, W_FRAC};
 use kernel_core::infersuite::{build_model, infer_suite, N_CTX, SEED};
-use kernel_core::storage::{BlockDevice, MemBlockDevice, BLOCK_SIZE};
+use kernel_core::storage::{BlockDevice, MemBlockDevice, StorageError, BLOCK_SIZE};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -467,4 +467,133 @@ fn a_refused_model_stops_the_machine_and_leaves_the_volume_alone() {
     assert!(!t.contains("READY") && !t.contains("infer> "), "{t}");
     assert!(dev.snapshot() == before);
     assert!(dev.num_blocks() > 0);
+}
+
+/// A volume that records which blocks were read from it.
+struct Watched<'a> {
+    dev: &'a MemBlockDevice,
+    highest: Cell<usize>,
+    reads: Cell<usize>,
+}
+
+impl<'a> Watched<'a> {
+    fn new(dev: &'a MemBlockDevice) -> Self {
+        Watched {
+            dev,
+            highest: Cell::new(0),
+            reads: Cell::new(0),
+        }
+    }
+}
+
+impl BlockDevice for Watched<'_> {
+    fn num_blocks(&self) -> usize {
+        self.dev.num_blocks()
+    }
+    fn read_block(&self, idx: usize, buf: &mut [u8]) -> Result<(), StorageError> {
+        self.highest.set(self.highest.get().max(idx));
+        self.reads.set(self.reads.get() + 1);
+        self.dev.read_block(idx, buf)
+    }
+    fn write_block(&mut self, _idx: usize, _buf: &[u8]) -> Result<(), StorageError> {
+        panic!("the inference mode never writes its volume")
+    }
+    fn flush(&mut self) -> Result<(), StorageError> {
+        panic!("the inference mode never writes its volume")
+    }
+}
+
+/// A model at the start of a disk far larger than itself, as a disk in a real machine is: only
+/// the model's own blocks are read, and the volume's size is no reason to refuse it.
+#[test]
+fn only_the_model_is_read_from_a_volume_larger_than_it() {
+    let model = std::fs::read(MODEL).unwrap();
+    let model_blocks = model.len().div_ceil(BLOCK_SIZE);
+    let volume_blocks = 2 * appliance::MODEL_CAP / BLOCK_SIZE;
+    let mut dev = MemBlockDevice::new(volume_blocks);
+    for (i, chunk) in model.chunks(BLOCK_SIZE).enumerate() {
+        let mut block = [0u8; BLOCK_SIZE];
+        block[..chunk.len()].copy_from_slice(chunk);
+        dev.poke(i, block);
+    }
+    // Whatever else is on the disk is not the model's and is not looked at.
+    for i in model_blocks..volume_blocks {
+        dev.poke(i, [0xEE; BLOCK_SIZE]);
+    }
+    let watched = Watched::new(&dev);
+    assert!(appliance::volume_is_model(&watched));
+    let mut e = appliance::load(&watched).unwrap();
+    assert_eq!(watched.highest.get(), model_blocks - 1);
+    let done = e
+        .generate(SERIAL_PROMPT.as_bytes(), usize::MAX, |_| {})
+        .unwrap();
+    assert_eq!(hex_of(&done.digest), SERIAL_DIGEST);
+}
+
+/// A header longer than the first read (a real vocabulary is) is read in a prefix that doubles
+/// until it fits. The fixture gets a metadata key the engine does not read, sized so that the
+/// data section stays on its alignment.
+#[test]
+fn a_header_larger_than_the_first_read_is_read_in_full() {
+    let model = build_model(SEED);
+    let parsed = gguf::parse(&model).unwrap();
+    let directory = model
+        .windows(b"token_embd.weight".len())
+        .position(|w| w == b"token_embd.weight")
+        .unwrap()
+        - 8;
+    let mut padding_key = Vec::new();
+    padding_key.extend_from_slice(&7u64.to_le_bytes());
+    padding_key.extend_from_slice(b"padding");
+    padding_key.extend_from_slice(&9u32.to_le_bytes()); // array
+    padding_key.extend_from_slice(&0u32.to_le_bytes()); // of u8
+    let header = padding_key.len() + 8;
+    let payload = (3 * appliance::PROBE_BYTES).next_multiple_of(32) + 32 - header % 32;
+    padding_key.extend_from_slice(&(payload as u64).to_le_bytes());
+    padding_key.resize(header + payload, 0x5a);
+    assert_eq!(padding_key.len() % 32, 0);
+
+    let mut big = model[..directory].to_vec();
+    big.extend_from_slice(&padding_key);
+    big.extend_from_slice(&model[directory..]);
+    let keys = u64::from_le_bytes(big[16..24].try_into().unwrap()) + 1;
+    big[16..24].copy_from_slice(&keys.to_le_bytes());
+    assert_eq!(
+        gguf::parse(&big).unwrap().token_embd.off,
+        parsed.token_embd.off + padding_key.len()
+    );
+
+    let dev = volume(&big);
+    let watched = Watched::new(&dev);
+    let mut e = appliance::load(&watched).unwrap();
+    assert!(watched.reads.get() > appliance::PROBE_BYTES / BLOCK_SIZE);
+    let want = Engine::load(model, N_CTX)
+        .unwrap()
+        .generate(b"ab cd", 24, |_| {})
+        .unwrap();
+    assert_eq!(e.generate(b"ab cd", 24, |_| {}).unwrap(), want);
+
+    // The same file cut inside its header is refused as cut short, not as too large.
+    let cut = volume(&big[..2 * appliance::PROBE_BYTES]);
+    assert_eq!(appliance::load(&cut).err(), Some(ModelRefusal::Truncated));
+}
+
+/// A model larger than the engine will hold is refused from its header alone: its tensors are
+/// never read. The bound is lowered below the real model's size to meet it with a small file.
+#[test]
+fn a_model_over_the_bound_is_refused_before_its_tensors_are_read() {
+    let model = std::fs::read(MODEL).unwrap();
+    let cap = model.len() / 2;
+    let dev = volume(&model);
+    let watched = Watched::new(&dev);
+    assert_eq!(
+        appliance::load_within(&watched, cap).err(),
+        Some(ModelRefusal::NoMemory)
+    );
+    assert!(watched.highest.get() < cap.div_ceil(BLOCK_SIZE));
+    // The same bound when the header itself does not fit under it.
+    assert_eq!(
+        appliance::load_within(&watched, BLOCK_SIZE).err(),
+        Some(ModelRefusal::NoMemory)
+    );
 }

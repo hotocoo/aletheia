@@ -8,6 +8,11 @@
 # x86-64 - with nothing allocated while it was generated. Then the same machine is given a volume
 # whose model it must refuse, and has to stop by name without writing a byte to it.
 #
+# A model does not have to be on a virtio disk, and the disk does not have to be the model's size
+# (ADR-275): x86-64 and aarch64 are also booted with the model at the start of a 16 MiB NVMe
+# namespace and of a 16 MiB SATA disk behind AHCI, which is what VMware, VirtualBox and real
+# machines offer. RISC-V has neither controller wired.
+#
 # What must NOT appear is checked too: no console prompt, no block-device suite, no file system.
 # With a model on its first volume the machine is an inference engine and nothing else.
 set -uo pipefail
@@ -35,6 +40,14 @@ trap 'rm -rf "$WORK"' EXIT
 # The model as a volume: the file, padded with zeros to a whole number of 4 KiB blocks.
 GOOD="$WORK/model.img"
 dd if="$MODEL" of="$GOOD" bs=4096 conv=sync 2>/dev/null || { echo "INFER-E2E: FAIL (cannot build the model volume)"; exit 1; }
+# The model at the start of a disk larger than the engine will ever load: the rest is zeros here,
+# and whatever it is, it is not read.
+DISK="$WORK/disk.img"
+DISK_MIB=16
+DISK_BLOCKS=$((DISK_MIB * 256))
+dd if=/dev/zero of="$DISK" bs=1048576 count="$DISK_MIB" 2>/dev/null
+dd if="$MODEL" of="$DISK" conv=notrunc 2>/dev/null || { echo "INFER-E2E: FAIL (cannot build the model disk)"; exit 1; }
+MODEL_BLOCKS=$(( $(wc -c < "$GOOD") / 4096 ))
 # The same volume claiming a container version nobody speaks (byte 4 is the version's low byte).
 BAD="$WORK/refused.img"
 cp "$GOOD" "$BAD"
@@ -90,15 +103,15 @@ fail=0
 declare -a RESULTS=()
 
 check_served() {
-  local label="$1" log="$2" before="$3" bad=0
-  grep -aq "\[infer\] MODEL VOLUME: 290 blocks - this machine is an inference engine" "$log" || { echo "  FAIL [$label] the model volume was not recognised"; bad=1; }
+  local label="$1" log="$2" image="$3" before="$4" blocks="$5" bad=0
+  grep -aq "\[infer\] MODEL VOLUME: $blocks blocks - this machine is an inference engine" "$log" || { echo "  FAIL [$label] the model volume was not recognised"; bad=1; }
   grep -aq "\[infer\] model: llama, 5 layers x 64 wide, 8 heads (4 key/value), vocabulary 512, context 512 of 2048" "$log" || { echo "  FAIL [$label] the model was not described as the file describes it"; bad=1; }
   grep -aq "\[infer\] READY" "$log" || { echo "  FAIL [$label] the engine never became ready"; bad=1; }
   grep -aq "^| , there was a little girl named Lily\." "$log" || { echo "  FAIL [$label] the model's answer did not come back behind its mark"; bad=1; }
   grep -aq "\[infer\] 5 prompt + 507 new tokens, stop ContextFull, .* 0 B allocated, 0 clamps, digest $DIGEST" "$log" || { echo "  FAIL [$label] the answer is not the host's, token for token, or generating it allocated"; bad=1; }
   grep -aq "\[infer\] refused: PromptTooLong" "$log" || { echo "  FAIL [$label] a line longer than the engine reads was not refused by name"; bad=1; }
   grep -aq "aletheia> \|interactive console\|\[virtio\] ALL\|VIRTIO-BLK INVARIANTS" "$log" && { echo "  FAIL [$label] an operating system started beside the engine"; bad=1; }
-  [ "$(sha "$GOOD")" = "$before" ] || { echo "  FAIL [$label] the model volume was written to"; bad=1; }
+  [ "$(sha "$image")" = "$before" ] || { echo "  FAIL [$label] the model volume was written to"; bad=1; }
   grep -a "\[infer\] loaded in\|\[infer\] 5 prompt" "$log" | sed "s/^/  [$label] /"
   return $bad
 }
@@ -122,7 +135,7 @@ leg() {
   with_volume "$GOOD"
   drive "$WORK/$label.served.log" "$PROMPT" "$TOO_LONG"
   sed -n '/\[infer\] MODEL VOLUME/,$p' "$WORK/$label.served.log" | cut -c1-240
-  check_served "$label" "$WORK/$label.served.log" "$good_before" || rc=1
+  check_served "$label" "$WORK/$label.served.log" "$GOOD" "$good_before" "$MODEL_BLOCKS" || rc=1
 
   with_volume "$BAD"
   until_exit "$WORK/$label.refused.log"
@@ -132,6 +145,20 @@ leg() {
   [ "$rc" -eq 0 ] || fail=1
   return $rc
 }
+
+# One served session with the model disk attached by the remaining arguments, on BASE_ARGV.
+disk_leg() {
+  local label="$1" rc=0 before; shift
+  before="$(sha "$DISK")"
+  SESSION_ARGV=("${BASE_ARGV[@]}" "$@")
+  drive "$WORK/$label.log" "$PROMPT" "$TOO_LONG"
+  check_served "$label" "$WORK/$label.log" "$DISK" "$before" "$DISK_BLOCKS" || rc=1
+  [ "$rc" -eq 0 ] || fail=1
+  RESULTS+=("$label : $([ "$rc" -eq 0 ] && echo PASS || echo FAIL)")
+  return $rc
+}
+
+NVME_DISK=(-drive "if=none,format=raw,file=$DISK,id=nvm0" -device nvme,serial=ALETHEIA-MODEL,drive=nvm0)
 
 mmio_leg() {
   local label="$1" dir="$2" triple="$3" bin="$4"; shift 4
@@ -176,12 +203,37 @@ x86_leg() {
     SESSION_ARGV=("${BASE_ARGV[@]}" -drive "if=none,format=raw,file=$1,id=blk0" -device virtio-blk-pci,drive=blk0)
   }
   leg "$label"
+  local rc=$?
+  # The boot disk is on q35's own AHCI controller; the model is a second disk on it.
+  disk_leg "x86-64 nvme" "${NVME_DISK[@]}"
+  disk_leg "x86-64 ahci" -drive "if=none,format=raw,file=$DISK,id=sata1" -device ide-hd,drive=sata1,bus=ide.1
+  return $rc
+}
+
+# aarch64 finds its PCI host bridge in the device tree, and a direct -kernel boot is handed none:
+# the tree QEMU generates for THIS machine is dumped, trimmed to its declared size and passed back
+# over the firmware configuration channel, as scripts/vm-e2e.sh does (ADR-074).
+aarch64_pci_leg() {
+  local label="$1" raw="$WORK/dtb-raw.bin" dtb="$WORK/dtb.bin"; shift
+  local -a machine=(qemu-system-aarch64 -machine virt,iommu=smmuv3,highmem-ecam=off,gic-version=2
+    -global arm-smmuv3.stage=2 -cpu cortex-a72 -smp 4 -m 128M -nographic)
+  "${machine[@]}" "$@" -machine dumpdtb="$raw" >/dev/null 2>&1
+  [ -s "$raw" ] || { echo "  FAIL [$label] device-tree dump"; fail=1; RESULTS+=("$label : FAIL"); return 1; }
+  set -- $(od -An -tu1 -j4 -N4 "$raw") "$@"
+  head -c $(( $1 << 24 | $2 << 16 | $3 << 8 | $4 )) "$raw" > "$dtb"; shift 4
+  BASE_ARGV=("${machine[@]}" -semihosting-config enable=on,target=native
+    -kernel "$ROOT/kernel/target/aarch64-unknown-none-softfloat/release/aletheia-kernel"
+    -fw_cfg "name=opt/org.aletheia/dtb,file=$dtb")
+  disk_leg "$label" "$@"
 }
 
 mmio_leg "aarch64" kernel aarch64-unknown-none-softfloat aletheia-kernel \
   qemu-system-aarch64 -machine virt,gic-version=2 -cpu cortex-a72 -smp 4 -m 128M -nographic \
   -semihosting-config enable=on,target=native
 RESULTS+=("aarch64 : $([ $? -eq 0 ] && echo PASS || echo FAIL)")
+aarch64_pci_leg "aarch64 nvme" "${NVME_DISK[@]}"
+aarch64_pci_leg "aarch64 ahci" -device ich9-ahci,id=ahci \
+  -drive "if=none,format=raw,file=$DISK,id=sata0" -device ide-hd,drive=sata0,bus=ahci.0
 
 mmio_leg "riscv64" kernel-riscv64 riscv64gc-unknown-none-elf aletheia-kernel-riscv64 \
   qemu-system-riscv64 -machine virt -cpu rv64 -smp 4 -m 128M -nographic -bios default

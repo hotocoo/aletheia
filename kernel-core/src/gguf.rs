@@ -236,6 +236,15 @@ impl Model {
     pub fn vocab(&self) -> usize {
         self.tokens.len()
     }
+
+    /// Bytes of the file the model occupies: where its last tensor ends.
+    pub fn extent(&self) -> usize {
+        self.weights
+            .iter()
+            .map(|s| s.off + s.bytes())
+            .max()
+            .unwrap_or(0)
+    }
 }
 
 struct Cur<'a> {
@@ -457,6 +466,14 @@ fn shaped(span: Span, rows: usize, cols: usize) -> Result<(), ModelRefusal> {
 /// Read a model's description out of `buf`. Nothing in `buf` is changed and no weight is
 /// looked at: the result is offsets, every one of them checked to lie inside `buf`.
 pub fn parse(buf: &[u8]) -> Result<Model, ModelRefusal> {
+    parse_within(buf, buf.len())
+}
+
+/// [`parse`] for a file whose data has not all been read: `buf` is the start of a file of
+/// `total` bytes. The header must lie wholly inside `buf`, and is refused as `Truncated`
+/// when it does not, which tells the caller to read more; tensors are checked against
+/// `total`.
+pub fn parse_within(buf: &[u8], total: usize) -> Result<Model, ModelRefusal> {
     if u32::try_from(buf.len()).is_err() {
         // Token offsets are kept in 32 bits.
         return Err(ModelRefusal::NoMemory);
@@ -532,8 +549,11 @@ pub fn parse(buf: &[u8]) -> Result<Model, ModelRefusal> {
                 }
                 // A string costs at least eight bytes, so a count the file could not hold is
                 // refused before anything is reserved for it.
-                if n > MAX_VOCAB || n > (buf.len() - c.p) / 8 {
+                if n > MAX_VOCAB {
                     return Err(ModelRefusal::TooMany);
+                }
+                if n > (buf.len() - c.p) / 8 {
+                    return Err(ModelRefusal::Truncated);
                 }
                 tokens = try_vec(n)?;
                 for _ in 0..n {
@@ -685,7 +705,7 @@ pub fn parse(buf: &[u8]) -> Result<Model, ModelRefusal> {
         let end = start
             .checked_add(span.bytes())
             .ok_or(ModelRefusal::TensorBounds)?;
-        if end > buf.len() {
+        if end > total {
             return Err(ModelRefusal::TensorBounds);
         }
         span.off = start;

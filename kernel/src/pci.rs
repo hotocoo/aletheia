@@ -237,6 +237,14 @@ pub fn nvme_selftest() -> Result<u32, (u32, &'static str)> {
     kernel_core::nvme::log_report(&rep, bdf.bus, bdf.device, bdf.function, &mut |s| {
         kprintln!("{}", s)
     });
+    // A namespace that holds a model makes this machine an inference engine (ADR-275). Asked HERE,
+    // before the suite below, which expects its own scratch image.
+    kernel_core::appliance::enter_if_model::<crate::hal::Aarch64Hal>(
+        &dev,
+        crate::uart::getc,
+        crate::uart::putc,
+        crate::heap::used_bytes,
+    );
     // The polled invariants first, unchanged: they prove the driver itself.
     let polled = match kernel_core::nvme::device_suite(&mut dev, NVME_GATE_BLOCKS, &mut suite_log) {
         Ok(n) => n,
@@ -418,6 +426,16 @@ pub fn ahci_selftest() -> Result<u32, (u32, &'static str)> {
             return Err((0, "ahci controller initialization"));
         }
     };
+    // A disk that holds a model makes this machine an inference engine (ADR-275). Every disk is
+    // asked, because the model may be on any of them.
+    for disk in &disks {
+        kernel_core::appliance::enter_if_model::<crate::hal::Aarch64Hal>(
+            disk,
+            crate::uart::getc,
+            crate::uart::putc,
+            crate::heap::used_bytes,
+        );
+    }
     // The polled invariants first, unchanged: they prove the driver itself.
     let polled = match ahci::device_suite(&mut disks, 256, &mut suite_log) {
         Ok(n) => n,

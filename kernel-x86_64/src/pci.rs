@@ -344,6 +344,14 @@ pub fn nvme_selftest() -> Result<u32, (u32, &'static str)> {
     kernel_core::nvme::log_report(&rep, bdf.bus, bdf.device, bdf.function, &mut |s| {
         kprintln!("{}", s)
     });
+    // A namespace that holds a model makes this machine an inference engine (ADR-275). Asked HERE,
+    // before the suite below, which expects its own scratch image.
+    kernel_core::appliance::enter_if_model::<crate::hal::Amd64Hal>(
+        &dev,
+        crate::serial::getc,
+        crate::serial::putc,
+        crate::heap::used_bytes,
+    );
     let mut log = |n: usize, passed: bool, name: &str| {
         if passed {
             kprintln!("  [pass {:>2}] {}", n, name);
@@ -534,6 +542,16 @@ pub fn ahci_selftest() -> Result<u32, (u32, &'static str)> {
             kprintln!("  [FAIL {:>2}] {}", n, name);
         }
     };
+    // A disk that holds a model makes this machine an inference engine (ADR-275). Every disk is
+    // asked, because the boot disk is one of them and the model is on another.
+    for disk in &disks {
+        kernel_core::appliance::enter_if_model::<crate::hal::Amd64Hal>(
+            disk,
+            crate::serial::getc,
+            crate::serial::putc,
+            crate::heap::used_bytes,
+        );
+    }
     // The polled invariants first, unchanged: they prove the driver itself.
     let polled = match ahci::device_suite(&mut disks, AHCI_SCRATCH_BLOCKS, &mut log) {
         Ok(n) => n,

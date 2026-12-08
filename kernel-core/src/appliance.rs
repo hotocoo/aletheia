@@ -6,7 +6,8 @@
 //! file system is mounted and no shell, desktop or network is started.
 //!
 //! The selector is the volume's own content, not a firmware variable, so it means the same
-//! on every platform that can hand the kernel a block device. This module is that mode with
+//! on every platform that can hand the kernel a block device. Each kernel asks every block
+//! device it opens - virtio-blk, NVMe, each AHCI disk - before the suite that would write it. This module is that mode with
 //! the machine abstracted away ([`Machine`]): each kernel supplies its serial line, clock and
 //! heap, and the host tests supply a script.
 //!
@@ -18,7 +19,7 @@ use core::fmt::{self, Write};
 
 use alloc::vec::Vec;
 
-use crate::gguf::{try_vec, ModelRefusal, MAGIC};
+use crate::gguf::{self, ModelRefusal, MAGIC};
 use crate::infer::{Engine, InferRefusal, PROMPT_CAP};
 use crate::storage::{BlockDevice, BLOCK_SIZE};
 use crate::Hal;
@@ -28,10 +29,14 @@ use crate::Hal;
 // shortcut: one fixed cap sized for the kernels' 16 MiB heaps, size it from free memory when
 // models larger than a few megabytes are loaded.
 pub const CTX_CAP: usize = 512;
-/// Largest model volume the mode reads, in bytes. The whole volume is read into the heap.
-// shortcut: the volume is read whole, read only the file's own length once volumes larger
-// than their models are met.
-pub const VOLUME_CAP: usize = 8 * 1024 * 1024;
+/// Largest model the mode loads, in bytes. The model is held in the heap, whatever the size
+/// of the volume it sits at the start of.
+// shortcut: one fixed cap sized for the kernels' 16 MiB heaps, map the model from frames when
+// larger ones are loaded.
+pub const MODEL_CAP: usize = 8 * 1024 * 1024;
+/// Bytes of the volume read first, in search of the model's whole header. Doubled until the
+/// header fits: a vocabulary alone can be several times this.
+pub const PROBE_BYTES: usize = 64 * 1024;
 /// What the machine writes when it is ready for a prompt.
 pub const PROMPT: &[u8] = b"infer> ";
 /// What every line of model output is written behind.
@@ -83,17 +88,50 @@ pub fn volume_is_model(dev: &impl BlockDevice) -> bool {
     dev.num_blocks() > 0 && dev.read_block(0, &mut block).is_ok() && block.starts_with(MAGIC)
 }
 
-/// Read the model volume and make it runnable.
+/// Extend `buf` to the first `bytes` bytes of `dev`. `bytes` is a whole number of blocks.
+fn read_to(dev: &impl BlockDevice, buf: &mut Vec<u8>, bytes: usize) -> Result<(), ModelRefusal> {
+    let have = buf.len();
+    if bytes <= have {
+        return Ok(());
+    }
+    buf.try_reserve_exact(bytes - have)
+        .map_err(|_| ModelRefusal::NoMemory)?;
+    buf.resize(bytes, 0);
+    dev.read_run(have / BLOCK_SIZE, &mut buf[have..])
+        .map_err(|_| ModelRefusal::Unreadable)
+}
+
+/// Read the model at the start of `dev` and make it runnable. Only the model is read: its
+/// header first, in a prefix that doubles until the header fits, then as many blocks as the
+/// header says the tensors reach. The rest of the volume is never looked at.
 pub fn load(dev: &impl BlockDevice) -> Result<Engine, ModelRefusal> {
-    let bytes = dev
+    load_within(dev, MODEL_CAP)
+}
+
+/// [`load`] with the largest model accepted given, so the bound can be met by a small file.
+pub fn load_within(dev: &impl BlockDevice, model_cap: usize) -> Result<Engine, ModelRefusal> {
+    let volume = dev
         .num_blocks()
         .checked_mul(BLOCK_SIZE)
-        .filter(|&n| n <= VOLUME_CAP)
         .ok_or(ModelRefusal::NoMemory)?;
-    let mut buf: Vec<u8> = try_vec(bytes)?;
-    buf.resize(bytes, 0);
-    dev.read_run(0, &mut buf)
-        .map_err(|_| ModelRefusal::Unreadable)?;
+    let limit = volume.min(model_cap);
+    let mut buf: Vec<u8> = Vec::new();
+    let mut prefix = PROBE_BYTES.min(limit);
+    let extent = loop {
+        read_to(dev, &mut buf, prefix)?;
+        match gguf::parse_within(&buf, volume) {
+            Ok(model) => break model.extent(),
+            Err(ModelRefusal::Truncated) if prefix < limit => prefix = (prefix * 2).min(limit),
+            Err(ModelRefusal::Truncated) if volume > model_cap => {
+                return Err(ModelRefusal::NoMemory)
+            }
+            Err(refusal) => return Err(refusal),
+        }
+    };
+    if extent > model_cap {
+        return Err(ModelRefusal::NoMemory);
+    }
+    read_to(dev, &mut buf, extent.next_multiple_of(BLOCK_SIZE))?;
     Engine::load(buf, CTX_CAP)
 }
 
