@@ -19,8 +19,8 @@
 # comes back must carry the host's digest, with nothing allocated and none of the peer's text on
 # the serial line. Then the three ways the door stays shut: a network device and a model that
 # does not ask, a key that is not a port, and a model that asks on a machine with no device.
-# x86-64 and aarch64 are also served from an NVMe disk through an e1000, the pair a VMware or a
-# real machine has.
+# x86-64 and aarch64 are also served from an NVMe disk through an e1000, and x86-64 from a SATA
+# disk through an e1000 the boot had already kept: the pair the VMware package has (ADR-278).
 #
 # What must NOT appear is checked too: no console prompt, no block-device suite, no file system.
 # With a model on its first volume the machine is an inference engine and nothing else.
@@ -89,39 +89,11 @@ else
 fi
 free_port() { python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])'; }
 
-# The client: dial the forwarded port, send one line, keep everything that comes back until the
-# machine closes. The forward accepts whether or not the guest listens; the answer is what says
-# the guest took the connection.
-DIAL_PY="$WORK/dial.py"
-cat > "$DIAL_PY" <<'PYSRC'
-import socket, sys, time
-
-port, prompt, out = int(sys.argv[1]), sys.argv[2].encode(), sys.argv[3]
-wait, attempts = float(sys.argv[4]), int(sys.argv[5])
-data = b""
-for _ in range(attempts):
-    data = b""
-    try:
-        c = socket.create_connection(("127.0.0.1", port), timeout=wait)
-        c.settimeout(wait)
-        c.sendall(prompt + b"\n")
-        while True:
-            chunk = c.recv(4096)
-            if not chunk:
-                break
-            data += chunk
-        c.close()
-    except OSError as exc:
-        print("dialer:", exc, flush=True)
-    if data:
-        break
-    time.sleep(1)
-with open(out, "wb") as f:
-    f.write(data)
-PYSRC
+# The client (scripts/infer-dial.py): dial the forwarded port, send one line, keep everything
+# that comes back until the machine closes.
 HOST_PORT=0
 # dial ANSWER_FILE WAIT ATTEMPTS: send the prompt to the forwarded port.
-dial() { python3 "$DIAL_PY" "$HOST_PORT" "$PROMPT" "$1" "$2" "$3"; }
+dial() { python3 "$ROOT/scripts/infer-dial.py" "$HOST_PORT" "$PROMPT" "$1" "$2" "$3"; }
 
 prompts() {
   local n
@@ -384,6 +356,12 @@ x86_leg() {
   door_legs "$label" -netdev "$(forward)" -device virtio-net-pci,netdev=n0 -device virtio-rng-pci,disable-legacy=on
   door_disk_leg "x86-64 nvme e1000 door" "${NVME_SERVED[@]}" \
     -netdev "$(forward)" -device e1000,netdev=n0 -device virtio-rng-pci,disable-legacy=on
+  # What the VMware package boots (ADR-278): the model on a second SATA disk, where the boot has
+  # already proved and kept the e1000 by the time the disk is asked, and the CPU's own generator
+  # for entropy (the last -cpu wins).
+  door_disk_leg "x86-64 ahci e1000 door" -cpu qemu64,+smep,+rdrand \
+    -drive "if=none,format=raw,file=$SERVED_DISK,id=sata1" -device ide-hd,drive=sata1,bus=ide.1 \
+    -netdev "$(forward)" -device e1000,netdev=n0
   return $rc
 }
 

@@ -82,9 +82,9 @@ decides.
   | x86-64, model on NVMe | e1000 | 704 ms |
 
   The time is the generation, measured by the machine around the engine; the handshake and the
-  delivery are not in it. During the first run another program on the workstation probed the
-  forwarded port with an HTTP request: the machine answered its request line as a prompt and
-  then served the gate's client, which is why the client retries.
+  delivery are not in it. During the first run something else on the workstation dialled the
+  forwarded port and sent 117 bytes: the machine answered their first line as a prompt and then
+  served the gate's client, which is why the client retries.
 
 * The aarch64, RISC-V and x86-64 boot gates, conformance and `scripts/tcp-e2e.sh` pass with the
   `tcpnet` change in place.

@@ -215,7 +215,8 @@ qemu-system-x86_64 -machine q35 -m 256 \
 **Prefer the released package.** Every stable version ships
 `aletheia-vX.Y.Z-x86_64-vmware.zip` on the GitHub release for its tag
 (<https://github.com/hotocoo/aletheia/releases>): two ready `.vmx` + `.vmdk` pairs (the interactive
-console, and a selftest disk that boots, proves every suite and halts), boot-verified from those very
+console, and a selftest disk that boots, proves every suite and halts) and a third machine that serves
+a language model from a second disk on an unauthenticated TCP port (ADR-278), boot-verified from those very
 VMDKs before publishing — see `docs/RELEASING.md`. Open the `.vmx` in VMware and power on. To build the
 same package locally: `scripts/release-vmware.sh --version dev`. Building by hand instead:
 

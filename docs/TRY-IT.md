@@ -16,7 +16,9 @@ Read it before quoting anything below.
 **No toolchain at all?** Every stable version ships a ready VMware package on the GitHub release for its
 tag (<https://github.com/hotocoo/aletheia/releases>): open `aletheia-x86_64.vmx` in VMware Fusion/Workstation
 and power on (UEFI). The zip also holds a selftest disk that boots, proves every suite on its serial log and
-halts — the artifact proving itself on your machine. Details: `docs/RELEASING.md`.
+halts — the artifact proving itself on your machine. A third machine,
+`aletheia-x86_64-infer.vmx`, is the inference engine of section 1b with a model disk attached: it
+serves on TCP port 7777 with no authentication (ADR-278). Details: `docs/RELEASING.md`.
 
 The one thing that trips people up first, so it is first:
 

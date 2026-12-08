@@ -437,6 +437,13 @@ its own disks** by CI before upload (`docs/RELEASING.md`). Latest: **v0.7.3**.
    - `aletheia-x86_64.vmx`: the OS you sit in front of. It boots, proves its invariants, then
      opens the console (type `help`).
    - `aletheia-x86_64-selftest.vmx`: the proof disk. It boots, prints `[e2e] PASS` and halts.
+
+   From the version after v0.9.0 it also holds a model disk and a third `.vmx`,
+   `aletheia-x86_64-infer.vmx`: the machine as an inference engine
+   ([ADR-278](docs/adr/ADR-278-the-released-package-is-also-an-inference-engine.md)). That machine
+   starts no operating system and **serves the model on TCP port 7777 with no authentication**;
+   its address is on the `[infer] SERVING` line of `aletheia-infer-serial.log`. The first two
+   machines open no port.
 3. **VMware Workstation / Player / Fusion (Intel Mac)**: File > Open the `.vmx`, power on.
    Firmware must stay EFI.
 4. **QEMU** (any x86-64 or Apple Silicon host, with OVMF firmware): the same command CI uses to

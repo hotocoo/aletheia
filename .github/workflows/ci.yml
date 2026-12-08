@@ -308,6 +308,8 @@ jobs:
           rustup target add x86_64-unknown-uefi --toolchain nightly-2026-08-09
       # The same script release.yml runs on a tag, with --version dev: the packaging path is a gate
       # like every other (REQ-REL-003, docs/RELEASING.md). The package boots or the job fails.
+      # Since ADR-278 the packaged model disk is booted beside the interactive disk as well, and
+      # must serve a client on this runner the digest the host tests pin.
       - name: Build the dev package and boot it from the packaged VMDKs
         run: ./scripts/release-vmware.sh --version dev
       - uses: actions/upload-artifact@v4

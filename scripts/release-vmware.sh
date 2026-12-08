@@ -13,6 +13,15 @@
 # sit in front of: the same kernel with the interactive console (and, with virtio-input devices,
 # the live desktop) — it stays up.
 #
+# A third machine, not a third boot disk (ADR-278). `aletheia-x86_64-infer.vmx` boots the
+# interactive disk with `aletheia-model.vmdk` beside it: a small real language model that asks,
+# in its own metadata, to be served on TCP port 7777 (ADR-277). A machine that finds a model on a
+# disk starts no operating system; it serves the model. A VMware serial port is a file nobody can
+# type into, so the port is the only way to ask that machine anything - and it has no
+# authentication. That is why it is a separate, plainly named .vmx and not a disk added to the
+# other two. The packaged pair is booted here as well, and must answer a client on this host with
+# the digest the host tests pin.
+#
 # Usage: scripts/release-vmware.sh [--version vX.Y.Z|dev] [--out DIR] [--no-verify]
 #   --version   defaults to the exact tag on HEAD, else `dev` (a package that is not a release).
 #   --out       defaults to dist/
@@ -77,6 +86,13 @@ hr; echo "==> [2/6] write the GPT/ESP disk images (deterministic, mkesp.py)"; hr
 "$PY" "$X86/scripts/mkesp.py" --efi "$BUILD/release-interactive.efi" --out "$BUILD/release-interactive.img" >/dev/null \
   || fail "interactive image"
 
+# The model disk (ADR-278): the tree's model with the one key that asks for a port, at the start
+# of a disk padded to whole mebibytes. Nothing here depends on the clock or the host.
+MODEL="$ROOT/kernel-core/models/stories260K.gguf"
+MODEL_PORT=7777
+"$PY" "$ROOT/scripts/gguf-serve.py" "$MODEL" "$BUILD/release-model.gguf" "$MODEL_PORT" || fail "model that asks to be served"
+dd if="$BUILD/release-model.gguf" of="$BUILD/release-model.img" bs=1048576 conv=sync 2>/dev/null || fail "model image"
+
 hr; echo "==> [3/6] convert raw -> VMware VMDK (then normalize generated identity)"; hr
 qemu-img convert -f raw -O vmdk "$BUILD/release-selftest.img" "$STAGE/aletheia-x86_64-selftest.vmdk" \
   || fail "selftest vmdk"
@@ -86,6 +102,11 @@ qemu-img convert -f raw -O vmdk "$BUILD/release-interactive.img" "$STAGE/alethei
   --seed "$BUILD/release-selftest.img" || fail "normalize selftest vmdk"
 "$PY" "$ROOT/scripts/normalize-vmdk.py" --vmdk "$STAGE/aletheia-x86_64.vmdk" \
   --seed "$BUILD/release-interactive.img" || fail "normalize interactive vmdk"
+qemu-img convert -f raw -O vmdk "$BUILD/release-model.img" "$STAGE/aletheia-model.vmdk" || fail "model vmdk"
+"$PY" "$ROOT/scripts/normalize-vmdk.py" --vmdk "$STAGE/aletheia-model.vmdk" \
+  --seed "$BUILD/release-model.img" || fail "normalize model vmdk"
+qemu-img compare -q -f raw -F vmdk "$BUILD/release-model.img" "$STAGE/aletheia-model.vmdk" \
+  || fail "the normalized model VMDK no longer holds its image"
 # The normalizer must not have moved a grain: each VMDK must still read back as EXACTLY the raw
 # image it was converted from. A VMDK that fails this is a disk OVMF finds nothing on (ADR-152).
 "$PY" "$ROOT/scripts/normalize-vmdk.py" --self-test "$STAGE/aletheia-x86_64-selftest.vmdk" \
@@ -107,11 +128,22 @@ vmx "aletheia-x86_64.vmdk" "Aletheia $VERSION x86-64 (interactive console)" "ale
     "$STAGE/aletheia-x86_64.vmx"
 vmx "aletheia-x86_64-selftest.vmdk" "Aletheia $VERSION x86-64 (selftest: boots, proves, halts)" \
     "aletheia-selftest-serial.log" "$STAGE/aletheia-x86_64-selftest.vmx"
+# The inference machine: the interactive disk boots it, the model disk beside it is what it finds.
+vmx "aletheia-x86_64.vmdk" "Aletheia $VERSION x86-64 (inference engine: OPENS TCP $MODEL_PORT, NO AUTHENTICATION)" \
+    "aletheia-infer-serial.log" "$STAGE/aletheia-x86_64-infer.vmx"
+cat >> "$STAGE/aletheia-x86_64-infer.vmx" <<VMX
+
+# --- the model (ADR-278): a second SATA disk that starts with a GGUF model. The machine serves
+# it instead of starting an operating system, on the TCP port the model asks for (ADR-277). ---
+sata0:1.present = "TRUE"
+sata0:1.deviceType = "disk"
+sata0:1.fileName = "aletheia-model.vmdk"
+VMX
 GIT_SHA="$(git -C "$ROOT" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
 cat > "$STAGE/README.txt" <<EOF
 Aletheia $VERSION — x86-64 VMware package (built from $GIT_SHA)
 
-Two UEFI disks for x86-64 hosts, ready for VMware Workstation / Fusion (firmware = EFI, never
+Two UEFI disks and one model disk for x86-64 hosts, ready for VMware Workstation / Fusion (firmware = EFI, never
 legacy BIOS). x86-64 ONLY: there is no arm64 VMware image — VMware Fusion on Apple Silicon runs
 arm64 guests and cannot boot these disks; Aletheia's aarch64 kernel targets QEMU's virt machine
 (docs/BOOT.md).
@@ -125,7 +157,22 @@ arm64 guests and cannot boot these disks; Aletheia's aarch64 kernel targets QEMU
       The proof disk: boots, proves every invariant suite on the boot log, prints
       \`[e2e] PASS\`, halts. Open it once to see the artifact prove itself on YOUR machine.
 
-Open the .vmx in VMware (File > Open). Both VMs are configured with 256 MiB, 1 vCPU, UEFI
+  aletheia-x86_64-infer.vmx / aletheia-model.vmdk     ** OPENS A TCP PORT, NO AUTHENTICATION **
+      The machine as an inference engine (ADR-274, ADR-277, ADR-278). It boots the interactive
+      disk, finds a language model on its second disk, starts NO operating system and serves the
+      model on TCP port $MODEL_PORT of the address VMware's NAT leases it. Read that address from
+      the \`[infer] SERVING on ...\` line in aletheia-infer-serial.log, then from this host:
+          printf 'Once upon a time\\n' | nc ADDRESS $MODEL_PORT
+      Anyone who can reach that port can make this machine compute and read the answer: there
+      is no authentication and no encryption. VMware's NAT reaches it from this host and from
+      other machines on the same NAT, not from your LAN; do not bridge it to a network you do
+      not trust. The other two machines carry no model disk and open no port.
+      The model is karpathy's TinyStories 260K (MIT), 1.2 MB, in the GGUF conversion ggml-org
+      publishes: a toy that writes children's stories, chosen because it is small enough to
+      ship. The machine takes no keyboard input in this mode; the screen stays on the boot log.
+      NOT run under VMware before publishing: what was booted is QEMU with these two disks.
+
+Open the .vmx in VMware (File > Open). All three VMs are configured with 256 MiB, 1 vCPU, UEFI
 firmware, a SATA disk, a serial port to a file, and an Intel e1000 on VMware NAT: the boot takes a
 DHCP lease and the console uses it (net, resolve, fetch, and tls keyed by the CPU RDRAND; ADR-235, ADR-236). To capture more, add devices
 in VMware — a virtio input keyboard/tablet is what the live desktop rung (ADR-080) drives
@@ -173,16 +220,20 @@ else
   # only thing ever killed, by pid, never by pattern.
   # The NIC mirrors the .vmx: an Intel e1000 on a NAT with DHCP (ADR-235). Without `-nic`, q35
   # would add an e1000e, which no Aletheia driver claims.
-  launch_vmdk() { # $1 = vmdk, $2 = serial log
+  # NIC is the network option, so the inference machine can forward a port to the same e1000;
+  # arguments after the log are appended, and a later -cpu overrides the earlier one.
+  NIC="user,model=e1000"
+  launch_vmdk() { # $1 = vmdk, $2 = serial log, rest = more QEMU arguments
+    local disk="$1" log="$2"; shift 2
     cp "$OVMF_VARS_PATH" "$VARS"
-    rm -f "$2"
+    rm -f "$log"
     qemu-system-x86_64 -machine q35 -m 256 -smp 4 -cpu qemu64,+smep \
       -drive if=pflash,format=raw,unit=0,file="$OVMF_CODE_PATH",readonly=on \
       -drive if=pflash,format=raw,unit=1,file="$VARS" \
-      -drive format=vmdk,file="$1" \
-      -nic user,model=e1000 \
+      -drive format=vmdk,file="$disk" \
+      -nic "$NIC" \
       -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
-      -serial file:"$2" -display none -no-reboot &
+      -serial file:"$log" -display none -no-reboot "$@" &
     QPID=$!
   }
   SLOG="$BUILD/release-verify-selftest.log"
@@ -214,10 +265,60 @@ else
     [ "$waited" -ge 240 ] && break
     kill -0 "$QPID" 2>/dev/null || break
   done
-  kill -9 "$QPID" 2>/dev/null; wait "$QPID" 2>/dev/null || true
+  kill -9 "$QPID" 2>/dev/null || true
+  wait "$QPID" 2>/dev/null || true
   grep -q 'Aletheia interactive console' "$ILOG" || { tail -20 "$ILOG" 2>/dev/null; fail "the packaged interactive disk never opened its console"; }
   grep -q 'aletheia> ' "$ILOG" || fail "the packaged interactive disk never printed a prompt"
   echo "  PASS: the packaged interactive VMDK boots to its console prompt (${waited}s)"
+  # The inference machine (ADR-278): the packaged interactive disk with the packaged model disk
+  # beside it, as the .vmx attaches them. It must serve a client on this host the answer the host
+  # tests pin, by digest. The prompt and the digest are read from the test, never restated here.
+  TESTS="$ROOT/kernel-core/tests/infer.rs"
+  PROMPT="$(sed -n 's/^const SERIAL_PROMPT: &str = "\(.*\)";$/\1/p' "$TESTS")"
+  DIGEST="$(sed -n 's/^const SERIAL_DIGEST: &str = "\([0-9a-f]*\)";$/\1/p' "$TESTS")"
+  [ -n "$PROMPT" ] && [ "${#DIGEST}" -eq 64 ] || fail "no pinned prompt and digest in $TESTS"
+  NLOG="$BUILD/release-verify-infer.log"
+  ANSWER="$BUILD/release-verify-infer.answer"
+  HOST_PORT="$("$PY" -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')"
+  # RDRAND is what keys the sequence numbers on a real CPU (ADR-236); the emulated qemu64 has none
+  # unless asked. An ATA disk cannot be attached read-only, so the model disk's digest is taken
+  # before the boot and must be the same after it.
+  MODEL_BEFORE="$(SHA "$STAGE/aletheia-model.vmdk")"
+  NIC="user,model=e1000,hostfwd=tcp:127.0.0.1:$HOST_PORT-:$MODEL_PORT"
+  launch_vmdk "$STAGE/aletheia-x86_64.vmdk" "$NLOG" -cpu qemu64,+smep,+rdrand \
+    -drive if=none,format=vmdk,file="$STAGE/aletheia-model.vmdk",id=model \
+    -device ide-hd,drive=model,bus=ide.1
+  waited=0
+  while ! grep -aq '\[infer\] READY\|\[infer\] MODEL REFUSED' "$NLOG" 2>/dev/null; do
+    sleep 1; waited=$((waited + 1))
+    [ "$waited" -ge 240 ] && break
+    kill -0 "$QPID" 2>/dev/null || break
+  done
+  "$PY" "$ROOT/scripts/infer-dial.py" "$HOST_PORT" "$PROMPT" "$ANSWER" 240 3 || true
+  # The machine writes its own line about a peer once the connection has closed, which is after
+  # the client has its answer: give it time to say so before it is stopped.
+  settled=0
+  while ! grep -aq "\[infer\] served .* digest $DIGEST" "$NLOG" 2>/dev/null; do
+    sleep 1; settled=$((settled + 1))
+    [ "$settled" -ge 30 ] && break
+    kill -0 "$QPID" 2>/dev/null || break
+  done
+  kill -9 "$QPID" 2>/dev/null || true
+  wait "$QPID" 2>/dev/null || true
+  # A log with nothing to show must not end the script before the verdict is printed.
+  infer_fail() { { grep -a '\[infer\]\|\[e1000\]' "$NLOG" 2>/dev/null | tail -20; } || true; fail "$1"; }
+  grep -aq "\[infer\] SERVING on 10\.0\.2\.15:$MODEL_PORT, one prompt per connection; sequence numbers keyed from the entropy source" "$NLOG" \
+    || infer_fail "the packaged inference machine did not open the port its model asks for"
+  grep -aq '\[infer\] no authentication: anyone who can reach that port can use this processor' "$NLOG" \
+    || infer_fail "the packaged inference machine did not say its port is open to anyone"
+  grep -aEq "\[infer\] served 10\.0\.2\.2:[0-9]+: $(( ${#PROMPT} + 1 )) byte\(s\) asked, .* 0 B allocated, 0 clamps, digest $DIGEST" "$NLOG" \
+    || infer_fail "the packaged inference machine did not serve the host's answer, or serving it allocated"
+  [ "$(tail -n 1 "$ANSWER" | sed 's/.*digest //')" = "$DIGEST" ] \
+    || infer_fail "the client did not receive the host's digest from the packaged inference machine"
+  [ "$(SHA "$STAGE/aletheia-model.vmdk")" = "$MODEL_BEFORE" ] \
+    || infer_fail "the packaged model disk was written to while it was served"
+  if grep -aq 'aletheia> ' "$NLOG"; then infer_fail "an operating system started beside the packaged inference engine"; fi
+  echo "  PASS: the packaged interactive VMDK with the packaged model VMDK serves the host's answer over TCP (${waited}s to ready)"
   cp "$SLOG" "$STAGE/verify-selftest-boot.log"
 fi
 
@@ -241,9 +342,14 @@ SHA_CHECK() { if command -v sha256sum >/dev/null 2>&1; then sha256sum -c --quiet
   echo "\`aletheia-x86_64-selftest.vmx\` (boots, proves every suite, halts) in VMware Fusion/Workstation;"
   echo "firmware is UEFI. See README.txt inside the zip."
   echo
+  echo "\`aletheia-x86_64-infer.vmx\` is a third machine: it finds a small language model on its second"
+  echo "disk, starts no operating system and serves the model on **TCP port $MODEL_PORT with no"
+  echo "authentication** (ADR-277, ADR-278). The other two machines open no port."
+  echo
   if [ "$verify_skip" -eq 0 ]; then
     echo "Verified before publishing: the packaged selftest VMDK booted under QEMU+OVMF, printed"
-    echo "\`[e2e] PASS\` and exited 33; the packaged interactive VMDK reached its console prompt."
+    echo "\`[e2e] PASS\` and exited 33; the packaged interactive VMDK reached its console prompt; the"
+    echo "packaged model VMDK beside it was served to a client over TCP with the digest the host tests pin."
   else
     echo "**UNVERIFIED on the build host** (no QEMU/OVMF): the package was not booted before publishing."
   fi
