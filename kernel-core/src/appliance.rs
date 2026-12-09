@@ -78,6 +78,11 @@ pub trait Machine {
     fn now_ns(&mut self) -> u64;
     /// The heap's gross watermark, for the per-answer allocation figure.
     fn used_bytes(&mut self) -> usize;
+    /// Give the heap `bytes` more, taken from the frame pool, for a model larger than the heap
+    /// (ADR-281). A machine that cannot answers `false` and the model is held to [`MODEL_CAP`].
+    fn grow(&mut self, _bytes: usize) -> bool {
+        false
+    }
 }
 
 struct Out<'a, M: Machine>(&'a mut M);
@@ -117,6 +122,17 @@ pub fn load(dev: &impl BlockDevice) -> Result<Engine, ModelRefusal> {
 
 /// [`load`] with the largest model accepted given, so the bound can be met by a small file.
 pub fn load_within(dev: &impl BlockDevice, model_cap: usize) -> Result<Engine, ModelRefusal> {
+    load_grown(dev, model_cap, &mut |_| false)
+}
+
+/// [`load_within`], and a model past `model_cap` asks `grow` for its room (ADR-281): its file and
+/// its decoded copy if the machine can give that, its file alone, computed on its blocks, if
+/// not; refused from its header if neither is given.
+pub fn load_grown(
+    dev: &impl BlockDevice,
+    model_cap: usize,
+    grow: &mut dyn FnMut(usize) -> bool,
+) -> Result<Engine, ModelRefusal> {
     let volume = dev
         .num_blocks()
         .checked_mul(BLOCK_SIZE)
@@ -124,10 +140,16 @@ pub fn load_within(dev: &impl BlockDevice, model_cap: usize) -> Result<Engine, M
     let limit = volume.min(model_cap);
     let mut buf: Vec<u8> = Vec::new();
     let mut prefix = PROBE_BYTES.min(limit);
-    let (extent, decoded) = loop {
+    let (extent, decoded, kept) = loop {
         read_to(dev, &mut buf, prefix)?;
         match gguf::parse_within(&buf, volume) {
-            Ok(model) => break (model.extent(), model.decoded_bytes()),
+            Ok(model) => {
+                break (
+                    model.extent(),
+                    model.room_bytes(false),
+                    model.room_bytes(true),
+                )
+            }
             Err(ModelRefusal::Truncated) if prefix < limit => prefix = (prefix * 2).min(limit),
             Err(ModelRefusal::Truncated) if volume > model_cap => {
                 return Err(ModelRefusal::NoMemory)
@@ -135,18 +157,28 @@ pub fn load_within(dev: &impl BlockDevice, model_cap: usize) -> Result<Engine, M
             Err(refusal) => return Err(refusal),
         }
     };
-    // The bound is on what the model costs the heap: its bytes, and the room a model that is
-    // not stored as singles is decoded into (ADR-279).
-    if extent.saturating_add(decoded) > model_cap {
-        return Err(ModelRefusal::NoMemory);
-    }
     let whole = extent.next_multiple_of(BLOCK_SIZE);
+    // The bound is on what the model costs the heap: its bytes, and the room a model that is
+    // not stored as singles is decoded into (ADR-279). Past it, the frame pool (ADR-281).
+    let on_blocks =
+        if extent.saturating_add(decoded) <= model_cap || grow(whole.saturating_add(decoded)) {
+            false
+        } else if grow(whole.saturating_add(kept)) {
+            true
+        } else {
+            return Err(ModelRefusal::NoMemory);
+        };
+    let decoded = if on_blocks { kept } else { decoded };
     // One reservation for both, so the engine's decoding does not move the model: on a heap
     // that does not give memory back, a move would cost the model twice.
     buf.try_reserve_exact(whole.saturating_sub(buf.len()) + decoded)
         .map_err(|_| ModelRefusal::NoMemory)?;
     read_to(dev, &mut buf, whole)?;
-    Engine::load(buf, CTX_CAP)
+    if on_blocks {
+        Engine::load_on_blocks(buf, CTX_CAP)
+    } else {
+        Engine::load(buf, CTX_CAP)
+    }
 }
 
 /// Write model output: each line behind [`MODEL_LINE`], control bytes dropped.
@@ -625,7 +657,7 @@ pub fn run(
     );
     let heap = m.used_bytes();
     let started = m.now_ns();
-    let mut engine = match load(dev) {
+    let mut engine = match load_grown(dev, MODEL_CAP, &mut |bytes| m.grow(bytes)) {
         Ok(engine) => engine,
         Err(refusal) => {
             let _ = writeln!(
@@ -637,6 +669,7 @@ pub fn run(
         }
     };
     let ms = m.now_ns().saturating_sub(started) / NS_PER_MS;
+    // Heap and any frames given to it for the model (ADR-281).
     let used = m.used_bytes().saturating_sub(heap);
     let model = engine.model();
     let _ = writeln!(
@@ -650,7 +683,15 @@ pub fn run(
         engine.context(),
         model.n_ctx
     );
-    let _ = writeln!(Out(m), "[infer] loaded in {ms} ms, {used} B of heap");
+    let held = if engine.on_blocks() {
+        "computed on their blocks"
+    } else {
+        "decoded"
+    };
+    let _ = writeln!(
+        Out(m),
+        "[infer] loaded in {ms} ms, {used} B taken, weights {held}"
+    );
     let server = open_door(&engine, m, door);
     let _ = writeln!(Out(m), "[infer] READY");
     serve(&mut engine, m, door, server);
@@ -662,6 +703,7 @@ struct Console<H: Hal> {
     getc: fn() -> Option<u8>,
     putc: fn(u8),
     used_bytes: fn() -> usize,
+    grow: fn(usize) -> bool,
     hal: core::marker::PhantomData<H>,
 }
 
@@ -683,6 +725,9 @@ impl<H: Hal> Machine for Console<H> {
     fn used_bytes(&mut self) -> usize {
         (self.used_bytes)()
     }
+    fn grow(&mut self, bytes: usize) -> bool {
+        (self.grow)(bytes)
+    }
 }
 
 /// The kernels' entry: if `dev` holds a model, this machine is its inference engine from here
@@ -692,6 +737,7 @@ pub fn enter_if_model<H: Hal>(
     getc: fn() -> Option<u8>,
     putc: fn(u8),
     used_bytes: fn() -> usize,
+    grow: fn(usize) -> bool,
     door: &mut dyn Door,
 ) {
     if !volume_is_model(dev) {
@@ -701,6 +747,7 @@ pub fn enter_if_model<H: Hal>(
         getc,
         putc,
         used_bytes,
+        grow,
         hal: core::marker::PhantomData,
     };
     match run(dev, &mut console, door) {

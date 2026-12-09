@@ -1291,6 +1291,7 @@ fn kmain(memory_map: &MemoryMapOwned) -> ! {
             serial::getc,
             serial::putc,
             heap::used_bytes,
+            heap::grow,
             &mut crate::netstatic::ModelDoor,
         );
     }

@@ -50,6 +50,8 @@ pub struct Heap {
     free_small: usize,
     free_large: usize,
     failures: u64,
+    /// One region given to the heap after `init` (ADR-281), or `(0, 0)`.
+    donated: (usize, usize),
     /// Bytes skipped to align a fresh block: not reclaimable, counted so nothing goes unnamed.
     padding: usize,
 }
@@ -78,6 +80,7 @@ impl Heap {
             free_large: 0,
             failures: 0,
             padding: 0,
+            donated: (0, 0),
         }
     }
 
@@ -88,6 +91,40 @@ impl Heap {
             self.end = end;
             self.next = start;
         }
+    }
+
+    /// Give the heap one more region, `[start, end)`, as a free run of whole pages (ADR-281):
+    /// memory taken from the frame pool so a model larger than the region `init` gave can be
+    /// held. Refused (nothing changes) when one was given already, the heap has no region yet,
+    /// or the bounds are not whole pages.
+    // shortcut: one donation per boot, enough for the model's one buffer; keep a list when a
+    // second caller needs one.
+    ///
+    /// # Safety
+    /// `[start, end)` must be memory this heap may own exclusively from now on, readable and
+    /// writable at those addresses, and not overlapping the region `init` gave.
+    pub unsafe fn donate(&mut self, start: usize, end: usize) -> bool {
+        if self.end == 0
+            || self.donated != (0, 0)
+            || end <= start
+            || !start.is_multiple_of(PAGE)
+            || !end.is_multiple_of(PAGE)
+        {
+            return false;
+        }
+        self.donated = (start, end);
+        self.free_large += end - start;
+        self.insert_run(start, (end - start) / PAGE);
+        true
+    }
+
+    /// Bytes given by [`Heap::donate`].
+    pub fn donated_bytes(&self) -> usize {
+        self.donated.1 - self.donated.0
+    }
+
+    fn owns(&self, ptr: usize) -> bool {
+        (self.start..self.end).contains(&ptr) || (self.donated.0..self.donated.1).contains(&ptr)
     }
 
     fn bump(&mut self, size: usize, align: usize) -> usize {
@@ -185,7 +222,7 @@ impl Heap {
     /// `ptr` must have come from [`Heap::alloc`] on this heap with this `size` and `align`, and not
     /// have been freed since.
     pub unsafe fn dealloc(&mut self, ptr: usize, size: usize, align: usize) {
-        if ptr == 0 || ptr < self.start || ptr >= self.end {
+        if ptr == 0 || !self.owns(ptr) {
             return;
         }
         match class_of(size, align) {
@@ -398,6 +435,30 @@ mod tests {
         let v = std::vec![0u8; len + PAGE];
         let base = (v.as_ptr() as usize).div_ceil(PAGE) * PAGE;
         (v, base)
+    }
+
+    #[test]
+    fn a_donated_region_holds_a_block_larger_than_the_heap_and_takes_it_back() {
+        let (_keep, base) = region(1 << 20);
+        let (_more, extra) = region(4 << 20);
+        let mut h = Heap::empty();
+        // SAFETY: both regions are ours, page-aligned, disjoint and writable.
+        unsafe {
+            assert!(!h.donate(extra, extra + (4 << 20)), "no region yet");
+            h.init(base, base + (1 << 20));
+            assert_eq!(h.alloc(2 << 20, 8), 0, "larger than the heap");
+            assert!(!h.donate(extra + 1, extra + (4 << 20)), "not whole pages");
+            assert!(h.donate(extra, extra + (4 << 20)));
+            assert!(!h.donate(extra, extra + PAGE), "one donation");
+            assert_eq!(h.donated_bytes(), 4 << 20);
+            let free = h.free_bytes();
+            let p = h.alloc(3 << 20, 8);
+            assert!((extra..extra + (4 << 20)).contains(&p));
+            assert_eq!(h.free_bytes(), free - (3 << 20));
+            h.dealloc(p, 3 << 20, 8);
+            assert_eq!(h.free_bytes(), free, "a donated block comes back");
+            assert_eq!(h.alloc(4 << 20, 8), extra, "and coalesces whole");
+        }
     }
 
     #[test]

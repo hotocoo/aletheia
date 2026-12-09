@@ -155,6 +155,10 @@ pub struct Engine {
     cat: Vec<i32>,
     gate: Vec<i32>,
     up: Vec<i32>,
+    /// One matrix row decoded from its blocks (ADR-281).
+    row: Vec<i32>,
+    /// Whether matrices are computed on their blocks rather than on a decoded copy.
+    on_blocks: bool,
     kcache: Vec<i32>,
     vcache: Vec<i32>,
     score: Vec<i64>,
@@ -207,11 +211,21 @@ fn clamp_x(v: i64, saturations: &mut u64) -> i32 {
 /// Store one weight as Q20 in its four bytes and add it to its row's weight: a value that is
 /// not finite or does not fit the format is refused here, whatever it was decoded from.
 fn seal(cell: &mut [u8; ELEM_BYTES], v: Option<i64>, l1: &mut i64) -> Result<(), ModelRefusal> {
+    *cell = proved(v, l1)?.to_le_bytes();
+    Ok(())
+}
+
+/// One weight in Q20, refused if not finite or out of range, added to its row's weight.
+fn proved(v: Option<i64>, l1: &mut i64) -> Result<i32, ModelRefusal> {
     let w = i32::try_from(v.ok_or(ModelRefusal::NonFinite)?)
         .map_err(|_| ModelRefusal::WeightOutOfDomain)?;
     *l1 += (w as i64).abs();
-    *cell = w.to_le_bytes();
-    Ok(())
+    Ok(w)
+}
+
+/// A single the load already proved, in Q20.
+fn q20(bits: u32) -> i32 {
+    f32_bits_to_fixed(bits, W_FRAC).unwrap_or(0) as i32
 }
 
 /// A row may not be heavy enough to overflow the accumulator of the product it is used in.
@@ -236,22 +250,20 @@ fn convert(buf: &mut [u8], span: Span) -> Result<(), ModelRefusal> {
     Ok(())
 }
 
-/// Decode a tensor that is not stored as singles from `src`, its bytes in the file, into
-/// `out` as Q20 (ADR-279, ADR-280), block by block, under the proof [`convert`] makes for a
-/// tensor of singles. Each block becomes singles exactly as ggml dequantises it
-/// ([`ggmlquant`]), and each single becomes Q20 as one read from the file would; what the
-/// engine computes with afterwards is the same four bytes a tensor of singles becomes.
-fn decode(src: &[u8], out: &mut [u8], span: Span) -> Result<(), ModelRefusal> {
+/// Decode a tensor that is not stored as singles from `src`, its bytes in the file, handing
+/// each weight in Q20 to `put` in order (ADR-279, ADR-280), block by block, under the proof
+/// [`convert`] makes for a tensor of singles. Each block becomes singles exactly as ggml
+/// dequantises it ([`ggmlquant`]), and each single becomes Q20 as one read from the file
+/// would. A matrix computed on its blocks (ADR-281) is proved here and stored nowhere.
+fn decode(src: &[u8], span: Span, mut put: impl FnMut(i32)) -> Result<(), ModelRefusal> {
     let (unit_elems, unit_bytes) = span.enc.unit();
     let mut singles = [0u32; MAX_BLOCK];
-    let mut cells = out.as_chunks_mut::<ELEM_BYTES>().0.iter_mut();
     let (mut l1, mut col) = (0i64, 0usize);
     for block in src.chunks_exact(unit_bytes) {
         let singles = &mut singles[..unit_elems];
         ggmlquant::decode_block(span.enc, block, singles);
         for &bits in singles.iter() {
-            let cell = cells.next().ok_or(ModelRefusal::TensorBounds)?;
-            seal(cell, f32_bits_to_fixed(bits, W_FRAC), &mut l1)?;
+            put(proved(f32_bits_to_fixed(bits, W_FRAC), &mut l1)?);
             col += 1;
             if col == span.cols {
                 light(l1)?;
@@ -262,17 +274,64 @@ fn decode(src: &[u8], out: &mut [u8], span: Span) -> Result<(), ModelRefusal> {
     Ok(())
 }
 
-/// `out = W x`, one row of `W` per output.
-fn matvec((w, cols): (&[u8], usize), x: &[i32], out: &mut [i32], saturations: &mut u64) {
-    for (row, o) in w.chunks_exact(cols * ELEM_BYTES).zip(out.iter_mut()) {
-        let acc: i64 = row
+/// Row `r` of `span` in Q20 into `out`. A tensor kept in its blocks (ADR-281) is decoded
+/// from the blocks the row's elements lie in; a row may start inside a block.
+fn row_q20(buf: &[u8], span: Span, r: usize, out: &mut [i32]) {
+    let cols = span.cols;
+    if span.enc == Encoding::F32 {
+        let at = span.off + r * cols * ELEM_BYTES;
+        for (o, c) in out
+            .iter_mut()
+            .zip(buf[at..at + cols * ELEM_BYTES].as_chunks::<ELEM_BYTES>().0)
+        {
+            *o = word(c) as i32;
+        }
+        return;
+    }
+    let (unit_elems, unit_bytes) = span.enc.unit();
+    let mut singles = [0u32; MAX_BLOCK];
+    let first = r * cols;
+    let (mut block, mut done) = (first / unit_elems, 0);
+    while done < cols {
+        let at = span.off + block * unit_bytes;
+        let singles = &mut singles[..unit_elems];
+        ggmlquant::decode_block(span.enc, &buf[at..at + unit_bytes], singles);
+        let skip = first + done - block * unit_elems;
+        for (o, &bits) in out[done..cols].iter_mut().zip(&singles[skip..]) {
+            *o = q20(bits);
+            done += 1;
+        }
+        block += 1;
+    }
+}
+
+/// Row `r` of `span` times `x`, in Q20 x Q16.
+fn dot(buf: &[u8], span: Span, r: usize, row: &mut [i32], x: &[i32]) -> i64 {
+    if span.enc == Encoding::F32 {
+        let at = span.off + r * span.cols * ELEM_BYTES;
+        return buf[at..at + span.cols * ELEM_BYTES]
             .as_chunks::<ELEM_BYTES>()
             .0
             .iter()
             .zip(x)
             .map(|(c, &v)| weight(c) * v as i64)
             .sum();
-        *o = clamp_x((acc + (1 << (W_FRAC - 1))) >> W_FRAC, saturations);
+    }
+    row_q20(buf, span, r, row);
+    row[..span.cols]
+        .iter()
+        .zip(x)
+        .map(|(&w, &v)| w as i64 * v as i64)
+        .sum()
+}
+
+/// `out = W x`, one row of `W` per output.
+fn matvec(buf: &[u8], span: Span, row: &mut [i32], x: &[i32], out: &mut [i32], sat: &mut u64) {
+    for (r, o) in out.iter_mut().enumerate() {
+        *o = clamp_x(
+            (dot(buf, span, r, row, x) + (1 << (W_FRAC - 1))) >> W_FRAC,
+            sat,
+        );
     }
 }
 
@@ -328,7 +387,18 @@ fn lookup(buf: &[u8], tokens: &[(u32, u32)], sorted: &[u32], text: &[u8]) -> Opt
 impl Engine {
     /// Take ownership of a model file's bytes and make it runnable, with a context of at most
     /// `ctx_cap` tokens. Everything the engine will ever allocate is allocated here.
-    pub fn load(mut buf: Vec<u8>, ctx_cap: usize) -> Result<Engine, ModelRefusal> {
+    pub fn load(buf: Vec<u8>, ctx_cap: usize) -> Result<Engine, ModelRefusal> {
+        Engine::load_as(buf, ctx_cap, false)
+    }
+
+    /// [`Engine::load`], but every matrix not stored as singles is kept in its blocks and
+    /// decoded a row at a time as it is used (ADR-281): the model costs its file, not its file
+    /// and four bytes a weight. The weights are the same, so are the tokens.
+    pub fn load_on_blocks(buf: Vec<u8>, ctx_cap: usize) -> Result<Engine, ModelRefusal> {
+        Engine::load_as(buf, ctx_cap, true)
+    }
+
+    fn load_as(mut buf: Vec<u8>, ctx_cap: usize, on_blocks: bool) -> Result<Engine, ModelRefusal> {
         let mut m = gguf::parse(&buf)?;
         let eps = f32_bits_to_fixed(m.rms_eps_bits, RMS_FRAC).ok_or(ModelRefusal::NonFinite)?;
         if !(0..=EPS_LIMIT).contains(&eps) {
@@ -345,7 +415,7 @@ impl Engine {
         // room past the file's end, reserved once here (a loader that knows the model reserved
         // it already, and nothing moves), and the model is pointed at the decoded copy.
         let file_len = buf.len();
-        let decoded = m.decoded_bytes();
+        let decoded = m.room_bytes(on_blocks);
         buf.try_reserve_exact(decoded)
             .map_err(|_| ModelRefusal::NoMemory)?;
         buf.resize(file_len + decoded, 0);
@@ -357,12 +427,21 @@ impl Engine {
                 convert(file, span)?;
                 continue;
             }
+            let src = &file[span.off..span.off + span.bytes()];
+            if !gguf::decoded_at_load(span, on_blocks) {
+                decode(src, span, |_| {})?;
+                continue;
+            }
             let bytes = span.elems() * ELEM_BYTES;
-            decode(
-                &file[span.off..span.off + span.bytes()],
-                &mut room[used..used + bytes],
-                span,
-            )?;
+            let mut cells = room[used..used + bytes]
+                .as_chunks_mut::<ELEM_BYTES>()
+                .0
+                .iter_mut();
+            decode(src, span, |w| {
+                if let Some(cell) = cells.next() {
+                    *cell = w.to_le_bytes();
+                }
+            })?;
             let moved = Span {
                 off: file_len + used,
                 enc: Encoding::F32,
@@ -413,6 +492,8 @@ impl Engine {
             cat: zeroed(m.n_embd)?,
             gate: zeroed(m.n_ff)?,
             up: zeroed(m.n_ff)?,
+            row: zeroed(m.n_embd.max(m.n_ff))?,
+            on_blocks,
             kcache: zeroed(cache)?,
             vcache: zeroed(cache)?,
             score: zeroed(ctx)?,
@@ -438,10 +519,21 @@ impl Engine {
     /// stored.
     pub fn weights_digest(&self) -> [u8; 32] {
         let mut hash = Sha256::new();
-        for span in &self.m.weights {
-            hash.update(&self.buf[span.off..span.off + span.bytes()]);
+        for &span in &self.m.weights {
+            let src = &self.buf[span.off..span.off + span.bytes()];
+            if span.enc == Encoding::F32 {
+                hash.update(src);
+                continue;
+            }
+            // Kept in its blocks: the Q20 a decoded copy would hold, in the same order.
+            let _ = decode(src, span, |w| hash.update(&w.to_le_bytes()));
         }
         hash.finalize()
+    }
+
+    /// Whether matrices are computed on their blocks (ADR-281).
+    pub fn on_blocks(&self) -> bool {
+        self.on_blocks
     }
 
     /// Tokens the context holds.
@@ -614,6 +706,7 @@ impl Engine {
             cat,
             gate,
             up,
+            row: wrow,
             kcache,
             vcache,
             score,
@@ -626,9 +719,9 @@ impl Engine {
         let kv_dim = m.n_head_kv * hd;
         let rep = m.n_head / m.n_head_kv;
 
-        let row = m.token_embd.off + token as usize * m.n_embd * ELEM_BYTES;
-        for (o, c) in x.iter_mut().zip(buf[row..].as_chunks::<ELEM_BYTES>().0) {
-            *o = clamp_x(weight(c) >> (W_FRAC - X_FRAC), sat);
+        row_q20(buf, m.token_embd, token as usize, wrow);
+        for (o, &w) in x.iter_mut().zip(wrow.iter()) {
+            *o = clamp_x(w as i64 >> (W_FRAC - X_FRAC), sat);
         }
         for ((s, c), &t) in sin.iter_mut().zip(cos.iter_mut()).zip(theta.iter()) {
             (*s, *c) = sin_cos_q30(pos as i64 * t);
@@ -638,15 +731,19 @@ impl Engine {
             let base = l * ctx * kv_dim;
             let here = base + pos * kv_dim;
             rmsnorm(tensor(buf, layer.attn_norm), eps, x, xn, sat);
-            matvec(tensor(buf, layer.attn_q), xn, q, sat);
+            matvec(buf, layer.attn_q, wrow, xn, q, sat);
             matvec(
-                tensor(buf, layer.attn_k),
+                buf,
+                layer.attn_k,
+                wrow,
                 xn,
                 &mut kcache[here..here + kv_dim],
                 sat,
             );
             matvec(
-                tensor(buf, layer.attn_v),
+                buf,
+                layer.attn_v,
+                wrow,
                 xn,
                 &mut vcache[here..here + kv_dim],
                 sat,
@@ -690,18 +787,18 @@ impl Engine {
                     *o = clamp_x((a + (1 << (P_FRAC - 1))) >> P_FRAC, sat);
                 }
             }
-            matvec(tensor(buf, layer.attn_output), cat, r, sat);
+            matvec(buf, layer.attn_output, wrow, cat, r, sat);
             for (o, &d) in x.iter_mut().zip(r.iter()) {
                 *o = clamp_x(*o as i64 + d as i64, sat);
             }
 
             rmsnorm(tensor(buf, layer.ffn_norm), eps, x, xn, sat);
-            matvec(tensor(buf, layer.ffn_gate), xn, gate, sat);
-            matvec(tensor(buf, layer.ffn_up), xn, up, sat);
+            matvec(buf, layer.ffn_gate, wrow, xn, gate, sat);
+            matvec(buf, layer.ffn_up, wrow, xn, up, sat);
             for (g, &u) in gate.iter_mut().zip(up.iter()) {
                 *g = clamp_x((silu(*g) * u as i64 + (1 << (X_FRAC - 1))) >> X_FRAC, sat);
             }
-            matvec(tensor(buf, layer.ffn_down), gate, r, sat);
+            matvec(buf, layer.ffn_down, wrow, gate, r, sat);
             for (o, &d) in x.iter_mut().zip(r.iter()) {
                 *o = clamp_x(*o as i64 + d as i64, sat);
             }
@@ -719,20 +816,14 @@ impl Engine {
             eps,
             x,
             xn,
+            row,
             saturations,
             ..
         } = self;
         rmsnorm(tensor(buf, m.output_norm), *eps, x, xn, saturations);
-        let (w, cols) = tensor(buf, m.output);
         let mut best = (0u32, i64::MIN);
-        for (id, row) in w.chunks_exact(cols * ELEM_BYTES).enumerate() {
-            let logit: i64 = row
-                .as_chunks::<ELEM_BYTES>()
-                .0
-                .iter()
-                .zip(xn.iter())
-                .map(|(c, &v)| weight(c) * v as i64)
-                .sum();
+        for id in 0..m.output.rows {
+            let logit = dot(buf, m.output, id, row, xn);
             if logit > best.1 {
                 best = (id as u32, logit);
             }

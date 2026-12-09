@@ -287,6 +287,12 @@ impl Encoding {
     }
 }
 
+/// Whether the engine decodes `span` at load into room of its own. Singles are converted where
+/// they lie; computing on blocks (ADR-281), only vectors are decoded, matrices stay as stored.
+pub fn decoded_at_load(span: Span, on_blocks: bool) -> bool {
+    span.enc != Encoding::F32 && !(on_blocks && span.rows > 1)
+}
+
 /// Where one tensor lies: `rows` rows of `cols` elements, stored as `enc`, starting at byte
 /// `off`. A vector is one row.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -391,9 +397,15 @@ impl Model {
     /// Bytes the engine needs beyond the file's own to load the model: four for every element
     /// of a tensor that is not stored as singles, because a weight is computed with in four.
     pub fn decoded_bytes(&self) -> usize {
+        self.room_bytes(false)
+    }
+
+    /// Bytes beyond the file's own the engine needs to load the model, computing on blocks
+    /// (ADR-281) or not: four for every element of a tensor [`decoded_at_load`].
+    pub fn room_bytes(&self, on_blocks: bool) -> usize {
         self.weights
             .iter()
-            .filter(|s| s.enc != Encoding::F32)
+            .filter(|&&s| decoded_at_load(s, on_blocks))
             .fold(0, |sum, s| sum.saturating_add(s.elems() * ELEM_BYTES))
     }
 

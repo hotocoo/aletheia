@@ -407,6 +407,7 @@ CONTRACT=(
   "infer: generating tokens allocates nothing"
   "infer: the context is a hard bound and a token past it is refused by name"
   "infer: every encoding llama.cpp writes decodes to the pinned singles on every CPU"
+  "infer: a model computed on its blocks is the model decoded, allocating nothing"
 
 
 

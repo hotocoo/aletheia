@@ -143,6 +143,7 @@ pub fn selftest() -> Result<u32, (u32, &'static str)> {
         crate::uart::getc,
         crate::uart::putc,
         crate::heap::used_bytes,
+        crate::heap::grow,
         &mut crate::netstatic::ModelDoor,
     );
 

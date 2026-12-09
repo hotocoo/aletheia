@@ -444,7 +444,13 @@ fn a_hostile_model_file_never_panics_the_engine() {
                 hostile[at] = byte;
             }
         }
-        let outcome = catch_unwind(AssertUnwindSafe(|| match Engine::load(hostile, N_CTX) {
+        // Every other case computes on its blocks (ADR-281): rows read from blocks at run time.
+        let load = if (case / models.len()).is_multiple_of(2) {
+            Engine::load
+        } else {
+            Engine::load_on_blocks
+        };
+        let outcome = catch_unwind(AssertUnwindSafe(|| match load(hostile, N_CTX) {
             Ok(mut e) => {
                 let _ = e.generate(b"ab cd z?", N_CTX, |_| {});
                 let _ = e.encode(&[0xff; PROMPT_CAP]);
@@ -486,6 +492,14 @@ const SERIAL_DIGEST: &str = "fa0cfed627cbd935f7c2c9287933e63558a7909bfd2f2d5b801
 const SERIAL_Q4_DIGEST: &str = "20410e0a1b8ba3ce3d21808fc8216b5bd033889aedeb931d5542fe8d12f7a107";
 const SERIAL_Q4_OPENS: &str =
     ", there was a little girl named Lily. She loved to play outside in the sun. One day, she found a small box";
+
+/// The same prompt's answer from the model larger than the heap (ADR-281), which
+/// `scripts/infer-e2e.sh` boots on every CPU: the digest to the end of its 128-token context,
+/// and how the answer's first line begins.
+const SERIAL_LARGE_DIGEST: &str =
+    "a8c78506a67bf8d3ba1087f59d3f2f3a8dd348bdc81a75076b98a1c9aae54679";
+const SERIAL_LARGE_OPENS: &str =
+    ", there was a little girl named Lily. She loved to play outside and explore the world";
 
 /// The mark every line of model output is written behind.
 const MODEL_VOICE: &str = match std::str::from_utf8(appliance::MODEL_LINE) {
@@ -841,6 +855,118 @@ fn a_quantised_model_is_bounded_by_what_it_decodes_to_and_never_copied() {
         "{loader}"
     );
     assert!(loader >= whole + decoded, "{loader}");
+}
+
+/// A model larger than the kernel heap (ADR-281): the published 15M-parameter TinyStories,
+/// `Q4_0`, 19 MB (`third_party/stories260K.pin`). Decoded it would be about 98 MB.
+const LARGE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/models/stories15M-q4_0.gguf");
+const LARGE_SHA256: &str = "66967fbece6dbe97886593fdbb73589584927e29119ec31f08090732d1861739";
+/// SHA-256 of the engine's weights from that file: the same decoded or on its blocks.
+const LARGE_WEIGHTS: &str = "b109f6e95b153c1a992b8bd887ee84ff55dcbf575bef53b3c4a68cf8f8a51aee";
+/// Tokens a test generates on it: few, because the campaign runs unoptimised.
+const LARGE_TOKENS: usize = 4;
+
+/// Computing on blocks is the same arithmetic on the same weights (ADR-281): the real model
+/// larger than the heap and every fixture encoding yield the same weights digest and the same
+/// tokens on their blocks as decoded, and generating on blocks allocates nothing.
+#[test]
+fn a_model_computed_on_its_blocks_is_the_model_decoded() {
+    let large = std::fs::read(LARGE).unwrap();
+    assert_eq!(hex_of(&sha256(&large)), LARGE_SHA256);
+    let mut cases: Vec<(Vec<u8>, &[u8], usize)> = vec![(large, b"Once upon a time", 64)];
+    for enc in [Encoding::F16, Encoding::Q8_0, Encoding::Q4_0] {
+        cases.push((build_stored(SEED, Stored::As(enc)), b"ab cd", N_CTX));
+    }
+    for (i, (file, prompt, ctx)) in cases.into_iter().enumerate() {
+        let mut decoded = Engine::load(file.clone(), ctx).unwrap();
+        let mut blocks = Engine::load_on_blocks(file, ctx).unwrap();
+        assert!(!decoded.on_blocks() && blocks.on_blocks());
+        assert_eq!(
+            decoded.weights_digest(),
+            blocks.weights_digest(),
+            "case {i}"
+        );
+        if i == 0 {
+            assert_eq!(hex_of(&blocks.weights_digest()), LARGE_WEIGHTS);
+        }
+        let want = decoded.generate(prompt, LARGE_TOKENS, |_| {}).unwrap();
+        let before = allocated();
+        let got = blocks.generate(prompt, LARGE_TOKENS, |_| {}).unwrap();
+        assert_eq!(
+            allocated(),
+            before,
+            "case {i}: generating on blocks allocates nothing"
+        );
+        assert_eq!(got, want, "case {i}");
+    }
+}
+
+/// What the live gate holds every CPU to on the model larger than the heap: the host's answer
+/// to the serial prompt, computed here on the decoded weights (the same weights, by digest).
+#[test]
+fn the_large_models_answer_is_the_one_the_gate_pins() {
+    let mut e = Engine::load(std::fs::read(LARGE).unwrap(), appliance::CTX_CAP).unwrap();
+    let mut text = Vec::new();
+    let done = e
+        .generate(SERIAL_PROMPT.as_bytes(), usize::MAX, |b| {
+            text.extend_from_slice(b)
+        })
+        .unwrap();
+    assert_eq!((done.prompt_tokens, done.new_tokens), (5, 123));
+    assert_eq!(done.stop, Stop::ContextFull);
+    assert_eq!(hex_of(&done.digest), SERIAL_LARGE_DIGEST);
+    assert!(text.starts_with(SERIAL_LARGE_OPENS.as_bytes()));
+    assert_eq!(e.saturations, 0);
+}
+
+/// A model past the bound asks the machine for room (ADR-281): first its file and decoded copy,
+/// then its file alone, computed on its blocks; refused from its header when neither is given.
+/// On blocks, the loader's one buffer is the file: the model is never copied.
+#[test]
+fn a_model_past_the_bound_asks_for_room_and_is_computed_on_its_blocks_or_refused() {
+    let file = std::fs::read(QUANTISED[1].file).unwrap();
+    let m = gguf::parse(&file).unwrap();
+    let whole = m.extent().next_multiple_of(BLOCK_SIZE);
+    let (decoded, kept) = (m.room_bytes(false), m.room_bytes(true));
+    assert!(kept < decoded);
+    let dev = volume(&file);
+    let cap = m.extent() / 2;
+
+    let mut asked = Vec::new();
+    let watched = Watched::new(&dev);
+    let refused = appliance::load_grown(&watched, cap, &mut |b| {
+        asked.push(b);
+        false
+    });
+    assert_eq!(refused.err(), Some(ModelRefusal::NoMemory));
+    assert_eq!(asked, [whole + decoded, whole + kept]);
+    assert!(
+        watched.highest.get() < m.extent() / BLOCK_SIZE,
+        "no tensor block read"
+    );
+
+    let grown = appliance::load_grown(&dev, cap, &mut |b| b == whole + decoded).unwrap();
+    assert!(!grown.on_blocks());
+
+    // What the engine allocates for itself, given a buffer that already has the room.
+    let mut ready = Vec::with_capacity(whole + kept);
+    ready.extend_from_slice(&file);
+    ready.resize(whole, 0);
+    let before = allocated();
+    drop(Engine::load_on_blocks(ready, appliance::CTX_CAP).unwrap());
+    let engine_own = allocated() - before;
+
+    let before = allocated();
+    let e = appliance::load_grown(&dev, cap, &mut |b| b == whole + kept).unwrap();
+    let loader = allocated() - before - engine_own;
+    assert!(e.on_blocks());
+    assert_eq!(hex_of(&e.weights_digest()), QUANTISED[1].twin_weights);
+    // The probes and one buffer of file and vector room: a second copy would be another file.
+    assert!(
+        loader < appliance::PROBE_BYTES + whole + kept + whole / 2,
+        "{loader}"
+    );
+    assert!(loader >= whole + kept, "{loader}");
 }
 
 /// The fixture or the real model with metadata inserted ahead of its first key: `kv` is one or

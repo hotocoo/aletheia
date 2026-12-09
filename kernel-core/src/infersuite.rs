@@ -791,5 +791,34 @@ pub fn infer_suite(
         );
     }
 
+    // 17 — a model computed on its blocks (ADR-281) is the model decoded: the same weights, the
+    // same tokens, and generating allocates nothing, with rows that start inside a block.
+    {
+        let mut same = true;
+        for enc in FIXTURE_DRAWN {
+            let file = build_stored(SEED, Stored::As(enc));
+            let (Ok(mut decoded), Ok(mut blocks)) = (
+                Engine::load(file.clone(), N_CTX),
+                Engine::load_on_blocks(file, N_CTX),
+            ) else {
+                same = false;
+                break;
+            };
+            let want = decoded.generate(PINNED_PROMPT, PINNED_TOKENS, |_| {});
+            let before = used_bytes();
+            let got = blocks.generate(PINNED_PROMPT, PINNED_TOKENS, |_| {});
+            same &= used_bytes() == before
+                && blocks.on_blocks()
+                && !decoded.on_blocks()
+                && want.is_ok()
+                && got == want
+                && blocks.weights_digest() == decoded.weights_digest();
+        }
+        check!(
+            same,
+            "infer: a model computed on its blocks is the model decoded, allocating nothing"
+        );
+    }
+
     Ok(n)
 }

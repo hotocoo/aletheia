@@ -57,6 +57,18 @@ pub fn used_bytes() -> usize {
     with_heap(|h| h.gross_bytes() as usize)
 }
 
+/// Give the heap `bytes` more, rounded up to whole frames, taken from the frame pool
+/// (ADR-281). Once per boot; `false` when the pool cannot give a run that long.
+pub fn grow(bytes: usize) -> bool {
+    let frames = bytes.div_ceil(kernel_core::kheap::PAGE);
+    let Some(start) = crate::frames::take_run(frames) else {
+        return false;
+    };
+    // SAFETY: the run was just taken from the frame pool for the kernel, so nothing else owns
+    // it; frames are identity-mapped read/write, and the pool lies outside the heap's region.
+    with_heap(|h| unsafe { h.donate(start, start + frames * kernel_core::kheap::PAGE) })
+}
+
 /// Bytes held by live allocations right now.
 pub fn live_bytes() -> usize {
     with_heap(|h| h.live_bytes())

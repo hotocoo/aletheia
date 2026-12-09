@@ -143,6 +143,56 @@ impl FrameAllocator {
         Some(PhysFrame(f))
     }
 
+    /// Take `frames` contiguous free frames as one run for `owner` (ADR-281), the highest such
+    /// run in the pool, its base address returned; `None`, and nothing changes, when no run that
+    /// long is free. Refused without an ownership table, because free status is read from it.
+    pub fn take_run_as(&mut self, frames: usize, owner: Owner) -> Option<usize> {
+        let owners = self.owners.as_mut()?;
+        let bytes = frames.checked_mul(FRAME_SIZE)?;
+        if frames == 0 || bytes > self.end - self.base {
+            return None;
+        }
+        // Walk down from the top counting free frames in a row; a held frame starts over.
+        let (mut run, mut pa, mut start) = (0usize, self.end, None);
+        while pa > self.base {
+            pa -= FRAME_SIZE;
+            run = if matches!(owners.owner_of(pa), Ok(None)) {
+                run + 1
+            } else {
+                0
+            };
+            if run == frames {
+                start = Some(pa);
+                break;
+            }
+        }
+        let start = start?;
+        let end = start + bytes;
+        for pa in (start..end).step_by(FRAME_SIZE) {
+            owners.claim(pa, owner).ok()?;
+        }
+        // Unlink the run from the free list: one walk, every frame at or above `start` dropped.
+        let (mut prev, mut cur, mut taken) = (0usize, self.head, 0usize);
+        while cur != 0 {
+            // SAFETY: `cur` is a frame on the list; its first word is the next-free link.
+            let next = unsafe { *(cur as *const usize) };
+            if (start..end).contains(&cur) {
+                if prev == 0 {
+                    self.head = next;
+                } else {
+                    // SAFETY: `prev` is a free frame this allocator owns.
+                    unsafe { *(prev as *mut usize) = next };
+                }
+                taken += 1;
+            } else {
+                prev = cur;
+            }
+            cur = next;
+        }
+        self.free -= taken;
+        Some(start)
+    }
+
     /// Allocate one frame owned by the kernel itself.
     pub fn alloc(&mut self) -> Option<PhysFrame> {
         self.alloc_as(Owner::KERNEL)

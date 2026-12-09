@@ -151,6 +151,12 @@ pub fn free(frame: Frame) -> bool {
     kframes().free(frame)
 }
 
+/// Take `frames` contiguous free frames as one run, kernel-owned (ADR-281): the room a model
+/// larger than the heap is held in.
+pub fn take_run(frames: usize) -> Option<usize> {
+    kframes().take_run_as(frames, Owner::KERNEL)
+}
+
 /// Free frames currently available in the global pool.
 pub fn free_count() -> usize {
     kframes().free_count()

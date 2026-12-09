@@ -78,3 +78,59 @@ fn an_owner_table_too_small_for_the_pool_is_refused() {
         "a pool with an unprotected tail is refused"
     );
 }
+
+#[test]
+fn a_run_is_the_highest_free_one_and_a_refusal_changes_nothing() {
+    let mut a = pool(16);
+    let (free, owned) = (a.free_count(), a.owned_free_count());
+    assert_eq!(a.take_run_as(0, Owner::KERNEL), None);
+    assert_eq!(a.take_run_as(17, Owner::KERNEL), None, "more than the pool");
+    assert_eq!(
+        a.take_run_as(usize::MAX, Owner::KERNEL),
+        None,
+        "a size that overflows"
+    );
+    // Hold the pool's top frame and one in the middle.
+    let held: Vec<PhysFrame> = (0..16).map(|_| a.alloc().unwrap()).collect();
+    let base = a.base();
+    let addr = |i: usize| base + i * FRAME_SIZE;
+    let (top, mid) = (addr(15), addr(7));
+    for f in held
+        .into_iter()
+        .filter(|f| f.addr() != top && f.addr() != mid)
+    {
+        assert!(a.free(f));
+    }
+    // Nine free frames lie between them only as 0..7 and 8..15: no run of nine is free.
+    assert_eq!(a.take_run_as(9, Owner::KERNEL), None);
+    assert_eq!(a.free_count(), free - 2);
+    // A run of five is the highest: frames 10..15, just under the held top.
+    let run = a.take_run_as(5, Owner::KERNEL).unwrap();
+    assert_eq!(run, addr(10));
+    assert!((0..5).all(|i| a.owner_of(run + i * FRAME_SIZE) == Some(Owner::KERNEL)));
+    assert_eq!(a.free_count(), free - 7);
+    let rest: Vec<usize> = std::iter::from_fn(|| a.alloc().map(|f| f.addr())).collect();
+    assert_eq!(
+        rest.len(),
+        free - 7,
+        "every other frame still handed out, none twice"
+    );
+    assert!(rest
+        .iter()
+        .all(|&f| !(run..run + 5 * FRAME_SIZE).contains(&f)));
+    for f in rest {
+        assert!(a.free(PhysFrame::from_addr(f)));
+    }
+    assert!(a.free(PhysFrame::from_addr(top)) && a.free(PhysFrame::from_addr(mid)));
+    assert_eq!(a.owned_free_count(), owned.map(|o| o - 5));
+}
+
+#[test]
+fn a_pool_without_an_owner_table_gives_no_run() {
+    let (base, end) = region(8);
+    let mut a = FrameAllocator::empty();
+    // SAFETY: the region is ours, writable at its address, and nothing else uses it.
+    unsafe { a.init(base, end) };
+    assert_eq!(a.take_run_as(2, Owner::KERNEL), None);
+    assert_eq!(a.free_count(), 8);
+}

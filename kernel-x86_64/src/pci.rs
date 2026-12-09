@@ -351,6 +351,7 @@ pub fn nvme_selftest() -> Result<u32, (u32, &'static str)> {
         crate::serial::getc,
         crate::serial::putc,
         crate::heap::used_bytes,
+        crate::heap::grow,
         &mut crate::netstatic::ModelDoor,
     );
     let mut log = |n: usize, passed: bool, name: &str| {
@@ -551,6 +552,7 @@ pub fn ahci_selftest() -> Result<u32, (u32, &'static str)> {
             crate::serial::getc,
             crate::serial::putc,
             crate::heap::used_bytes,
+            crate::heap::grow,
             &mut crate::netstatic::ModelDoor,
         );
     }

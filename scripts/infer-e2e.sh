@@ -25,6 +25,11 @@
 # Quantised models (ADR-279): every CPU is also booted with the model as llama.cpp's quantiser
 # writes it in Q4_0 blocks, and its answer must carry the digest the host computes for that file.
 #
+# A model larger than the heap (ADR-281): every CPU is also booted with the published 15M-parameter
+# model, 19 MB in Q4_0 blocks (about 98 MB decoded). The machine takes its room from the frame pool
+# and, where the decoded copy does not fit, computes on the blocks; the line it prints says which.
+# The answer must carry the digest the host computes.
+#
 # What must NOT appear is checked too: no console prompt, no block-device suite, no file system.
 # With a model on its first volume the machine is an inference engine and nothing else.
 set -uo pipefail
@@ -44,6 +49,11 @@ Q4_MODEL="$ROOT/kernel-core/models/stories260K-q4_0.gguf"
 Q4_DIGEST="$(sed -n 's/^const SERIAL_Q4_DIGEST: &str = "\([0-9a-f]*\)";$/\1/p' "$TESTS")"
 Q4_OPENS="$(sed -n '/^const SERIAL_Q4_OPENS: &str =$/{n;s/^ *"\(.*\)";$/\1/p;}' "$TESTS")"
 [ "${#Q4_DIGEST}" -eq 64 ] && [ -n "$Q4_OPENS" ] || { echo "INFER-E2E: FAIL (no pinned Q4_0 digest and opening in $TESTS)"; exit 1; }
+# The model larger than the heap (ADR-281) and the host's answer on it.
+LARGE_MODEL="$ROOT/kernel-core/models/stories15M-q4_0.gguf"
+LARGE_DIGEST="$(sed -n '/^const SERIAL_LARGE_DIGEST: &str =$/{n;s/^ *"\([0-9a-f]*\)";$/\1/p;}' "$TESTS")"
+LARGE_OPENS="$(sed -n '/^const SERIAL_LARGE_OPENS: &str =$/{n;s/^ *"\(.*\)";$/\1/p;}' "$TESTS")"
+[ "${#LARGE_DIGEST}" -eq 64 ] && [ -n "$LARGE_OPENS" ] || { echo "INFER-E2E: FAIL (no pinned large-model digest and opening in $TESTS)"; exit 1; }
 # Longer than the engine reads (PROMPT_CAP is 256 bytes): refused whole, never cut short.
 TOO_LONG="$(printf 'x%.0s' $(seq 1 300))"
 # Seconds a leg may take to boot to its first prompt, and to answer one line.
@@ -68,6 +78,8 @@ dd if="$MODEL" of="$DISK" conv=notrunc 2>/dev/null || { echo "INFER-E2E: FAIL (c
 MODEL_BLOCKS=$(( $(wc -c < "$GOOD") / 4096 ))
 Q4="$WORK/model-q4_0.img"
 dd if="$Q4_MODEL" of="$Q4" bs=4096 conv=sync 2>/dev/null || { echo "INFER-E2E: FAIL (cannot build the Q4_0 volume)"; exit 1; }
+LARGE="$WORK/model-large.img"
+dd if="$LARGE_MODEL" of="$LARGE" bs=4096 conv=sync 2>/dev/null || { echo "INFER-E2E: FAIL (cannot build the large-model volume)"; exit 1; }
 # The same volume claiming a container version nobody speaks (byte 4 is the version's low byte).
 BAD="$WORK/refused.img"
 cp "$GOOD" "$BAD"
@@ -181,6 +193,19 @@ check_q4() {
   grep -aq "\[infer\] 5 prompt + 507 new tokens, stop ContextFull, .* 0 B allocated, 0 clamps, digest $Q4_DIGEST" "$log" || { echo "  FAIL [$label] the Q4_0 answer is not the host's, token for token, or generating it allocated"; bad=1; }
   [ "$(sha "$Q4")" = "$before" ] || { echo "  FAIL [$label] the Q4_0 volume was written to"; bad=1; }
   grep -a "\[infer\] loaded in\|\[infer\] 5 prompt" "$log" | sed "s/^/  [$label q4_0] /"
+  return $bad
+}
+
+# check_large LABEL LOG BEFORE HELD: HELD is how the weights must be held on this machine.
+check_large() {
+  local label="$1" log="$2" before="$3" held="$4" bad=0
+  grep -aq "\[infer\] MODEL VOLUME: $(blocks_of "$LARGE") blocks - this machine is an inference engine" "$log" || { echo "  FAIL [$label] the large model's volume was not recognised"; bad=1; }
+  grep -aq "\[infer\] model: llama, 6 layers x 288 wide, 6 heads (6 key/value), vocabulary 32000, context 128 of 128" "$log" || { echo "  FAIL [$label] the large model was not described as the file describes it"; bad=1; }
+  grep -aEq "\[infer\] loaded in [0-9]+ ms, [0-9]+ B taken, weights $held" "$log" || { echo "  FAIL [$label] the large model was not loaded with its weights $held"; bad=1; }
+  grep -aqF "| $LARGE_OPENS" "$log" || { echo "  FAIL [$label] the large model's answer did not come back behind its mark"; bad=1; }
+  grep -aq "\[infer\] 5 prompt + 123 new tokens, stop ContextFull, .* 0 B allocated, 0 clamps, digest $LARGE_DIGEST" "$log" || { echo "  FAIL [$label] the large model's answer is not the host's, token for token, or generating it allocated"; bad=1; }
+  [ "$(sha "$LARGE")" = "$before" ] || { echo "  FAIL [$label] the large model's volume was written to"; bad=1; }
+  grep -a "\[infer\] loaded in\|\[infer\] 5 prompt" "$log" | sed "s/^/  [$label 15M] /"
   return $bad
 }
 
@@ -304,6 +329,12 @@ leg() {
   drive "$WORK/$label.q4.log" "$PROMPT"
   check_q4 "$label" "$WORK/$label.q4.log" "$q4_before" || rc=1
 
+  local large_before
+  large_before="$(sha "$LARGE")"
+  with_volume "$LARGE"
+  drive "$WORK/$label.large.log" "$PROMPT"
+  check_large "$label" "$WORK/$label.large.log" "$large_before" "${LARGE_HELD:-computed on their blocks}" || rc=1
+
   with_volume "$BAD"
   until_exit "$WORK/$label.refused.log"
   grep -a "\[infer\]" "$WORK/$label.refused.log" | sed "s/^/  [$label] /"
@@ -376,7 +407,8 @@ x86_leg() {
   with_volume() {
     SESSION_ARGV=("${BASE_ARGV[@]}" -drive "if=none,format=raw,file=$1,id=blk0" -device virtio-blk-pci,drive=blk0)
   }
-  leg "$label"
+  # 256 MiB: the frame pool holds the decoded copy too, so the 15M model is decoded (ADR-281).
+  LARGE_HELD="decoded" leg "$label"
   local rc=$?
   # The boot disk is on q35's own AHCI controller; the model is a second disk on it.
   disk_leg "x86-64 nvme" "${NVME_DISK[@]}"

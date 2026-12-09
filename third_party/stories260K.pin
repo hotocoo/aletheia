@@ -38,3 +38,17 @@ bytes   = 379168
 file    = kernel-core/models/stories260K-q4_0.gguf
 sha256  = d6eafc51d502a0fb7c2a30f0cf17395302502196b0ac3bd4df1ee90a6b56480c
 bytes   = 260640
+
+# A model larger than the kernel heap (ADR-281): the 15M-parameter TinyStories model (6 layers,
+# 288 wide, 6 heads, 32000-token SentencePiece vocabulary) as ggml-org publishes it quantised to
+# Q4_0 for llama.cpp's own tests, same repository and revision as above. 19 MB: decoded to the
+# engine's four bytes a weight it would be about 98 MB, so the machines hold it in frames taken
+# from their page pool and compute on its blocks.
+file = kernel-core/models/stories15M-q4_0.gguf
+sha256 = 66967fbece6dbe97886593fdbb73589584927e29119ec31f08090732d1861739
+bytes = 19077344
+license = MIT (the weights, as karpathy/tinyllamas declares; the conversion repository declares
+  no licence of its own)
+source = https://huggingface.co/ggml-org/models/resolve/main/tinyllamas/stories15M-q4_0.gguf
+revision = 499bc8821c6b12b4e53c5bffcb21ec206f212d81
+taken = 2026-12-09
