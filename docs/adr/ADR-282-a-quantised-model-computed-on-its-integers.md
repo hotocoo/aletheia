@@ -10,7 +10,7 @@ reads), ADR-281 (a model larger than the heap).
 ADR-281 runs a model whose decoded copy does not fit by keeping each matrix in its stored blocks
 and decoding a row every time a product uses it. Each element went through ADR-280's exact
 decoder: an exact value, rounded to a single, then the single rounded to Q20. On the host that
-cost about 68 ms a token on the 15M model, against 1 ms decoded, and under emulated RISC-V the
+cost about 68 ms a token on the 15M model, against under 2 ms decoded, and under emulated RISC-V the
 model answered at 2 tokens/s. The two encodings people quantise small models to, `Q8_0` and
 `Q4_0`, are one half scale `d` and 32 small integers `k`: every weight is `k * d`.
 
@@ -41,7 +41,12 @@ model answered at 2 tokens/s. The two encodings people quantise small models to,
   holds: the 15M model and the `F16`, `Q8_0` and `Q4_0` fixtures (rows that start inside a block)
   give the same weights digest and tokens on their blocks as decoded, and allocate nothing.
 * **Faster on blocks.** 40 tokens of the 15M model on the host, release build: 68 ms a token on
-  blocks before, 8 ms after; decoded 1 ms. Measured with the workstation at load 40 to 68.
+  blocks before (load about 68), 6.5 ms after and 1.8 ms decoded (load about 8, one run).
+  ADR-281's "63 ms against 7 ms" was taken another way; these three are one bench.
+* **Both branches.** `infer::tests::a_row_on_its_integers_is_the_row_decoded` compares the sum
+  with the decoded row's for both encodings, either sign, exponent fields 0 (subnormal) to 17 (every
+  weight inside the Q20 the load proves), on rows that start inside a block; replacing the
+  per-weight rounding with truncation fails it.
 * **The boot suite.** Family `infer` stays 17: invariant 17 already runs the `Q8_0` and `Q4_0`
   fixtures on their blocks against the decoded model on all three CPUs, so it now holds this path.
   Conformance stays at 450.
@@ -53,9 +58,9 @@ model answered at 2 tokens/s. The two encodings people quantise small models to,
 
 ## What not
 
-* **Not the other 27 encodings.** The K-quants, the i-quants, `Q4_1`, `Q5_x`, the float
-  encodings and the rest still decode a row per use.
+* **Not the other block encodings.** The K-quants, the i-quants, `Q4_1`, `Q5_x`, `F16`,
+  `BF16` and the rest still decode a row per use (`F32` never needed to).
 * **Not as fast as decoded.** A block's integers are unpacked every time the row is used; on the
-  host the 15M model on blocks is still about 8x slower a token than decoded.
+  host the 15M model on blocks is still about 3.6x slower a token than decoded.
 * **Not a SIMD path or a second core.** Scalar integer arithmetic on one CPU; no speed claim
   against llama.cpp or Linux.

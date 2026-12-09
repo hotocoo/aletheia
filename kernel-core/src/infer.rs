@@ -918,3 +918,57 @@ impl Engine {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    /// [`dot_scaled`] is the sum [`row_q20`]'s decoded row gives (ADR-282), for scales on both
+    /// sides of Q20's quantum (subnormal halves included), either sign, and rows that start
+    /// inside a block and cross into the next.
+    #[test]
+    fn a_row_on_its_integers_is_the_row_decoded() {
+        const COLS: usize = 24;
+        const ROWS: usize = 4;
+        let mut seed = 0x2820_u32;
+        let mut next = move || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed >> 8
+        };
+        let x: Vec<i32> = (0..COLS).map(|_| (next() % 2048) as i32 - 1024).collect();
+        let mut row = [0i32; COLS];
+        for enc in [Encoding::Q4_0, Encoding::Q8_0] {
+            let (unit_elems, unit_bytes) = enc.unit();
+            // Exponent fields below 5 put the scale's quantum below Q20's (`e + 20 < 0`); above
+            // 17 a `Q8_0` weight can leave the i32 Q20 the load proves every weight fits.
+            for exp in 0..=17u16 {
+                for sign in [0, 0x8000u16] {
+                    let h = sign | exp << 10 | (next() as u16 & 0x3ff);
+                    let blocks = ROWS * COLS / unit_elems;
+                    let mut buf = vec![0u8; blocks * unit_bytes];
+                    for b in buf.chunks_exact_mut(unit_bytes) {
+                        b[..2].copy_from_slice(&h.to_le_bytes());
+                        b[2..].iter_mut().for_each(|q| *q = next() as u8);
+                    }
+                    let span = Span {
+                        off: 0,
+                        rows: ROWS,
+                        cols: COLS,
+                        enc,
+                    };
+                    for r in 0..ROWS {
+                        row_q20(&buf, span, r, &mut row);
+                        let want: i64 =
+                            row.iter().zip(&x).map(|(&w, &v)| w as i64 * v as i64).sum();
+                        assert_eq!(
+                            dot_scaled(&buf, span, r, &x),
+                            Some(want),
+                            "{enc:?} {h:#06x} row {r}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

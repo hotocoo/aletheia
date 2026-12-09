@@ -1277,12 +1277,12 @@ scripts/vm-e2e-vbox.sh (VirtualBox, the second-hypervisor rung), and scripts/des
   scale, not decoded element by element: the scale applied once per block when its quantum is no
   finer than Q20, each weight rounded as its single would be otherwise. Same weights, same sums,
   same tokens; checked under every one of the 65,536 half scales.
-- The 15M model on its blocks: 68 -> 8 ms a token on the host (decoded: 1 ms).
+- The 15M model on its blocks: 68 -> 6.5 ms a token on the host (decoded: 1.8 ms).
   Live with the host's digest at 128 MiB: aarch64 2 -> 13 tokens/s, RISC-V 2 -> 17 tokens/s
   under QEMU.
 - Family `infer` stays 17 (invariant 17 already runs both encodings on blocks); conformance 450.
-- Not delivered: the other 27 encodings still decode a row per use; still about 8x slower than
-  decoded on the host; one CPU, scalar.
+- Not delivered: the other block encodings still decode a row per use; still about 3.6x slower
+  than decoded on the host; one CPU, scalar.
 
 ### 2026-12-09 — a model larger than the heap (ADR-281)
 
