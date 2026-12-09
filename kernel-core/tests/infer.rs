@@ -412,7 +412,7 @@ fn a_hostile_model_file_never_panics_the_engine() {
         (model, header)
     });
     let mut g = Gen(seed);
-    let (mut refused, mut ran) = (0usize, 0usize);
+    let (mut refused, mut ran) = (0usize, [0usize; 4]);
     for case in 0..cases {
         let (model, header) = (
             &models[case % models.len()].0,
@@ -445,7 +445,7 @@ fn a_hostile_model_file_never_panics_the_engine() {
             Err(_) => false,
         }));
         match outcome {
-            Ok(true) => ran += 1,
+            Ok(true) => ran[case % models.len()] += 1,
             Ok(false) => refused += 1,
             Err(payload) => {
                 eprintln!(
@@ -455,8 +455,9 @@ fn a_hostile_model_file_never_panics_the_engine() {
             }
         }
     }
-    println!("hostile models: {refused} refused, {ran} ran");
-    assert!(refused > 0 && ran > 0);
+    println!("hostile models: {refused} refused, {ran:?} ran by encoding");
+    // Every encoding's decoder ran on mutated files, not only its parser.
+    assert!(refused > 0 && ran.iter().all(|&n| n > 0));
 }
 
 #[test]

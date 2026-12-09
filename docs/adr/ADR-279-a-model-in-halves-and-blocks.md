@@ -60,14 +60,17 @@ on another machine first.
 * **Every half.** All 65,536 half bit patterns convert as the same value read from a single at
   0, 20, 24 and 32 fractional bits; infinities and NaNs are refused.
 * **Hostile files.** The generated campaign now mutates the fixture stored as singles, halves,
-  `Q8_0` and `Q4_0`, so the decoders' index arithmetic is under it too.
+  `Q8_0` and `Q4_0`, so the decoders' index arithmetic is under it too; the test fails unless
+  mutated files of every encoding load and generate, not only reach the parser.
 * **The bound.** A `Q4_0` model whose file fits the bound and whose decoded size does not is
   refused before a tensor block is read. Loading it allocates the probe, one buffer of file and
   room, and what the engine allocates for itself; a test fails when the single reservation is
   removed.
 * **The boot suite.** Family `infer` 14 -> 15 on all three CPUs: the fixture stored as halves,
   `Q8_0` and `Q4_0` loads to the same weights, and the same pinned tokens, as singles holding the
-  values its draws spell. The twin is built from the draws, not by the decoder.
+  values its draws spell. The twin is built from the draws, not by the decoder. The six loads
+  move the boot's gross heap figure by about 1.84 MB on every CI boot; what is free after every
+  suite is unchanged (about 15 MB), because each engine is dropped before the next check.
 * **Live.** `scripts/infer-e2e.sh` boots every CPU with the `Q4_0` model as its volume: the
   answer carries the digest the host computes for that file, `0 B allocated, 0 clamps`, and the
   volume is not written. 2026-12-09: PASS on aarch64, RISC-V and x86-64 with every earlier leg;
