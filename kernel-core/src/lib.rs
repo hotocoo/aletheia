@@ -66,6 +66,8 @@ pub mod frameown;
 pub mod fs;
 pub mod fsstorm;
 pub mod fwcfg;
+pub mod ggmlquant;
+mod ggmltables;
 pub mod gguf;
 pub mod grant;
 pub mod hda;

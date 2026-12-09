@@ -406,6 +406,7 @@ CONTRACT=(
   "infer: the same prompt yields the pinned tokens, twice, on every CPU"
   "infer: generating tokens allocates nothing"
   "infer: the context is a hard bound and a token past it is refused by name"
+  "infer: every encoding llama.cpp writes decodes to the pinned singles on every CPU"
 
 
 

@@ -106,9 +106,9 @@ on all three CPUs and on the host. `./scripts/infer-e2e.sh` runs this on aarch64
 and checks it. On x86-64 and aarch64 the model may instead be at the start of an NVMe or SATA disk
 of any size (ADR-275), which is how a VMware or VirtualBox machine would carry it; that is gated on
 QEMU's controllers, not under those hypervisors. What it is not: fast (scalar integers, no vector
-unit, no GPU), or general (`llama`-architecture files stored as F32, F16, `Q8_0` or `Q4_0`, up to
-8 MiB counting the room a quantised file is decoded into (ADR-279); the K-quants and anything else
-are refused by name).
+unit, no GPU), or general (`llama`-architecture files in any of ggml's weight encodings, the
+K-quants and i-quants included (ADR-280), up to 8 MiB counting the room a quantised file is
+decoded into (ADR-279); anything else is refused by name).
 
 The same engine answers over TCP when the MODEL asks for it (ADR-277). A network device alone
 opens nothing; one metadata key does, and `scripts/gguf-serve.py` writes it:
@@ -245,7 +245,7 @@ operator's keystrokes go through.
 
 **Not real yet.** The console's own model still runs on the host, and what crosses into the guest
 is a line of ASCII; the inference engine in kernel space (section 1b) is a separate boot mode that
-runs small F32, F16, `Q8_0` and `Q4_0` models on the processor in scalar integer arithmetic. No package manager,
+runs small models in any of ggml's weight encodings on the processor in scalar integer arithmetic. No package manager,
 no graphics, no general hardware support, one flat namespace on one block device. Approval is a CLI
 flag rather than the Core's human-in-the-loop surface (**ALET-P2-046**, open).
 

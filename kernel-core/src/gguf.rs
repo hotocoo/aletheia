@@ -52,22 +52,8 @@ pub const MAX_TOKEN_LEN: usize = 256;
 // shortcut: only the default base, add a fixed-point logarithm when a model needs another.
 pub const ROPE_FREQ_BASE_BITS: u32 = 0x461c_4000; // 10000.0f32
 
-/// GGUF's tensor type codes for the encodings the engine reads: IEEE-754 singles and halves,
-/// and llama.cpp's `Q4_0` and `Q8_0` blocks. Every other code is refused by name.
-pub(crate) const TENSOR_F32: u32 = 0;
-pub(crate) const TENSOR_F16: u32 = 1;
-pub(crate) const TENSOR_Q4_0: u32 = 2;
-pub(crate) const TENSOR_Q8_0: u32 = 8;
 /// Bytes one F32 element occupies, and one weight once the engine has loaded it.
 pub const ELEM_BYTES: usize = 4;
-/// Bytes one IEEE-754 half occupies: an F16 element, and the scale that opens a block.
-pub const HALF_BYTES: usize = 2;
-/// Elements one block of a block-quantised tensor holds.
-pub const BLOCK_ELEMS: usize = 32;
-/// Bytes of a `Q8_0` block: its scale, then one signed byte per element.
-pub const Q8_BLOCK_BYTES: usize = HALF_BYTES + BLOCK_ELEMS;
-/// Bytes of a `Q4_0` block: its scale, then four bits per element.
-pub const Q4_BLOCK_BYTES: usize = HALF_BYTES + BLOCK_ELEMS / 2;
 
 pub(crate) const T_U8: u32 = 0;
 pub(crate) const T_I8: u32 = 1;
@@ -184,51 +170,109 @@ impl ModelRefusal {
     }
 }
 
-/// How a tensor's elements are stored (ADR-279).
+/// How a tensor's elements are stored: every weight encoding llama.cpp's ggml reads (ADR-279,
+/// ADR-280). The discriminant is ggml's type code. The rest of ggml's codes (its integer types,
+/// `F64`, and `Q8_1` and `Q8_K`, which ggml only computes with and never reads back as weights)
+/// are refused by name, as is every code ggml does not define.
+#[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[repr(u32)]
 pub enum Encoding {
     /// IEEE-754 singles. Also what every tensor is once the engine has loaded it: a Q20
     /// weight in the same four bytes.
     #[default]
-    F32,
-    /// IEEE-754 halves.
-    F16,
-    /// llama.cpp's `Q8_0`: blocks of a half-precision scale and one signed byte per element.
-    Q8,
-    /// llama.cpp's `Q4_0`: blocks of a half-precision scale and four bits per element, the
-    /// first sixteen elements in the low halves of the bytes and the rest in the high halves.
-    Q4,
+    F32 = 0,
+    F16 = 1,
+    Q4_0 = 2,
+    Q4_1 = 3,
+    Q5_0 = 6,
+    Q5_1 = 7,
+    Q8_0 = 8,
+    Q2_K = 10,
+    Q3_K = 11,
+    Q4_K = 12,
+    Q5_K = 13,
+    Q6_K = 14,
+    IQ2_XXS = 16,
+    IQ2_XS = 17,
+    IQ3_XXS = 18,
+    IQ1_S = 19,
+    IQ4_NL = 20,
+    IQ3_S = 21,
+    IQ2_S = 22,
+    IQ4_XS = 23,
+    IQ1_M = 29,
+    BF16 = 30,
+    TQ1_0 = 34,
+    TQ2_0 = 35,
+    MXFP4 = 39,
+    NVFP4 = 40,
+    Q1_0 = 41,
+    Q2_0 = 42,
+    F8_E4M3 = 43,
 }
 
+/// Every encoding, with ggml's name for it and the unit it is stored in: how many elements, in
+/// how many bytes (`ggml.c`'s `blck_size` and `type_size`).
+pub const ENCODINGS: [(Encoding, &str, usize, usize); 29] = [
+    (Encoding::F32, "F32", 1, 4),
+    (Encoding::F16, "F16", 1, 2),
+    (Encoding::Q4_0, "Q4_0", 32, 18),
+    (Encoding::Q4_1, "Q4_1", 32, 20),
+    (Encoding::Q5_0, "Q5_0", 32, 22),
+    (Encoding::Q5_1, "Q5_1", 32, 24),
+    (Encoding::Q8_0, "Q8_0", 32, 34),
+    (Encoding::Q2_K, "Q2_K", 256, 84),
+    (Encoding::Q3_K, "Q3_K", 256, 110),
+    (Encoding::Q4_K, "Q4_K", 256, 144),
+    (Encoding::Q5_K, "Q5_K", 256, 176),
+    (Encoding::Q6_K, "Q6_K", 256, 210),
+    (Encoding::IQ2_XXS, "IQ2_XXS", 256, 66),
+    (Encoding::IQ2_XS, "IQ2_XS", 256, 74),
+    (Encoding::IQ3_XXS, "IQ3_XXS", 256, 98),
+    (Encoding::IQ1_S, "IQ1_S", 256, 50),
+    (Encoding::IQ4_NL, "IQ4_NL", 32, 18),
+    (Encoding::IQ3_S, "IQ3_S", 256, 110),
+    (Encoding::IQ2_S, "IQ2_S", 256, 82),
+    (Encoding::IQ4_XS, "IQ4_XS", 256, 136),
+    (Encoding::IQ1_M, "IQ1_M", 256, 56),
+    (Encoding::BF16, "BF16", 1, 2),
+    (Encoding::TQ1_0, "TQ1_0", 256, 54),
+    (Encoding::TQ2_0, "TQ2_0", 256, 66),
+    (Encoding::MXFP4, "MXFP4", 32, 17),
+    (Encoding::NVFP4, "NVFP4", 64, 36),
+    (Encoding::Q1_0, "Q1_0", 128, 18),
+    (Encoding::Q2_0, "Q2_0", 64, 18),
+    (Encoding::F8_E4M3, "F8_E4M3", 1, 1),
+];
+
 impl Encoding {
-    fn of(code: u32) -> Option<Encoding> {
-        match code {
-            TENSOR_F32 => Some(Encoding::F32),
-            TENSOR_F16 => Some(Encoding::F16),
-            TENSOR_Q8_0 => Some(Encoding::Q8),
-            TENSOR_Q4_0 => Some(Encoding::Q4),
-            _ => None,
-        }
+    /// The encoding ggml's type `code` names, if it is one the engine reads.
+    pub fn of(code: u32) -> Option<Encoding> {
+        ENCODINGS.iter().find(|e| e.0 as u32 == code).map(|e| e.0)
     }
 
     /// The encoding's GGUF tensor type code.
-    pub(crate) fn code(self) -> u32 {
-        match self {
-            Encoding::F32 => TENSOR_F32,
-            Encoding::F16 => TENSOR_F16,
-            Encoding::Q8 => TENSOR_Q8_0,
-            Encoding::Q4 => TENSOR_Q4_0,
-        }
+    pub fn code(self) -> u32 {
+        self as u32
+    }
+
+    fn entry(self) -> &'static (Encoding, &'static str, usize, usize) {
+        // Every variant has exactly one entry; the host tests check the table against ggml.
+        ENCODINGS
+            .iter()
+            .find(|e| e.0 == self)
+            .unwrap_or(&ENCODINGS[0])
+    }
+
+    /// ggml's name for the encoding.
+    pub fn name(self) -> &'static str {
+        self.entry().1
     }
 
     /// The unit the encoding is stored in: how many elements, in how many bytes.
-    const fn unit(self) -> (usize, usize) {
-        match self {
-            Encoding::F32 => (1, ELEM_BYTES),
-            Encoding::F16 => (1, HALF_BYTES),
-            Encoding::Q8 => (BLOCK_ELEMS, Q8_BLOCK_BYTES),
-            Encoding::Q4 => (BLOCK_ELEMS, Q4_BLOCK_BYTES),
-        }
+    pub fn unit(self) -> (usize, usize) {
+        (self.entry().2, self.entry().3)
     }
 
     /// Whether `elems` elements are a whole number of the encoding's units.
@@ -822,6 +866,8 @@ pub fn parse_within(buf: &[u8], total: usize) -> Result<Model, ModelRefusal> {
             .checked_mul(dims[1])
             .filter(|n| n.checked_mul(ELEM_BYTES).is_some())
             .ok_or(ModelRefusal::TensorBounds)?;
+        // ggml's reader asks it of every row (gguf.cpp); this asks it of the whole tensor, a
+        // superset: the decoder walks elements, so a block spanning two rows decodes the same.
         if !enc.whole(elems) {
             return Err(ModelRefusal::TensorBlocks);
         }

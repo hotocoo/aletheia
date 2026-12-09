@@ -1,0 +1,23 @@
+# llama.cpp's ggml, whose weight encodings the inference engine decodes (ADR-280).
+#
+# kernel-core/src/ggmlquant.rs mirrors ggml's dequantize_row_* for every type a GGUF weight
+# can be stored in, field by field; it holds no ggml code. Its lookup tables
+# (kernel-core/src/ggmltables.rs: the i-quant grids and sign masks, the IQ4_NL and FP4 value
+# tables) are copied from the header below by scripts/gen-ggml-tables.py, never retyped: the
+# generator checks every table's entry count against the size the header declares and writes
+# the commit and the header's sha256 into the file.
+#
+# docs/evidence/infer002/vectors.txt holds what ggml at this commit answered, built CPU-only
+# (docs/evidence/infer002/make_vectors.sh): blocks ggml quantised and decoded, and random
+# bytes it decoded, for every encoding. kernel-core/tests/ggmlquant.rs holds the decoder to it.
+#
+# Type codes were read from ggml/include/ggml.h, block sizes from ggml/src/ggml.c's type traits,
+# and type sizes from the static_asserts on each block in ggml-common.h, at this commit
+# (GGML_TYPE_COUNT = 44).
+repository = https://github.com/ggml-org/llama.cpp
+commit = 4a31d3ebe52d0c407e039e34224ac7d5c9cead70
+committed = 2026-12-09
+header = ggml/src/ggml-common.h
+header_sha256 = 0061131b615c5721fc88a78feeb22c1f8c450f1c2646a317d80796a653bf595c
+license = MIT
+taken = 2026-12-09

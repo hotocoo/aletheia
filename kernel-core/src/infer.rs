@@ -24,13 +24,10 @@ use alloc::vec::Vec;
 
 use crate::crypto::Sha256;
 use crate::fixmath::{
-    exp_neg_q30, f16_bits_to_fixed, f32_bits_order_key, f32_bits_to_fixed, isqrt_u64, shift_round,
-    sin_cos_q30, F16_EXACT_FRAC, ONE_Q30, Q30,
+    exp_neg_q30, f32_bits_order_key, f32_bits_to_fixed, isqrt_u64, sin_cos_q30, ONE_Q30, Q30,
 };
-use crate::gguf::{
-    self, try_vec, Encoding, Model, ModelRefusal, Span, BLOCK_ELEMS, ELEM_BYTES, HALF_BYTES,
-    MAX_TOKEN_LEN, Q4_BLOCK_BYTES, Q8_BLOCK_BYTES,
-};
+use crate::ggmlquant::{self, MAX_BLOCK};
+use crate::gguf::{self, try_vec, Encoding, Model, ModelRefusal, Span, ELEM_BYTES, MAX_TOKEN_LEN};
 
 /// Fractional bits of an activation.
 pub const X_FRAC: u32 = 16;
@@ -239,67 +236,30 @@ fn convert(buf: &mut [u8], span: Span) -> Result<(), ModelRefusal> {
     Ok(())
 }
 
-/// What a `Q4_0` element is stored as, less this, is its value in scale units.
-const Q4_BIAS: i64 = 8;
-const NIBBLE_BITS: u32 = 4;
-const NIBBLE_MASK: u8 = 0xf;
-
-/// The half at byte `at` of `src`.
-fn half_at(src: &[u8], at: usize) -> u16 {
-    u16::from_le_bytes([src[at], src[at + 1]])
-}
-
-/// `q` scale units of the block scale `scale`, in Q20: the product is exact, and it is rounded
-/// once, the way the same value read from a single would be.
-fn scaled(q: i64, scale: u16) -> Option<i64> {
-    let p = q * f16_bits_to_fixed(scale, F16_EXACT_FRAC)?;
-    let mag = shift_round(p.abs(), W_FRAC as i32 - F16_EXACT_FRAC as i32);
-    Some(if p < 0 { -mag } else { mag })
-}
-
-/// Fill `out` with a tensor's weights as Q20, element `i` being `value(i)`, under the proof
-/// [`convert`] makes for a tensor of singles.
-fn settle(
-    out: &mut [u8],
-    cols: usize,
-    mut value: impl FnMut(usize) -> Option<i64>,
-) -> Result<(), ModelRefusal> {
-    for (r, row) in out.chunks_exact_mut(cols * ELEM_BYTES).enumerate() {
-        let mut l1 = 0i64;
-        for (c, cell) in row.as_chunks_mut::<ELEM_BYTES>().0.iter_mut().enumerate() {
-            seal(cell, value(r * cols + c), &mut l1)?;
+/// Decode a tensor that is not stored as singles from `src`, its bytes in the file, into
+/// `out` as Q20 (ADR-279, ADR-280), block by block, under the proof [`convert`] makes for a
+/// tensor of singles. Each block becomes singles exactly as ggml dequantises it
+/// ([`ggmlquant`]), and each single becomes Q20 as one read from the file would; what the
+/// engine computes with afterwards is the same four bytes a tensor of singles becomes.
+fn decode(src: &[u8], out: &mut [u8], span: Span) -> Result<(), ModelRefusal> {
+    let (unit_elems, unit_bytes) = span.enc.unit();
+    let mut singles = [0u32; MAX_BLOCK];
+    let mut cells = out.as_chunks_mut::<ELEM_BYTES>().0.iter_mut();
+    let (mut l1, mut col) = (0i64, 0usize);
+    for block in src.chunks_exact(unit_bytes) {
+        let singles = &mut singles[..unit_elems];
+        ggmlquant::decode_block(span.enc, block, singles);
+        for &bits in singles.iter() {
+            let cell = cells.next().ok_or(ModelRefusal::TensorBounds)?;
+            seal(cell, f32_bits_to_fixed(bits, W_FRAC), &mut l1)?;
+            col += 1;
+            if col == span.cols {
+                light(l1)?;
+                (l1, col) = (0, 0);
+            }
         }
-        light(l1)?;
     }
     Ok(())
-}
-
-/// Decode a tensor that is not stored as singles from `src`, its bytes in the file, into
-/// `out` as Q20 (ADR-279). The encoding is chosen once for the tensor; what the engine
-/// computes with afterwards is the same four bytes a tensor of singles becomes.
-fn decode(src: &[u8], out: &mut [u8], span: Span) -> Result<(), ModelRefusal> {
-    match span.enc {
-        Encoding::F32 => Ok(()),
-        Encoding::F16 => settle(out, span.cols, |i| {
-            f16_bits_to_fixed(half_at(src, i * HALF_BYTES), W_FRAC)
-        }),
-        Encoding::Q8 => settle(out, span.cols, |i| {
-            let block = i / BLOCK_ELEMS * Q8_BLOCK_BYTES;
-            let q = src[block + HALF_BYTES + i % BLOCK_ELEMS] as i8;
-            scaled(q as i64, half_at(src, block))
-        }),
-        Encoding::Q4 => settle(out, span.cols, |i| {
-            let block = i / BLOCK_ELEMS * Q4_BLOCK_BYTES;
-            let (k, half) = (i % BLOCK_ELEMS, BLOCK_ELEMS / 2);
-            let byte = src[block + HALF_BYTES + k % half];
-            let nibble = if k < half {
-                byte & NIBBLE_MASK
-            } else {
-                byte >> NIBBLE_BITS
-            };
-            scaled(nibble as i64 - Q4_BIAS, half_at(src, block))
-        }),
-    }
 }
 
 /// `out = W x`, one row of `W` per output.

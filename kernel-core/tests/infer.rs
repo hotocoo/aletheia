@@ -5,9 +5,9 @@
 use kernel_core::appliance::{self, Door, Input, Machine, NoDoor, PROMPT};
 use kernel_core::crypto::sha256;
 use kernel_core::fixmath::{
-    exp_neg_q30, f16_bits_to_fixed, f32_bits_to_fixed, fixed_to_f32_bits, isqrt_u64, sin_cos_q30,
-    F16_EXACT_FRAC, F16_MAX_FRAC, ONE_Q30,
+    exp_neg_q30, f32_bits_to_fixed, fixed_to_f32_bits, isqrt_u64, sin_cos_q30, ONE_Q30,
 };
+use kernel_core::ggmlquant::decode_block;
 use kernel_core::gguf::{self, Encoding, ModelRefusal};
 use kernel_core::infer::{Engine, Stop, PROMPT_CAP, W_FRAC};
 use kernel_core::infersuite::{build_model, build_stored, infer_suite, Stored, N_CTX, SEED};
@@ -88,7 +88,7 @@ const QUANTISED: [Quantised; 2] = [
     Quantised {
         file: concat!(env!("CARGO_MANIFEST_DIR"), "/models/stories260K-q8_0.gguf"),
         sha256: "ff8701a45da28293b7af11a695ab33575b692e9b109a2eae6238c906c31415da",
-        enc: Encoding::Q8,
+        enc: Encoding::Q8_0,
         twin_weights: "ca946858d56f1ee0ab7f7db7c553f203a13f15943a0dc485712fc840f28b1c88",
         twin_sha256: "1299383c18466baf604cefe489d94bc9d3cdc13b2b30756888809d2d0435fb05",
         reference: include_str!("../../docs/evidence/infer001/reference-q8_0.txt"),
@@ -98,7 +98,7 @@ const QUANTISED: [Quantised; 2] = [
     Quantised {
         file: concat!(env!("CARGO_MANIFEST_DIR"), "/models/stories260K-q4_0.gguf"),
         sha256: "d6eafc51d502a0fb7c2a30f0cf17395302502196b0ac3bd4df1ee90a6b56480c",
-        enc: Encoding::Q4,
+        enc: Encoding::Q4_0,
         twin_weights: "8686f385e770fb10420ed3a29fdf40d8e6a10837547ee14b991dd1498b265523",
         twin_sha256: "c09e6f1988f2e542ac5ce648f3a72346fb1c985ff26e709113226ced3a43632a",
         reference: include_str!("../../docs/evidence/infer001/reference-q4_0.txt"),
@@ -266,7 +266,7 @@ fn greedy_generation_on_a_quantised_model_agrees_with_llama_cpp() {
 }
 
 #[test]
-fn every_half_converts_as_the_same_value_read_from_a_single() {
+fn every_half_decodes_to_the_single_of_the_same_value() {
     // IEEE-754 binary16: a sign, five exponent bits biased by 15, ten mantissa bits.
     const MANTISSA_BITS: u32 = 10;
     const EXP_MASK: u16 = 0x1f;
@@ -274,20 +274,28 @@ fn every_half_converts_as_the_same_value_read_from_a_single() {
     const BIAS: i32 = 15;
     let hidden = (1u32 << MANTISSA_BITS) as f64;
     let ulp_exp = |e: i32| e - BIAS - MANTISSA_BITS as i32;
+    let mut out = [0u32; 1];
     for bits in 0..=u16::MAX {
         let exp = (bits >> MANTISSA_BITS) & EXP_MASK;
         let mant = (bits & ((1 << MANTISSA_BITS) - 1)) as f64;
-        // The half's value by the definition, exact in a double.
+        decode_block(Encoding::F16, &bits.to_le_bytes(), &mut out);
+        let got = f32::from_bits(out[0]);
+        // The half's value by the definition, exact in a double and in a single.
         let value = match exp {
-            EXP_MASK => None,
-            0 => Some(mant * 2f64.powi(ulp_exp(1))),
-            e => Some((hidden + mant) * 2f64.powi(ulp_exp(e as i32))),
-        }
-        .map(|v| if bits & SIGN != 0 { -v } else { v });
-        for frac in [0, W_FRAC, F16_EXACT_FRAC, F16_MAX_FRAC] {
-            let want = value.map(|v| f32_bits_to_fixed((v as f32).to_bits(), frac).unwrap());
-            assert_eq!(f16_bits_to_fixed(bits, frac), want, "{bits:#06x} at {frac}");
-        }
+            EXP_MASK => {
+                assert!(got.is_nan(), "{bits:#06x}");
+                continue;
+            }
+            0 => mant * 2f64.powi(ulp_exp(1)),
+            e => (hidden + mant) * 2f64.powi(ulp_exp(e as i32)),
+        };
+        let value = if bits & SIGN != 0 { -value } else { value };
+        assert_eq!(got as f64, value, "{bits:#06x}");
+        // And through the engine's conversion, as a weight read from a single would be.
+        assert_eq!(
+            f32_bits_to_fixed(out[0], W_FRAC),
+            f32_bits_to_fixed((value as f32).to_bits(), W_FRAC)
+        );
     }
 }
 
@@ -403,8 +411,8 @@ fn a_hostile_model_file_never_panics_the_engine() {
     let models = [
         Stored::Singles,
         Stored::As(Encoding::F16),
-        Stored::As(Encoding::Q8),
-        Stored::As(Encoding::Q4),
+        Stored::As(Encoding::Q8_0),
+        Stored::As(Encoding::Q4_0),
     ]
     .map(|stored| {
         let model = build_stored(SEED, stored);

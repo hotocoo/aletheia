@@ -9,13 +9,15 @@
 
 use alloc::vec::Vec;
 
+use crate::crypto::Sha256;
 use crate::fixmath::{
     exp_neg_q30, f32_bits_to_fixed, fixed_to_f32_bits, isqrt_u64, sin_cos_q30, HALF_PI_Q30,
     LN2_Q30, ONE_Q30,
 };
+use crate::ggmlquant::{decode_block, MAX_BLOCK};
 use crate::gguf::{
-    self, Encoding, ModelRefusal, BLOCK_ELEMS, DEFAULT_ALIGNMENT, ELEM_BYTES, MAGIC, TENSOR_Q8_0,
-    T_ARRAY, T_F32, T_I32, T_STRING, T_U32, VERSION,
+    self, Encoding, ModelRefusal, DEFAULT_ALIGNMENT, ELEM_BYTES, ENCODINGS, MAGIC, T_ARRAY, T_F32,
+    T_I32, T_STRING, T_U32, VERSION,
 };
 use crate::infer::{Engine, InferRefusal, Stop, PROMPT_CAP, W_FRAC};
 
@@ -78,6 +80,17 @@ const PINNED_DIGEST: [u8; 32] = [
 
 /// Generations the allocation invariant measures across.
 const ALLOCATION_RUNS: usize = 8;
+/// Blocks of seeded bytes the decoding invariant feeds every encoding (ADR-280).
+const DECODE_BLOCKS: usize = 16;
+/// Room for one block of seeded bytes: at least the largest unit, `Q6_K`'s 210 bytes.
+const DECODE_SRC: usize = 256;
+/// SHA-256 over the singles every encoding decodes those bytes to, in [`ENCODINGS`] order. The
+/// host computes it with the decoder `kernel-core/tests/ggmlquant.rs` holds to ggml's own
+/// answers, so a CPU that agrees decodes as ggml does.
+const DECODE_DIGEST: [u8; 32] = [
+    0x7d, 0xfd, 0x7e, 0x6a, 0x53, 0x7a, 0xda, 0x15, 0x8c, 0xa2, 0x0e, 0x6a, 0xbe, 0x09, 0x88, 0x8a,
+    0x2a, 0x43, 0xc9, 0x84, 0x74, 0xa3, 0x2f, 0x1f, 0x48, 0x2a, 0x3d, 0x3f, 0x2f, 0x0f, 0xe4, 0x3b,
+];
 /// Tolerance, in Q30 units, of the fixed-point functions against their known values.
 const MATH_TOLERANCE: i64 = 64;
 
@@ -159,10 +172,15 @@ const NIBBLE_BITS: u32 = 4;
 fn fixture_half_exp(enc: Encoding) -> u32 {
     match enc {
         Encoding::F32 | Encoding::F16 => WEIGHT_HALF_EXP,
-        Encoding::Q8 => Q8_SCALE_HALF_EXP,
-        Encoding::Q4 => Q4_SCALE_HALF_EXP,
+        Encoding::Q8_0 => Q8_SCALE_HALF_EXP,
+        _ => Q4_SCALE_HALF_EXP,
     }
 }
+
+/// Elements of one `Q8_0` or `Q4_0` block, the blocks the fixture draws.
+const BLOCK_ELEMS: usize = 32;
+/// The encodings the fixture can draw its matrices in; any other is written as singles.
+const FIXTURE_DRAWN: [Encoding; 3] = [Encoding::F16, Encoding::Q8_0, Encoding::Q4_0];
 
 /// Exponent fields of the fixture's halves: 2^-3 for a weight (15 - 3), 2^-10 for the scale
 /// of 127 steps, 2^-6 for the scale of 8.
@@ -187,6 +205,10 @@ pub fn build_model(seed: u32) -> Vec<u8> {
 
 /// Build the fixture with its matrices written as `stored`.
 pub fn build_stored(seed: u32, stored: Stored) -> Vec<u8> {
+    let stored = match stored {
+        Stored::As(e) | Stored::TwinOf(e) if !FIXTURE_DRAWN.contains(&e) => Stored::Singles,
+        other => other,
+    };
     // What a matrix is written as in the file, and what its values are drawn as.
     let (written, drawn) = match stored {
         Stored::Singles | Stored::As(Encoding::F32) | Stored::TwinOf(Encoding::F32) => {
@@ -293,7 +315,7 @@ pub fn build_stored(seed: u32, stored: Stored) -> Vec<u8> {
                     let (scale, unit) = fixture_half(seq.next(), exp);
                     let mut q = [0i32; BLOCK_ELEMS];
                     for step in q.iter_mut() {
-                        *step = if enc == Encoding::Q8 {
+                        *step = if enc == Encoding::Q8_0 {
                             (seq.next() % Q8_SPAN) as i32 - Q8_MAX
                         } else {
                             (seq.next() % Q4_VALUES) as i32 - Q4_BIAS
@@ -306,7 +328,7 @@ pub fn build_stored(seed: u32, stored: Stored) -> Vec<u8> {
                         continue;
                     }
                     w.0.extend_from_slice(&scale.to_le_bytes());
-                    if enc == Encoding::Q8 {
+                    if enc == Encoding::Q8_0 {
                         w.0.extend(q.iter().map(|&step| step as i8 as u8));
                     } else {
                         let (low, high) = q.split_at(BLOCK_ELEMS / 2);
@@ -344,8 +366,9 @@ const U64_BYTES: usize = 8;
 /// Where the container's version and its tensor count lie: straight after the magic.
 const VERSION_AT: usize = MAGIC.len();
 const TENSOR_COUNT_AT: usize = VERSION_AT + U32_BYTES;
-/// GGUF's tensor type code for llama.cpp's `Q4_K`: a K-quant, none of which the engine reads.
-const TENSOR_UNREAD: u32 = 12;
+/// GGUF's tensor type code for ggml's `Q8_K`: a format ggml only computes with and never reads
+/// back as weights, so the engine refuses it (ADR-280).
+const TENSOR_UNREAD: u32 = 15;
 
 /// From the start of a text key to its value's bytes: the key, the type code, the length.
 fn text_value_at(key_at: usize, key: &[u8]) -> usize {
@@ -546,7 +569,12 @@ pub fn infer_suite(
         let gain_name = b"blk.0.attn_norm.weight";
         let gain = find(&model, gain_name).unwrap_or(0);
         let gain_type = vector_type_at(gain, gain_name);
-        let half_block = gguf::parse(&patched(&model, gain_type, &TENSOR_Q8_0.to_le_bytes())).err();
+        let half_block = gguf::parse(&patched(
+            &model,
+            gain_type,
+            &Encoding::Q8_0.code().to_le_bytes(),
+        ))
+        .err();
         let unknown = gguf::parse(&patched(&model, q, b"blk.0.attn_b.weight")).err();
         let duplicate = gguf::parse(&patched(&model, q, b"blk.0.attn_k.weight")).err();
         let too_many =
@@ -619,7 +647,7 @@ pub fn infer_suite(
     // the same tokens. The twin's values come from the draws, not from the decoder.
     {
         let mut same = true;
-        for enc in [Encoding::F16, Encoding::Q8, Encoding::Q4] {
+        for enc in [Encoding::F16, Encoding::Q8_0, Encoding::Q4_0] {
             let stored = build_stored(SEED, Stored::As(enc));
             let read_as = gguf::parse(&stored)
                 .is_ok_and(|m| m.layers[0].attn_q.enc == enc && m.decoded_bytes() > 0);
@@ -731,6 +759,35 @@ pub fn infer_suite(
                 && past == Some(InferRefusal::ContextFull)
                 && bad == Some(InferRefusal::BadToken),
             "infer: the context is a hard bound and a token past it is refused by name"
+        );
+    }
+
+    // 16 — every encoding llama.cpp writes (ADR-280) decodes the same seeded bytes to the
+    // singles the host pinned: one digest on every CPU, NaN and subnormal included.
+    {
+        let mut seq = Sequence(SEED);
+        let mut sha = Sha256::new();
+        let mut src = [0u8; DECODE_SRC];
+        let mut out = [0u32; MAX_BLOCK];
+        let mut fits = true;
+        for &(enc, _, unit_elems, unit_bytes) in ENCODINGS.iter() {
+            let Some(src) = src.get_mut(..unit_bytes) else {
+                fits = false;
+                break;
+            };
+            for _ in 0..DECODE_BLOCKS {
+                for word in src.chunks_mut(U32_BYTES) {
+                    word.copy_from_slice(&seq.next().to_le_bytes()[..word.len()]);
+                }
+                decode_block(enc, src, &mut out[..unit_elems]);
+                for single in &out[..unit_elems] {
+                    sha.update(&single.to_le_bytes());
+                }
+            }
+        }
+        check!(
+            fits && sha.finalize() == DECODE_DIGEST,
+            "infer: every encoding llama.cpp writes decodes to the pinned singles on every CPU"
         );
     }
 

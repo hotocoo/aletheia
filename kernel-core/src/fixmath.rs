@@ -42,56 +42,6 @@ const F32_MAX_LEFT_SHIFT: i32 = 38;
 /// A 24-bit mantissa shifted right this far rounds to zero.
 const F32_MAX_RIGHT_SHIFT: i32 = 25;
 
-/// Exponent field of an IEEE-754 half that marks an infinity or a NaN.
-const F16_EXP_SPECIAL: u16 = 0x1f;
-const F16_MANTISSA_BITS: u32 = 10;
-const F16_MANTISSA_MASK: u16 = 0x3ff;
-const F16_HIDDEN_BIT: i64 = 0x400;
-const F16_SIGN_BIT: u16 = 0x8000;
-/// A normal half's value is `mantissa * 2^(exponent - F16_EXP_BIAS_TO_INTEGER)` once the
-/// hidden bit is restored: the 15 bias plus the 10 mantissa bits.
-const F16_EXP_BIAS_TO_INTEGER: i32 = 25;
-/// A subnormal half's value is `mantissa * 2^F16_SUBNORMAL_EXPONENT`.
-const F16_SUBNORMAL_EXPONENT: i32 = -24;
-/// Fractional bits at which every finite half is a whole number: the smallest is 2^-24.
-pub const F16_EXACT_FRAC: u32 = 24;
-/// Most fractional bits [`f16_bits_to_fixed`] is asked for: the largest half shifted this far
-/// still fits an `i64` with room to negate and to multiply by a byte.
-pub const F16_MAX_FRAC: u32 = 32;
-/// A right shift this long leaves nothing of an `i64` magnitude.
-const I64_MAX_RIGHT_SHIFT: i32 = 63;
-
-/// `mag * 2^shift` for a magnitude `mag >= 0`, rounded to nearest with a tie going up: the
-/// rounding [`f32_bits_to_fixed`] applies to a magnitude.
-pub fn shift_round(mag: i64, shift: i32) -> i64 {
-    if shift >= 0 {
-        mag << shift
-    } else if -shift >= I64_MAX_RIGHT_SHIFT {
-        0
-    } else {
-        (mag + (1 << (-shift - 1))) >> -shift
-    }
-}
-
-/// The value of an IEEE-754 half, given as its bit pattern, in fixed point with `frac`
-/// fractional bits (at most [`F16_MAX_FRAC`]), rounded as [`f32_bits_to_fixed`] rounds the
-/// same value. At [`F16_EXACT_FRAC`] or more nothing is rounded. `None` for an infinity or a
-/// NaN.
-pub fn f16_bits_to_fixed(bits: u16, frac: u32) -> Option<i64> {
-    let exp = (bits >> F16_MANTISSA_BITS) & F16_EXP_SPECIAL;
-    if exp == F16_EXP_SPECIAL {
-        return None;
-    }
-    let mant = (bits & F16_MANTISSA_MASK) as i64;
-    let (mant, exponent) = if exp == 0 {
-        (mant, F16_SUBNORMAL_EXPONENT)
-    } else {
-        (mant | F16_HIDDEN_BIT, exp as i32 - F16_EXP_BIAS_TO_INTEGER)
-    };
-    let mag = shift_round(mant, exponent + frac as i32);
-    Some(if bits & F16_SIGN_BIT != 0 { -mag } else { mag })
-}
-
 /// `exp(-mag)` in Q30, for a magnitude `mag >= 0` in Q30. A negative `mag` is treated as zero.
 ///
 /// The argument is split as `k ln 2 + r` with `0 <= r < ln 2`; the series handles `r` and the
