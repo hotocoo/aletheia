@@ -2,8 +2,12 @@
 //! quantised and decoded, against random bytes ggml decoded, and the exact rounding against the
 //! host's own floating point.
 
-use kernel_core::ggmlquant::{decode_block, nearest_single, MAX_BLOCK, NAN_BITS};
+use kernel_core::fixmath::{f32_bits_to_fixed, scaled_magnitude};
+use kernel_core::ggmlquant::{
+    decode_block, nearest_single, scaled_ints, MAX_BLOCK, NAN_BITS, SCALED_BLOCK,
+};
 use kernel_core::gguf::{Encoding, ENCODINGS};
+use kernel_core::infer::W_FRAC;
 
 /// What ggml answered (`docs/evidence/infer002/make_vectors.sh`).
 const VECTORS: &str = include_str!("../../docs/evidence/infer002/vectors.txt");
@@ -194,6 +198,44 @@ fn a_block_of_arbitrary_bytes_never_panics_the_decoder() {
                 })
                 .collect();
             decode_block(enc, &src, &mut out[..unit_elems]);
+        }
+    }
+}
+
+/// A `Q4_0` or `Q8_0` block read as integers (ADR-282) is the block decoded: under every half
+/// scale there is, each element is exactly `k * m * 2^e`, and its Q20 rounding from those
+/// integers is the one its single reads as. A non-finite scale gives no integers, and a single
+/// that is NaN.
+#[test]
+fn a_scaled_block_read_as_integers_is_the_block_decoded() {
+    let mut k = [0i8; SCALED_BLOCK];
+    let mut singles = [0u32; SCALED_BLOCK];
+    for enc in [Encoding::Q4_0, Encoding::Q8_0] {
+        let (_, unit_bytes) = enc.unit();
+        // Q8_0 sweeps all 256 quants in eight blocks per scale; Q4_0's 16 fit in one.
+        let sweeps = if enc == Encoding::Q8_0 { 8 } else { 1 };
+        for h in 0..=u16::MAX {
+            for s in 0..sweeps {
+                let mut b = vec![0u8; unit_bytes];
+                b[..2].copy_from_slice(&h.to_le_bytes());
+                for (i, q) in b[2..].iter_mut().enumerate() {
+                    *q = (s * (unit_bytes - 2) + i) as u8;
+                }
+                decode_block(enc, &b, &mut singles);
+                let Some((m, e)) = scaled_ints(enc, &b, &mut k) else {
+                    assert!(singles.iter().all(|&v| v == NAN_BITS), "{enc:?} {h:#06x}");
+                    continue;
+                };
+                for (&kj, &bits) in k.iter().zip(&singles) {
+                    let p = m * kj as i64;
+                    assert_eq!(f32::from_bits(bits) as f64, p as f64 * 2f64.powi(e));
+                    assert_eq!(
+                        f32_bits_to_fixed(bits, W_FRAC),
+                        Some(p.signum() * scaled_magnitude(p.abs(), e + W_FRAC as i32)),
+                        "{enc:?} {h:#06x} k {kj}"
+                    );
+                }
+            }
         }
     }
 }

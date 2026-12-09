@@ -410,6 +410,31 @@ fn q5_1(b: &[u8], put: &mut Put<'_>) {
     }
 }
 
+/// Elements in a `Q4_0` or `Q8_0` block.
+pub const SCALED_BLOCK: usize = QK4;
+
+/// A `Q4_0` or `Q8_0` block as integers (ADR-282): element `j` is exactly `k[j] * m * 2^e`, the
+/// value [`decode_block`] rounds to a single (it needs no rounding: `|k * m|` is below 2^18).
+/// Returns `(m, e)`, `m` signed; `None` for any other encoding or a non-finite scale.
+pub fn scaled_ints(enc: Encoding, b: &[u8], k: &mut [i8; SCALED_BLOCK]) -> Option<(i64, i32)> {
+    match enc {
+        Encoding::Q4_0 => {
+            for j in 0..QK4 / 2 {
+                let (x0, x1) = nibbles(&b[HALF..], j);
+                (k[j], k[j + QK4 / 2]) = ((x0 - 8) as i8, (x1 - 8) as i8);
+            }
+        }
+        Encoding::Q8_0 => {
+            for (kj, &q) in k.iter_mut().zip(&b[HALF..HALF + QK4]) {
+                *kj = q as i8;
+            }
+        }
+        _ => return None,
+    }
+    let d = half_at(b, 0)?;
+    Some((d.m as i64, d.e))
+}
+
 fn q8_0(b: &[u8], put: &mut Put<'_>) {
     let d = half_at(b, 0);
     for j in 0..QK4 {

@@ -126,19 +126,26 @@ pub fn f32_bits_to_fixed(bits: u32, frac: u32) -> Option<i64> {
         return Some(0);
     }
     let mant = ((bits & F32_MANTISSA_MASK) | F32_HIDDEN_BIT) as i64;
-    let shift = exp as i32 - F32_EXP_BIAS_TO_INTEGER + frac as i32;
-    let mag = if shift >= 0 {
+    let mag = scaled_magnitude(mant, exp as i32 - F32_EXP_BIAS_TO_INTEGER + frac as i32);
+    Some(if bits >> 31 == 1 { -mag } else { mag })
+}
+
+/// `mag * 2^shift` for a magnitude below 2^24 (a single's significand at most), rounded to
+/// nearest with halves away from zero, saturating at `i64::MAX`: the rounding
+/// [`f32_bits_to_fixed`] does, shared so a weight computed from its block's integers (ADR-282)
+/// is the very one its single reads as.
+pub fn scaled_magnitude(mag: i64, shift: i32) -> i64 {
+    if shift >= 0 {
         if shift > F32_MAX_LEFT_SHIFT {
             i64::MAX
         } else {
-            mant << shift
+            mag << shift
         }
     } else if -shift >= F32_MAX_RIGHT_SHIFT {
         0
     } else {
-        (mant + (1 << (-shift - 1))) >> -shift
-    };
-    Some(if bits >> 31 == 1 { -mag } else { mag })
+        (mag + (1 << (-shift - 1))) >> -shift
+    }
 }
 
 /// A key that orders finite singles the way their values order, computed from the bit

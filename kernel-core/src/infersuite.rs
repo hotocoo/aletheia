@@ -792,7 +792,8 @@ pub fn infer_suite(
     }
 
     // 17 — a model computed on its blocks (ADR-281) is the model decoded: the same weights, the
-    // same tokens, and generating allocates nothing, with rows that start inside a block.
+    // same tokens, and generating allocates nothing, with rows that start inside a block. `Q8_0`
+    // and `Q4_0` rows are computed on their blocks' integers (ADR-282).
     {
         let mut same = true;
         for enc in FIXTURE_DRAWN {

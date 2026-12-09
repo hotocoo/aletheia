@@ -24,9 +24,10 @@ use alloc::vec::Vec;
 
 use crate::crypto::Sha256;
 use crate::fixmath::{
-    exp_neg_q30, f32_bits_order_key, f32_bits_to_fixed, isqrt_u64, sin_cos_q30, ONE_Q30, Q30,
+    exp_neg_q30, f32_bits_order_key, f32_bits_to_fixed, isqrt_u64, scaled_magnitude, sin_cos_q30,
+    ONE_Q30, Q30,
 };
-use crate::ggmlquant::{self, MAX_BLOCK};
+use crate::ggmlquant::{self, MAX_BLOCK, SCALED_BLOCK};
 use crate::gguf::{self, try_vec, Encoding, Model, ModelRefusal, Span, ELEM_BYTES, MAX_TOKEN_LEN};
 
 /// Fractional bits of an activation.
@@ -317,12 +318,51 @@ fn dot(buf: &[u8], span: Span, r: usize, row: &mut [i32], x: &[i32]) -> i64 {
             .map(|(c, &v)| weight(c) * v as i64)
             .sum();
     }
+    if let Some(sum) = dot_scaled(buf, span, r, x) {
+        return sum;
+    }
     row_q20(buf, span, r, row);
     row[..span.cols]
         .iter()
         .zip(x)
         .map(|(&w, &v)| w as i64 * v as i64)
         .sum()
+}
+
+/// Row `r` of a `Q4_0` or `Q8_0` matrix kept in its blocks times `x`, computed on the blocks'
+/// integers (ADR-282); `None` for any other encoding. Weight `j` of a block is the Q20 rounding
+/// of `k[j] * m * 2^e`. When the scale's quantum is no finer than Q20's (`e + W_FRAC >= 0`)
+/// that is `k[j]` times the scale in Q20, so the block's sum is one product, exactly; otherwise
+/// each weight is rounded as its single would be. The sum is the one [`row_q20`] gives: same
+/// weights, exact integer sums, so grouping changes nothing. It cannot overflow where that one
+/// does not:
+/// `|scale * sum(k x)| <= sum(|w x|)`, which the row's proved weight bounds.
+fn dot_scaled(buf: &[u8], span: Span, r: usize, x: &[i32]) -> Option<i64> {
+    let (unit_elems, unit_bytes) = span.enc.unit();
+    let mut k = [0i8; SCALED_BLOCK];
+    let first = r * span.cols;
+    let (mut sum, mut done) = (0i64, 0);
+    while done < span.cols {
+        let block = (first + done) / unit_elems;
+        let skip = first + done - block * unit_elems;
+        let at = span.off + block * unit_bytes;
+        let (m, e) = ggmlquant::scaled_ints(span.enc, &buf[at..at + unit_bytes], &mut k)?;
+        let n = (unit_elems - skip).min(span.cols - done);
+        let pairs = k[skip..skip + n].iter().zip(&x[done..done + n]);
+        let shift = e + W_FRAC as i32;
+        sum += if shift >= 0 {
+            (m << shift) * pairs.map(|(&k, &v)| k as i64 * v as i64).sum::<i64>()
+        } else {
+            pairs
+                .map(|(&k, &v)| {
+                    let p = m * k as i64;
+                    p.signum() * scaled_magnitude(p.abs(), shift) * v as i64
+                })
+                .sum()
+        };
+        done += n;
+    }
+    Some(sum)
 }
 
 /// `out = W x`, one row of `W` per output.
