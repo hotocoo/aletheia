@@ -124,10 +124,10 @@ pub fn load_within(dev: &impl BlockDevice, model_cap: usize) -> Result<Engine, M
     let limit = volume.min(model_cap);
     let mut buf: Vec<u8> = Vec::new();
     let mut prefix = PROBE_BYTES.min(limit);
-    let extent = loop {
+    let (extent, decoded) = loop {
         read_to(dev, &mut buf, prefix)?;
         match gguf::parse_within(&buf, volume) {
-            Ok(model) => break model.extent(),
+            Ok(model) => break (model.extent(), model.decoded_bytes()),
             Err(ModelRefusal::Truncated) if prefix < limit => prefix = (prefix * 2).min(limit),
             Err(ModelRefusal::Truncated) if volume > model_cap => {
                 return Err(ModelRefusal::NoMemory)
@@ -135,10 +135,17 @@ pub fn load_within(dev: &impl BlockDevice, model_cap: usize) -> Result<Engine, M
             Err(refusal) => return Err(refusal),
         }
     };
-    if extent > model_cap {
+    // The bound is on what the model costs the heap: its bytes, and the room a model that is
+    // not stored as singles is decoded into (ADR-279).
+    if extent.saturating_add(decoded) > model_cap {
         return Err(ModelRefusal::NoMemory);
     }
-    read_to(dev, &mut buf, extent.next_multiple_of(BLOCK_SIZE))?;
+    let whole = extent.next_multiple_of(BLOCK_SIZE);
+    // One reservation for both, so the engine's decoding does not move the model: on a heap
+    // that does not give memory back, a move would cost the model twice.
+    buf.try_reserve_exact(whole.saturating_sub(buf.len()) + decoded)
+        .map_err(|_| ModelRefusal::NoMemory)?;
+    read_to(dev, &mut buf, whole)?;
     Engine::load(buf, CTX_CAP)
 }
 

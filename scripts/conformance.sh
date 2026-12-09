@@ -400,6 +400,7 @@ CONTRACT=(
   "infer: a foreign container, version, architecture or tensor is refused by name"
   "infer: a tensor outside the file, off its alignment or over another is refused"
   "infer: a non-finite, oversized or accumulator-overflowing weight is refused at load"
+  "infer: a model stored as halves or in blocks is the singles its values spell"
   "infer: the tokenizer merges by score and falls back to bytes, then to unknown"
   "infer: a token prints as text, a byte token as its byte, a control token as nothing"
   "infer: the same prompt yields the pinned tokens, twice, on every CPU"

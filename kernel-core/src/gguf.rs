@@ -52,10 +52,22 @@ pub const MAX_TOKEN_LEN: usize = 256;
 // shortcut: only the default base, add a fixed-point logarithm when a model needs another.
 pub const ROPE_FREQ_BASE_BITS: u32 = 0x461c_4000; // 10000.0f32
 
-/// GGUF's tensor type code for IEEE-754 single precision.
+/// GGUF's tensor type codes for the encodings the engine reads: IEEE-754 singles and halves,
+/// and llama.cpp's `Q4_0` and `Q8_0` blocks. Every other code is refused by name.
 pub(crate) const TENSOR_F32: u32 = 0;
-/// Bytes one F32 element occupies.
+pub(crate) const TENSOR_F16: u32 = 1;
+pub(crate) const TENSOR_Q4_0: u32 = 2;
+pub(crate) const TENSOR_Q8_0: u32 = 8;
+/// Bytes one F32 element occupies, and one weight once the engine has loaded it.
 pub const ELEM_BYTES: usize = 4;
+/// Bytes one IEEE-754 half occupies: an F16 element, and the scale that opens a block.
+pub const HALF_BYTES: usize = 2;
+/// Elements one block of a block-quantised tensor holds.
+pub const BLOCK_ELEMS: usize = 32;
+/// Bytes of a `Q8_0` block: its scale, then one signed byte per element.
+pub const Q8_BLOCK_BYTES: usize = HALF_BYTES + BLOCK_ELEMS;
+/// Bytes of a `Q4_0` block: its scale, then four bits per element.
+pub const Q4_BLOCK_BYTES: usize = HALF_BYTES + BLOCK_ELEMS / 2;
 
 pub(crate) const T_U8: u32 = 0;
 pub(crate) const T_I8: u32 = 1;
@@ -100,8 +112,10 @@ pub enum ModelRefusal {
     Dimensions,
     /// The alignment is not a power of two inside the accepted range.
     Alignment,
-    /// A tensor that is not F32.
+    /// A tensor stored in an encoding the engine does not read.
     TensorType,
+    /// A block-quantised tensor whose elements are not a whole number of blocks.
+    TensorBlocks,
     /// A tensor whose shape disagrees with the model's declared dimensions.
     TensorShape,
     /// A tensor that lies outside the data section or off its alignment.
@@ -151,6 +165,7 @@ impl ModelRefusal {
             ModelRefusal::Dimensions => "Dimensions",
             ModelRefusal::Alignment => "Alignment",
             ModelRefusal::TensorType => "TensorType",
+            ModelRefusal::TensorBlocks => "TensorBlocks",
             ModelRefusal::TensorShape => "TensorShape",
             ModelRefusal::TensorBounds => "TensorBounds",
             ModelRefusal::TensorOrder => "TensorOrder",
@@ -169,19 +184,84 @@ impl ModelRefusal {
     }
 }
 
-/// Where one tensor lies in the file: `rows` rows of `cols` F32 elements starting at byte
+/// How a tensor's elements are stored (ADR-279).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Encoding {
+    /// IEEE-754 singles. Also what every tensor is once the engine has loaded it: a Q20
+    /// weight in the same four bytes.
+    #[default]
+    F32,
+    /// IEEE-754 halves.
+    F16,
+    /// llama.cpp's `Q8_0`: blocks of a half-precision scale and one signed byte per element.
+    Q8,
+    /// llama.cpp's `Q4_0`: blocks of a half-precision scale and four bits per element, the
+    /// first sixteen elements in the low halves of the bytes and the rest in the high halves.
+    Q4,
+}
+
+impl Encoding {
+    fn of(code: u32) -> Option<Encoding> {
+        match code {
+            TENSOR_F32 => Some(Encoding::F32),
+            TENSOR_F16 => Some(Encoding::F16),
+            TENSOR_Q8_0 => Some(Encoding::Q8),
+            TENSOR_Q4_0 => Some(Encoding::Q4),
+            _ => None,
+        }
+    }
+
+    /// The encoding's GGUF tensor type code.
+    pub(crate) fn code(self) -> u32 {
+        match self {
+            Encoding::F32 => TENSOR_F32,
+            Encoding::F16 => TENSOR_F16,
+            Encoding::Q8 => TENSOR_Q8_0,
+            Encoding::Q4 => TENSOR_Q4_0,
+        }
+    }
+
+    /// The unit the encoding is stored in: how many elements, in how many bytes.
+    const fn unit(self) -> (usize, usize) {
+        match self {
+            Encoding::F32 => (1, ELEM_BYTES),
+            Encoding::F16 => (1, HALF_BYTES),
+            Encoding::Q8 => (BLOCK_ELEMS, Q8_BLOCK_BYTES),
+            Encoding::Q4 => (BLOCK_ELEMS, Q4_BLOCK_BYTES),
+        }
+    }
+
+    /// Whether `elems` elements are a whole number of the encoding's units.
+    pub fn whole(self, elems: usize) -> bool {
+        elems.is_multiple_of(self.unit().0)
+    }
+
+    /// Bytes `elems` elements occupy. Never more than [`ELEM_BYTES`] each.
+    pub fn bytes(self, elems: usize) -> usize {
+        let (unit_elems, unit_bytes) = self.unit();
+        elems / unit_elems * unit_bytes
+    }
+}
+
+/// Where one tensor lies: `rows` rows of `cols` elements, stored as `enc`, starting at byte
 /// `off`. A vector is one row.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Span {
     pub off: usize,
     pub rows: usize,
     pub cols: usize,
+    pub enc: Encoding,
 }
 
 impl Span {
+    /// Elements the tensor holds.
+    pub fn elems(&self) -> usize {
+        self.rows * self.cols
+    }
+
     /// Bytes the tensor occupies.
     pub fn bytes(&self) -> usize {
-        self.rows * self.cols * ELEM_BYTES
+        self.enc.bytes(self.elems())
     }
 }
 
@@ -262,6 +342,48 @@ impl Model {
             .map(|s| s.off + s.bytes())
             .max()
             .unwrap_or(0)
+    }
+
+    /// Bytes the engine needs beyond the file's own to load the model: four for every element
+    /// of a tensor that is not stored as singles, because a weight is computed with in four.
+    pub fn decoded_bytes(&self) -> usize {
+        self.weights
+            .iter()
+            .filter(|s| s.enc != Encoding::F32)
+            .fold(0, |sum, s| sum.saturating_add(s.elems() * ELEM_BYTES))
+    }
+
+    /// Point every use of the tensor at `old` to `new`: the engine moves a tensor it decodes.
+    /// A tied output projection is the embedding table's span, and moves with it.
+    pub fn retarget(&mut self, old: Span, new: Span) {
+        let swap = |span: &mut Span| {
+            if *span == old {
+                *span = new;
+            }
+        };
+        [
+            &mut self.token_embd,
+            &mut self.output_norm,
+            &mut self.output,
+        ]
+        .into_iter()
+        .for_each(swap);
+        for l in self.layers.iter_mut() {
+            [
+                &mut l.attn_norm,
+                &mut l.attn_q,
+                &mut l.attn_k,
+                &mut l.attn_v,
+                &mut l.attn_output,
+                &mut l.ffn_norm,
+                &mut l.ffn_gate,
+                &mut l.ffn_down,
+                &mut l.ffn_up,
+            ]
+            .into_iter()
+            .for_each(swap);
+        }
+        self.weights.iter_mut().for_each(swap);
     }
 }
 
@@ -684,9 +806,7 @@ pub fn parse_within(buf: &[u8], total: usize) -> Result<Model, ModelRefusal> {
         for d in dims.iter_mut().take(n_dims as usize) {
             *d = c.len()?;
         }
-        if c.u32()? != TENSOR_F32 {
-            return Err(ModelRefusal::TensorType);
-        }
+        let enc = Encoding::of(c.u32()?).ok_or(ModelRefusal::TensorType)?;
         let off = c.len()?;
         // The engine's tensors are vectors and matrices; GGUF lists the row length first.
         if dims[2] != 1 || dims[3] != 1 || dims[0] == 0 || dims[1] == 0 {
@@ -696,11 +816,15 @@ pub fn parse_within(buf: &[u8], total: usize) -> Result<Model, ModelRefusal> {
             off,
             rows: dims[1],
             cols: dims[0],
+            enc,
         };
-        dims[0]
+        let elems = dims[0]
             .checked_mul(dims[1])
-            .and_then(|n| n.checked_mul(ELEM_BYTES))
+            .filter(|n| n.checked_mul(ELEM_BYTES).is_some())
             .ok_or(ModelRefusal::TensorBounds)?;
+        if !enc.whole(elems) {
+            return Err(ModelRefusal::TensorBlocks);
+        }
         match slot_of(name, n_layer).ok_or(ModelRefusal::UnknownTensor)? {
             Slot::TokenEmbd => place(&mut token_embd, span)?,
             Slot::OutputNorm => place(&mut output_norm, span)?,

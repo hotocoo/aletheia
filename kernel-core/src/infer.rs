@@ -24,9 +24,13 @@ use alloc::vec::Vec;
 
 use crate::crypto::Sha256;
 use crate::fixmath::{
-    exp_neg_q30, f32_bits_order_key, f32_bits_to_fixed, isqrt_u64, sin_cos_q30, ONE_Q30, Q30,
+    exp_neg_q30, f16_bits_to_fixed, f32_bits_order_key, f32_bits_to_fixed, isqrt_u64, shift_round,
+    sin_cos_q30, F16_EXACT_FRAC, ONE_Q30, Q30,
 };
-use crate::gguf::{self, try_vec, Model, ModelRefusal, Span, ELEM_BYTES, MAX_TOKEN_LEN};
+use crate::gguf::{
+    self, try_vec, Encoding, Model, ModelRefusal, Span, BLOCK_ELEMS, ELEM_BYTES, HALF_BYTES,
+    MAX_TOKEN_LEN, Q4_BLOCK_BYTES, Q8_BLOCK_BYTES,
+};
 
 /// Fractional bits of an activation.
 pub const X_FRAC: u32 = 16;
@@ -203,22 +207,99 @@ fn clamp_x(v: i64, saturations: &mut u64) -> i32 {
     }
 }
 
+/// Store one weight as Q20 in its four bytes and add it to its row's weight: a value that is
+/// not finite or does not fit the format is refused here, whatever it was decoded from.
+fn seal(cell: &mut [u8; ELEM_BYTES], v: Option<i64>, l1: &mut i64) -> Result<(), ModelRefusal> {
+    let w = i32::try_from(v.ok_or(ModelRefusal::NonFinite)?)
+        .map_err(|_| ModelRefusal::WeightOutOfDomain)?;
+    *l1 += (w as i64).abs();
+    *cell = w.to_le_bytes();
+    Ok(())
+}
+
+/// A row may not be heavy enough to overflow the accumulator of the product it is used in.
+fn light(l1: i64) -> Result<(), ModelRefusal> {
+    if l1 > ACC_L1_BUDGET {
+        return Err(ModelRefusal::AccumulatorOverflow);
+    }
+    Ok(())
+}
+
 /// Rewrite one tensor from IEEE-754 singles to Q20 in place, proving on the way that no row
 /// can overflow the accumulator of the product it will be used in.
 fn convert(buf: &mut [u8], span: Span) -> Result<(), ModelRefusal> {
     for row in buf[span.off..span.off + span.bytes()].chunks_exact_mut(span.cols * ELEM_BYTES) {
         let mut l1 = 0i64;
         for c in row.as_chunks_mut::<ELEM_BYTES>().0 {
-            let v = f32_bits_to_fixed(word(c), W_FRAC).ok_or(ModelRefusal::NonFinite)?;
-            let w = i32::try_from(v).map_err(|_| ModelRefusal::WeightOutOfDomain)?;
-            l1 += (w as i64).abs();
-            *c = w.to_le_bytes();
+            let v = f32_bits_to_fixed(word(c), W_FRAC);
+            seal(c, v, &mut l1)?;
         }
-        if l1 > ACC_L1_BUDGET {
-            return Err(ModelRefusal::AccumulatorOverflow);
-        }
+        light(l1)?;
     }
     Ok(())
+}
+
+/// What a `Q4_0` element is stored as, less this, is its value in scale units.
+const Q4_BIAS: i64 = 8;
+const NIBBLE_BITS: u32 = 4;
+const NIBBLE_MASK: u8 = 0xf;
+
+/// The half at byte `at` of `src`.
+fn half_at(src: &[u8], at: usize) -> u16 {
+    u16::from_le_bytes([src[at], src[at + 1]])
+}
+
+/// `q` scale units of the block scale `scale`, in Q20: the product is exact, and it is rounded
+/// once, the way the same value read from a single would be.
+fn scaled(q: i64, scale: u16) -> Option<i64> {
+    let p = q * f16_bits_to_fixed(scale, F16_EXACT_FRAC)?;
+    let mag = shift_round(p.abs(), W_FRAC as i32 - F16_EXACT_FRAC as i32);
+    Some(if p < 0 { -mag } else { mag })
+}
+
+/// Fill `out` with a tensor's weights as Q20, element `i` being `value(i)`, under the proof
+/// [`convert`] makes for a tensor of singles.
+fn settle(
+    out: &mut [u8],
+    cols: usize,
+    mut value: impl FnMut(usize) -> Option<i64>,
+) -> Result<(), ModelRefusal> {
+    for (r, row) in out.chunks_exact_mut(cols * ELEM_BYTES).enumerate() {
+        let mut l1 = 0i64;
+        for (c, cell) in row.as_chunks_mut::<ELEM_BYTES>().0.iter_mut().enumerate() {
+            seal(cell, value(r * cols + c), &mut l1)?;
+        }
+        light(l1)?;
+    }
+    Ok(())
+}
+
+/// Decode a tensor that is not stored as singles from `src`, its bytes in the file, into
+/// `out` as Q20 (ADR-279). The encoding is chosen once for the tensor; what the engine
+/// computes with afterwards is the same four bytes a tensor of singles becomes.
+fn decode(src: &[u8], out: &mut [u8], span: Span) -> Result<(), ModelRefusal> {
+    match span.enc {
+        Encoding::F32 => Ok(()),
+        Encoding::F16 => settle(out, span.cols, |i| {
+            f16_bits_to_fixed(half_at(src, i * HALF_BYTES), W_FRAC)
+        }),
+        Encoding::Q8 => settle(out, span.cols, |i| {
+            let block = i / BLOCK_ELEMS * Q8_BLOCK_BYTES;
+            let q = src[block + HALF_BYTES + i % BLOCK_ELEMS] as i8;
+            scaled(q as i64, half_at(src, block))
+        }),
+        Encoding::Q4 => settle(out, span.cols, |i| {
+            let block = i / BLOCK_ELEMS * Q4_BLOCK_BYTES;
+            let (k, half) = (i % BLOCK_ELEMS, BLOCK_ELEMS / 2);
+            let byte = src[block + HALF_BYTES + k % half];
+            let nibble = if k < half {
+                byte & NIBBLE_MASK
+            } else {
+                byte >> NIBBLE_BITS
+            };
+            scaled(nibble as i64 - Q4_BIAS, half_at(src, block))
+        }),
+    }
 }
 
 /// `out = W x`, one row of `W` per output.
@@ -288,7 +369,7 @@ impl Engine {
     /// Take ownership of a model file's bytes and make it runnable, with a context of at most
     /// `ctx_cap` tokens. Everything the engine will ever allocate is allocated here.
     pub fn load(mut buf: Vec<u8>, ctx_cap: usize) -> Result<Engine, ModelRefusal> {
-        let m = gguf::parse(&buf)?;
+        let mut m = gguf::parse(&buf)?;
         let eps = f32_bits_to_fixed(m.rms_eps_bits, RMS_FRAC).ok_or(ModelRefusal::NonFinite)?;
         if !(0..=EPS_LIMIT).contains(&eps) {
             return Err(ModelRefusal::Dimensions);
@@ -300,8 +381,35 @@ impl Engine {
         {
             f32_bits_to_fixed(word(c), 0).ok_or(ModelRefusal::NonFinite)?;
         }
-        for &span in &m.weights {
-            convert(&mut buf, span)?;
+        // A tensor of singles becomes Q20 where it lies. Any other encoding is decoded into
+        // room past the file's end, reserved once here (a loader that knows the model reserved
+        // it already, and nothing moves), and the model is pointed at the decoded copy.
+        let file_len = buf.len();
+        let decoded = m.decoded_bytes();
+        buf.try_reserve_exact(decoded)
+            .map_err(|_| ModelRefusal::NoMemory)?;
+        buf.resize(file_len + decoded, 0);
+        let (file, room) = buf.split_at_mut(file_len);
+        let mut used = 0;
+        for i in 0..m.weights.len() {
+            let span = m.weights[i];
+            if span.enc == Encoding::F32 {
+                convert(file, span)?;
+                continue;
+            }
+            let bytes = span.elems() * ELEM_BYTES;
+            decode(
+                &file[span.off..span.off + span.bytes()],
+                &mut room[used..used + bytes],
+                span,
+            )?;
+            let moved = Span {
+                off: file_len + used,
+                enc: Encoding::F32,
+                ..span
+            };
+            m.retarget(span, moved);
+            used += bytes;
         }
 
         let ctx = m.n_ctx.min(ctx_cap);
@@ -363,6 +471,17 @@ impl Engine {
     /// The loaded model's description.
     pub fn model(&self) -> &Model {
         &self.m
+    }
+
+    /// SHA-256 over every weight as the engine computes with it, tensor by tensor in file
+    /// order. Two models with one digest are one model to the arithmetic, however each was
+    /// stored.
+    pub fn weights_digest(&self) -> [u8; 32] {
+        let mut hash = Sha256::new();
+        for span in &self.m.weights {
+            hash.update(&self.buf[span.off..span.off + span.bytes()]);
+        }
+        hash.finalize()
     }
 
     /// Tokens the context holds.

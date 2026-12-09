@@ -5,11 +5,12 @@
 use kernel_core::appliance::{self, Door, Input, Machine, NoDoor, PROMPT};
 use kernel_core::crypto::sha256;
 use kernel_core::fixmath::{
-    exp_neg_q30, f32_bits_to_fixed, fixed_to_f32_bits, isqrt_u64, sin_cos_q30, ONE_Q30,
+    exp_neg_q30, f16_bits_to_fixed, f32_bits_to_fixed, fixed_to_f32_bits, isqrt_u64, sin_cos_q30,
+    F16_EXACT_FRAC, F16_MAX_FRAC, ONE_Q30,
 };
-use kernel_core::gguf::{self, ModelRefusal};
+use kernel_core::gguf::{self, Encoding, ModelRefusal};
 use kernel_core::infer::{Engine, Stop, PROMPT_CAP, W_FRAC};
-use kernel_core::infersuite::{build_model, infer_suite, N_CTX, SEED};
+use kernel_core::infersuite::{build_model, build_stored, infer_suite, Stored, N_CTX, SEED};
 use kernel_core::storage::{BlockDevice, MemBlockDevice, StorageError, BLOCK_SIZE};
 use kernel_core::tcpnet::{dialer, ServerLink};
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -62,6 +63,50 @@ const IDENTICAL_CONTINUATIONS: (usize, usize) = (15, 16);
 /// choosing the other one is not a disagreement about the model.
 const NEAR_TIE_MILLI: u32 = 5;
 
+/// The same model as llama.cpp's own quantiser writes it (ADR-279): `llama-quantize --pure`,
+/// llama.cpp 0.8.0, `Q8_0` and `Q4_0` (`third_party/stories260K.pin`). Each file holds three
+/// encodings: the blocks, halves for `ffn_down` (172 wide, not a whole number of blocks, so the
+/// quantiser falls back), and singles for the gain vectors.
+struct Quantised {
+    file: &'static str,
+    sha256: &'static str,
+    /// What the model's matrices are stored as.
+    enc: Encoding,
+    /// SHA-256 of the engine's weights loaded from llama.cpp's own dequantisation of the file
+    /// (`llama-quantize --allow-requantize --pure FILE TWIN F32`): the decoded file must give
+    /// the engine exactly those weights.
+    twin_weights: &'static str,
+    /// SHA-256 of that twin file, which the reference names.
+    twin_sha256: &'static str,
+    /// What llama.cpp answered for that dequantised twin (`make_reference.py TWIN`).
+    reference: &'static str,
+    top1: (usize, usize),
+    identical: (usize, usize),
+}
+
+const QUANTISED: [Quantised; 2] = [
+    Quantised {
+        file: concat!(env!("CARGO_MANIFEST_DIR"), "/models/stories260K-q8_0.gguf"),
+        sha256: "ff8701a45da28293b7af11a695ab33575b692e9b109a2eae6238c906c31415da",
+        enc: Encoding::Q8,
+        twin_weights: "ca946858d56f1ee0ab7f7db7c553f203a13f15943a0dc485712fc840f28b1c88",
+        twin_sha256: "1299383c18466baf604cefe489d94bc9d3cdc13b2b30756888809d2d0435fb05",
+        reference: include_str!("../../docs/evidence/infer001/reference-q8_0.txt"),
+        top1: (3200, 3200),
+        identical: (16, 16),
+    },
+    Quantised {
+        file: concat!(env!("CARGO_MANIFEST_DIR"), "/models/stories260K-q4_0.gguf"),
+        sha256: "d6eafc51d502a0fb7c2a30f0cf17395302502196b0ac3bd4df1ee90a6b56480c",
+        enc: Encoding::Q4,
+        twin_weights: "8686f385e770fb10420ed3a29fdf40d8e6a10837547ee14b991dd1498b265523",
+        twin_sha256: "c09e6f1988f2e542ac5ce648f3a72346fb1c985ff26e709113226ced3a43632a",
+        reference: include_str!("../../docs/evidence/infer001/reference-q4_0.txt"),
+        top1: (3198, 3200),
+        identical: (14, 16),
+    },
+];
+
 fn hex(s: &str) -> Vec<u8> {
     (0..s.len())
         .step_by(2)
@@ -108,12 +153,32 @@ fn every_reference_prompt_tokenizes_as_llama_cpp_does() {
     }
 }
 
-#[test]
-fn greedy_generation_agrees_with_llama_cpp() {
-    let mut e = engine();
-    let lines = reference("gen");
+/// What one model's greedy generation measures against llama.cpp's answers for it.
+#[derive(Debug, PartialEq)]
+struct Agreement {
+    /// Generated positions where the engine's most likely token is llama.cpp's, of all.
+    top1: (usize, usize),
+    /// Prompts whose whole continuation is byte-identical, of all.
+    identical: (usize, usize),
+    /// Disagreements at positions where llama.cpp's two highest logits are more than
+    /// [`NEAR_TIE_MILLI`] apart: a disagreement about the model, not a near tie.
+    beyond_tie: usize,
+    /// llama.cpp's widest margin at any disagreement, in thousandths.
+    widest: u32,
+    /// Activations the engine clamped.
+    saturations: u64,
+}
+
+/// Run every `gen` line of `reference` through `e`, teacher-forced and free-running.
+fn agreement(mut e: Engine, reference: &str) -> Agreement {
+    let lines: Vec<Vec<&str>> = reference
+        .lines()
+        .filter(|l| l.starts_with("gen"))
+        .map(|l| l.split(' ').skip(1).collect())
+        .collect();
     assert!(!lines.is_empty());
     let (mut agree, mut total, mut identical) = (0usize, 0usize, 0usize);
+    let (mut beyond_tie, mut widest) = (0usize, 0u32);
     for line in &lines {
         let (prompt, text, want, margins) =
             (hex(line[0]), hex(line[1]), ids(line[2]), ids(line[3]));
@@ -129,16 +194,10 @@ fn greedy_generation_agrees_with_llama_cpp() {
                 total += 1;
                 let got = e.argmax();
                 if got != want[i + 1] {
-                    // A disagreement is only acceptable where llama.cpp itself could not
-                    // tell the two tokens apart.
+                    // Counted where llama.cpp itself could tell the two tokens apart.
                     let margin = margins[i + 1 - prompt_tokens];
-                    assert!(
-                        margin <= NEAR_TIE_MILLI,
-                        "{:?} position {}: engine {got}, llama.cpp {} by {margin} thousandths",
-                        String::from_utf8_lossy(&prompt),
-                        i + 1,
-                        want[i + 1]
-                    );
+                    beyond_tie += (margin > NEAR_TIE_MILLI) as usize;
+                    widest = widest.max(margin);
                 }
                 agree += (got == want[i + 1]) as usize;
             }
@@ -154,15 +213,82 @@ fn greedy_generation_agrees_with_llama_cpp() {
         assert_eq!(done.stop, Stop::Limit);
         identical += (out == text) as usize;
     }
-    println!(
-        "top-1 agreement {agree}/{total}, identical continuations {identical}/{}, clamps {}",
-        lines.len(),
-        e.saturations
-    );
+    let measured = Agreement {
+        top1: (agree, total),
+        identical: (identical, lines.len()),
+        beyond_tie,
+        widest,
+        saturations: e.saturations,
+    };
+    println!("{measured:?}");
+    measured
+}
+
+#[test]
+fn greedy_generation_agrees_with_llama_cpp() {
     // Integer arithmetic has one answer, so these are exact on every host.
-    assert_eq!((agree, total), TOP1_AGREEMENT);
-    assert_eq!((identical, lines.len()), IDENTICAL_CONTINUATIONS);
-    assert_eq!(e.saturations, 0);
+    let measured = agreement(engine(), REFERENCE);
+    assert_eq!(measured.top1, TOP1_AGREEMENT);
+    assert_eq!(measured.identical, IDENTICAL_CONTINUATIONS);
+    assert_eq!(measured.beyond_tie, 0);
+    assert_eq!(measured.saturations, 0);
+}
+
+#[test]
+fn a_quantised_model_loads_to_the_weights_llama_cpp_dequantises_it_to() {
+    for q in QUANTISED {
+        let file = std::fs::read(q.file).unwrap();
+        assert_eq!(hex_of(&sha256(&file)), q.sha256, "{}", q.file);
+        let m = gguf::parse(&file).unwrap();
+        let stored: Vec<Encoding> = m.weights.iter().map(|s| s.enc).collect();
+        for enc in [q.enc, Encoding::F16, Encoding::F32] {
+            assert!(stored.contains(&enc), "{} holds no {enc:?}", q.file);
+        }
+        let e = Engine::load(file, CTX).unwrap();
+        assert_eq!(hex_of(&e.weights_digest()), q.twin_weights, "{}", q.file);
+    }
+}
+
+/// llama.cpp's CPU product for block weights also quantises the activations, so on the
+/// quantised file itself it answers by its own arithmetic (ADR-279 records the figure). The
+/// like-for-like measure is the twin: the same weights, which the engine has bit for bit.
+#[test]
+fn greedy_generation_on_a_quantised_model_agrees_with_llama_cpp() {
+    for q in QUANTISED {
+        assert!(q.reference.contains(q.twin_sha256), "{}", q.file);
+        let e = Engine::load(std::fs::read(q.file).unwrap(), CTX).unwrap();
+        let measured = agreement(e, q.reference);
+        assert_eq!(measured.top1, q.top1, "{}", q.file);
+        assert_eq!(measured.identical, q.identical, "{}", q.file);
+        assert_eq!(measured.beyond_tie, 0, "{}", q.file);
+        assert_eq!(measured.saturations, 0, "{}", q.file);
+    }
+}
+
+#[test]
+fn every_half_converts_as_the_same_value_read_from_a_single() {
+    // IEEE-754 binary16: a sign, five exponent bits biased by 15, ten mantissa bits.
+    const MANTISSA_BITS: u32 = 10;
+    const EXP_MASK: u16 = 0x1f;
+    const SIGN: u16 = 0x8000;
+    const BIAS: i32 = 15;
+    let hidden = (1u32 << MANTISSA_BITS) as f64;
+    let ulp_exp = |e: i32| e - BIAS - MANTISSA_BITS as i32;
+    for bits in 0..=u16::MAX {
+        let exp = (bits >> MANTISSA_BITS) & EXP_MASK;
+        let mant = (bits & ((1 << MANTISSA_BITS) - 1)) as f64;
+        // The half's value by the definition, exact in a double.
+        let value = match exp {
+            EXP_MASK => None,
+            0 => Some(mant * 2f64.powi(ulp_exp(1))),
+            e => Some((hidden + mant) * 2f64.powi(ulp_exp(e as i32))),
+        }
+        .map(|v| if bits & SIGN != 0 { -v } else { v });
+        for frac in [0, W_FRAC, F16_EXACT_FRAC, F16_MAX_FRAC] {
+            let want = value.map(|v| f32_bits_to_fixed((v as f32).to_bits(), frac).unwrap());
+            assert_eq!(f16_bits_to_fixed(bits, frac), want, "{bits:#06x} at {frac}");
+        }
+    }
 }
 
 #[test]
@@ -273,11 +399,25 @@ fn a_hostile_model_file_never_panics_the_engine() {
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(32)
         * 64;
-    let model = build_model(SEED);
-    let header = gguf::parse(&model).unwrap().token_embd.off;
+    // Every encoding the reader takes, the decoders' index arithmetic included (ADR-279).
+    let models = [
+        Stored::Singles,
+        Stored::As(Encoding::F16),
+        Stored::As(Encoding::Q8),
+        Stored::As(Encoding::Q4),
+    ]
+    .map(|stored| {
+        let model = build_stored(SEED, stored);
+        let header = gguf::parse(&model).unwrap().token_embd.off;
+        (model, header)
+    });
     let mut g = Gen(seed);
     let (mut refused, mut ran) = (0usize, 0usize);
     for case in 0..cases {
+        let (model, header) = (
+            &models[case % models.len()].0,
+            models[case % models.len()].1,
+        );
         // Mostly the header, where every length and offset lives; sometimes the weights.
         let edits: Vec<(usize, u8)> = (0..1 + g.below(4))
             .map(|_| {
@@ -332,6 +472,11 @@ fn a_model_that_is_not_a_model_is_refused_by_name() {
 /// reads both from here, so the three CPUs are held to the value this host computes.
 const SERIAL_PROMPT: &str = "Once upon a time";
 const SERIAL_DIGEST: &str = "fa0cfed627cbd935f7c2c9287933e63558a7909bfd2f2d5b801326be4e086a3e";
+/// The same prompt's answer from the `Q4_0` model (ADR-279), which `scripts/infer-e2e.sh`
+/// also boots: the digest, and how the answer's first line begins.
+const SERIAL_Q4_DIGEST: &str = "20410e0a1b8ba3ce3d21808fc8216b5bd033889aedeb931d5542fe8d12f7a107";
+const SERIAL_Q4_OPENS: &str =
+    ", there was a little girl named Lily. She loved to play outside in the sun. One day, she found a small box";
 
 /// The mark every line of model output is written behind.
 const MODEL_VOICE: &str = match std::str::from_utf8(appliance::MODEL_LINE) {
@@ -425,6 +570,29 @@ fn a_model_volume_is_recognised_and_a_blank_one_is_not() {
     )));
     assert!(!appliance::volume_is_model(&MemBlockDevice::new(4)));
     assert!(!appliance::volume_is_model(&MemBlockDevice::new(0)));
+}
+
+#[test]
+fn a_quantised_model_volume_answers_over_the_serial_line() {
+    let file = std::fs::read(QUANTISED[1].file).unwrap();
+    let dev = volume(&file);
+    let before = dev.snapshot();
+    let mut script = SERIAL_PROMPT.as_bytes().to_vec();
+    script.push(b'\n');
+    let mut m = Scripted::new(&script);
+    assert_eq!(appliance::run(&dev, &mut m, &mut NoDoor), Ok(()));
+    let t = m.transcript();
+    let want = Engine::load(file, appliance::CTX_CAP)
+        .unwrap()
+        .generate(SERIAL_PROMPT.as_bytes(), usize::MAX, |_| {})
+        .unwrap();
+    assert_eq!(hex_of(&want.digest), SERIAL_Q4_DIGEST);
+    assert_eq!(want.stop, Stop::ContextFull);
+    assert!(t.contains(&format!("\n| {SERIAL_Q4_OPENS}")), "{t}");
+    assert!(t.contains(" 0 B allocated, 0 clamps, digest "), "{t}");
+    assert!(t.contains(SERIAL_Q4_DIGEST), "{t}");
+    assert_ne!(SERIAL_Q4_DIGEST, SERIAL_DIGEST);
+    assert!(dev.snapshot() == before);
 }
 
 #[test]
@@ -624,6 +792,46 @@ fn a_model_over_the_bound_is_refused_before_its_tensors_are_read() {
         appliance::load_within(&watched, BLOCK_SIZE).err(),
         Some(ModelRefusal::NoMemory)
     );
+}
+
+/// A model that is not stored as singles costs the heap its file and four bytes for every
+/// element decoded (ADR-279): the bound counts both, refuses before a tensor is read, and the
+/// loader reserves both at once, so the model is never copied to make room.
+#[test]
+fn a_quantised_model_is_bounded_by_what_it_decodes_to_and_never_copied() {
+    let file = std::fs::read(QUANTISED[1].file).unwrap();
+    let m = gguf::parse(&file).unwrap();
+    let (extent, decoded) = (m.extent(), m.decoded_bytes());
+    let whole = extent.next_multiple_of(BLOCK_SIZE);
+    assert!(decoded > extent);
+    let dev = volume(&file);
+
+    // Fits as a file, not once decoded.
+    let watched = Watched::new(&dev);
+    assert_eq!(
+        appliance::load_within(&watched, extent + decoded - 1).err(),
+        Some(ModelRefusal::NoMemory)
+    );
+    assert!(watched.highest.get() < extent / BLOCK_SIZE);
+
+    // What the engine allocates for itself, given a buffer that already has the room.
+    let mut ready = Vec::with_capacity(whole + decoded);
+    ready.extend_from_slice(&file);
+    ready.resize(whole, 0);
+    let before = allocated();
+    drop(Engine::load(ready, appliance::CTX_CAP).unwrap());
+    let engine_own = allocated() - before;
+
+    // The loader adds its probes and one buffer of file and room: a second copy of the model
+    // would be another `whole`.
+    let before = allocated();
+    drop(appliance::load_within(&dev, extent + decoded).unwrap());
+    let loader = allocated() - before - engine_own;
+    assert!(
+        loader < appliance::PROBE_BYTES + whole + decoded + whole / 2,
+        "{loader}"
+    );
+    assert!(loader >= whole + decoded, "{loader}");
 }
 
 /// The fixture or the real model with metadata inserted ahead of its first key: `kv` is one or

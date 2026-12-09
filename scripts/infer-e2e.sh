@@ -22,6 +22,9 @@
 # x86-64 and aarch64 are also served from an NVMe disk through an e1000, and x86-64 from a SATA
 # disk through an e1000 the boot had already kept: the pair the VMware package has (ADR-278).
 #
+# Quantised models (ADR-279): every CPU is also booted with the model as llama.cpp's quantiser
+# writes it in Q4_0 blocks, and its answer must carry the digest the host computes for that file.
+#
 # What must NOT appear is checked too: no console prompt, no block-device suite, no file system.
 # With a model on its first volume the machine is an inference engine and nothing else.
 set -uo pipefail
@@ -35,6 +38,12 @@ TESTS="$ROOT/kernel-core/tests/infer.rs"
 PROMPT="$(sed -n 's/^const SERIAL_PROMPT: &str = "\(.*\)";$/\1/p' "$TESTS")"
 DIGEST="$(sed -n 's/^const SERIAL_DIGEST: &str = "\([0-9a-f]*\)";$/\1/p' "$TESTS")"
 [ -n "$PROMPT" ] && [ "${#DIGEST}" -eq 64 ] || { echo "INFER-E2E: FAIL (no pinned prompt and digest in $TESTS)"; exit 1; }
+# The same model as llama.cpp's quantiser writes it in Q4_0 blocks (ADR-279), and the digest
+# and opening the host computes for the same prompt.
+Q4_MODEL="$ROOT/kernel-core/models/stories260K-q4_0.gguf"
+Q4_DIGEST="$(sed -n 's/^const SERIAL_Q4_DIGEST: &str = "\([0-9a-f]*\)";$/\1/p' "$TESTS")"
+Q4_OPENS="$(sed -n '/^const SERIAL_Q4_OPENS: &str =$/{n;s/^ *"\(.*\)";$/\1/p;}' "$TESTS")"
+[ "${#Q4_DIGEST}" -eq 64 ] && [ -n "$Q4_OPENS" ] || { echo "INFER-E2E: FAIL (no pinned Q4_0 digest and opening in $TESTS)"; exit 1; }
 # Longer than the engine reads (PROMPT_CAP is 256 bytes): refused whole, never cut short.
 TOO_LONG="$(printf 'x%.0s' $(seq 1 300))"
 # Seconds a leg may take to boot to its first prompt, and to answer one line.
@@ -57,6 +66,8 @@ DISK_BLOCKS=$((DISK_MIB * 256))
 dd if=/dev/zero of="$DISK" bs=1048576 count="$DISK_MIB" 2>/dev/null
 dd if="$MODEL" of="$DISK" conv=notrunc 2>/dev/null || { echo "INFER-E2E: FAIL (cannot build the model disk)"; exit 1; }
 MODEL_BLOCKS=$(( $(wc -c < "$GOOD") / 4096 ))
+Q4="$WORK/model-q4_0.img"
+dd if="$Q4_MODEL" of="$Q4" bs=4096 conv=sync 2>/dev/null || { echo "INFER-E2E: FAIL (cannot build the Q4_0 volume)"; exit 1; }
 # The same volume claiming a container version nobody speaks (byte 4 is the version's low byte).
 BAD="$WORK/refused.img"
 cp "$GOOD" "$BAD"
@@ -158,6 +169,18 @@ check_served() {
   grep -aq "aletheia> \|interactive console\|\[virtio\] ALL\|VIRTIO-BLK INVARIANTS" "$log" && { echo "  FAIL [$label] an operating system started beside the engine"; bad=1; }
   [ "$(sha "$image")" = "$before" ] || { echo "  FAIL [$label] the model volume was written to"; bad=1; }
   grep -a "\[infer\] loaded in\|\[infer\] 5 prompt" "$log" | sed "s/^/  [$label] /"
+  return $bad
+}
+
+# The Q4_0 model served: decoded at load, and the same tokens the host computes from it.
+check_q4() {
+  local label="$1" log="$2" before="$3" bad=0
+  grep -aq "\[infer\] MODEL VOLUME: $(blocks_of "$Q4") blocks - this machine is an inference engine" "$log" || { echo "  FAIL [$label] the Q4_0 model volume was not recognised"; bad=1; }
+  grep -aq "\[infer\] READY" "$log" || { echo "  FAIL [$label] the engine never became ready on the Q4_0 model"; bad=1; }
+  grep -aqF "| $Q4_OPENS" "$log" || { echo "  FAIL [$label] the Q4_0 model's answer did not come back behind its mark"; bad=1; }
+  grep -aq "\[infer\] 5 prompt + 507 new tokens, stop ContextFull, .* 0 B allocated, 0 clamps, digest $Q4_DIGEST" "$log" || { echo "  FAIL [$label] the Q4_0 answer is not the host's, token for token, or generating it allocated"; bad=1; }
+  [ "$(sha "$Q4")" = "$before" ] || { echo "  FAIL [$label] the Q4_0 volume was written to"; bad=1; }
+  grep -a "\[infer\] loaded in\|\[infer\] 5 prompt" "$log" | sed "s/^/  [$label q4_0] /"
   return $bad
 }
 
@@ -274,6 +297,12 @@ leg() {
   drive "$WORK/$label.served.log" "$PROMPT" "$TOO_LONG"
   sed -n '/\[infer\] MODEL VOLUME/,$p' "$WORK/$label.served.log" | cut -c1-240
   check_served "$label" "$WORK/$label.served.log" "$GOOD" "$good_before" "$MODEL_BLOCKS" || rc=1
+
+  local q4_before
+  q4_before="$(sha "$Q4")"
+  with_volume "$Q4"
+  drive "$WORK/$label.q4.log" "$PROMPT"
+  check_q4 "$label" "$WORK/$label.q4.log" "$q4_before" || rc=1
 
   with_volume "$BAD"
   until_exit "$WORK/$label.refused.log"

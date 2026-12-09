@@ -14,8 +14,8 @@ use crate::fixmath::{
     LN2_Q30, ONE_Q30,
 };
 use crate::gguf::{
-    self, ModelRefusal, DEFAULT_ALIGNMENT, ELEM_BYTES, MAGIC, TENSOR_F32, T_ARRAY, T_F32, T_I32,
-    T_STRING, T_U32, VERSION,
+    self, Encoding, ModelRefusal, BLOCK_ELEMS, DEFAULT_ALIGNMENT, ELEM_BYTES, MAGIC, TENSOR_Q8_0,
+    T_ARRAY, T_F32, T_I32, T_STRING, T_U32, VERSION,
 };
 use crate::infer::{Engine, InferRefusal, Stop, PROMPT_CAP, W_FRAC};
 
@@ -124,8 +124,77 @@ impl Sequence {
     }
 }
 
+/// How the fixture's matrices are written (ADR-279). Its gain vectors are always singles, as
+/// llama.cpp's quantiser leaves them.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Stored {
+    /// Singles drawn from the fixed sequence: the fixture the pinned digest is of.
+    Singles,
+    /// Halves or blocks drawn from the fixed sequence.
+    As(Encoding),
+    /// Singles holding exactly the values the same draws spell in that encoding: its twin.
+    TwinOf(Encoding),
+}
+
+/// Bits of a half's mantissa, and the hidden bit above them.
+const HALF_MANTISSA_BITS: u32 = 10;
+const HALF_HIDDEN: u32 = 1 << HALF_MANTISSA_BITS;
+const HALF_SIGN_SHIFT: u32 = 15;
+/// The bit of a draw that gives a fixture half its sign.
+const DRAW_SIGN_BIT: u32 = 1 << 16;
+/// Fractional bits a fixture half is exact in. A half with exponent field `e` is
+/// `(hidden + mantissa) * 2^(e - 25)`, so in this format it is `(hidden + mantissa) << (e - 1)`.
+const TWIN_FRAC: u32 = 24;
+const HALF_EXP_TO_TWIN_SHIFT: u32 = 1;
+/// Largest and smallest value a `Q8_0` element takes, and how far a `Q4_0` one is biased.
+const Q8_SPAN: u32 = 255;
+const Q8_MAX: i32 = 127;
+const Q4_VALUES: u32 = 16;
+const Q4_BIAS: i32 = 8;
+const NIBBLE_BITS: u32 = 4;
+
+/// The exponent field of the halves a fixture stored as `enc` carries, chosen so that its
+/// weights stay near the quarter the singles fixture spreads over: a half of 2^-3 as a weight,
+/// 2^-10 as the scale of 127 steps, 2^-6 as the scale of 8.
+fn fixture_half_exp(enc: Encoding) -> u32 {
+    match enc {
+        Encoding::F32 | Encoding::F16 => WEIGHT_HALF_EXP,
+        Encoding::Q8 => Q8_SCALE_HALF_EXP,
+        Encoding::Q4 => Q4_SCALE_HALF_EXP,
+    }
+}
+
+/// Exponent fields of the fixture's halves: 2^-3 for a weight (15 - 3), 2^-10 for the scale
+/// of 127 steps, 2^-6 for the scale of 8.
+const WEIGHT_HALF_EXP: u32 = 12;
+const Q8_SCALE_HALF_EXP: u32 = 5;
+const Q4_SCALE_HALF_EXP: u32 = 9;
+
+/// One fixture half from one draw: its bit pattern, and its value in [`TWIN_FRAC`] bits,
+/// computed from the draw and not from the bits.
+fn fixture_half(draw: u32, exp: u32) -> (u16, i32) {
+    let mantissa = draw % HALF_HIDDEN;
+    let negative = draw & DRAW_SIGN_BIT != 0;
+    let bits = ((negative as u32) << HALF_SIGN_SHIFT) | (exp << HALF_MANTISSA_BITS) | mantissa;
+    let value = ((HALF_HIDDEN + mantissa) << (exp - HALF_EXP_TO_TWIN_SHIFT)) as i32;
+    (bits as u16, if negative { -value } else { value })
+}
+
 /// Build the fixture: a complete GGUF file, as bytes.
 pub fn build_model(seed: u32) -> Vec<u8> {
+    build_stored(seed, Stored::Singles)
+}
+
+/// Build the fixture with its matrices written as `stored`.
+pub fn build_stored(seed: u32, stored: Stored) -> Vec<u8> {
+    // What a matrix is written as in the file, and what its values are drawn as.
+    let (written, drawn) = match stored {
+        Stored::Singles | Stored::As(Encoding::F32) | Stored::TwinOf(Encoding::F32) => {
+            (Encoding::F32, None)
+        }
+        Stored::As(enc) => (enc, Some(enc)),
+        Stored::TwinOf(enc) => (Encoding::F32, Some(enc)),
+    };
     let kv_dim = N_HEAD_KV * (N_EMBD / N_HEAD);
     // (name suffix, rows, cols, is a gain vector)
     let layer_tensors: [(&[u8], usize, usize, bool); 9] = [
@@ -174,6 +243,7 @@ pub fn build_model(seed: u32) -> Vec<u8> {
 
     let mut offset = 0usize;
     let mut tensor = |w: &mut Writer, name: &[u8], rows: usize, cols: usize| {
+        let enc = if rows == 1 { Encoding::F32 } else { written };
         w.text(name);
         if rows == 1 {
             w.u32(1);
@@ -183,9 +253,9 @@ pub fn build_model(seed: u32) -> Vec<u8> {
             w.u64(cols as u64);
             w.u64(rows as u64);
         }
-        w.u32(TENSOR_F32);
+        w.u32(enc.code());
         w.u64(offset as u64);
-        offset = (offset + rows * cols * ELEM_BYTES).next_multiple_of(DEFAULT_ALIGNMENT);
+        offset = (offset + enc.bytes(rows * cols)).next_multiple_of(DEFAULT_ALIGNMENT);
     };
     tensor(&mut w, b"token_embd.weight", VOCAB.len(), N_EMBD);
     tensor(&mut w, b"output_norm.weight", 1, N_EMBD);
@@ -202,18 +272,61 @@ pub fn build_model(seed: u32) -> Vec<u8> {
     }
 
     let mut seq = Sequence(seed);
-    let mut data = |w: &mut Writer, rows: usize, cols: usize, gain: bool| {
-        w.0.resize(w.0.len().next_multiple_of(DEFAULT_ALIGNMENT), 0);
-        for _ in 0..rows * cols {
-            let v = if gain {
-                (1 << FIXTURE_FRAC) + (seq.next() % (2 * FIXTURE_GAIN_SPREAD + 1)) as i32
-                    - FIXTURE_GAIN_SPREAD as i32
-            } else {
-                (seq.next() % (2 * FIXTURE_SPREAD + 1)) as i32 - FIXTURE_SPREAD as i32
-            };
-            w.u32(fixed_to_f32_bits(v, FIXTURE_FRAC));
-        }
-    };
+    let twin = written == Encoding::F32;
+    let mut data =
+        |w: &mut Writer, rows: usize, cols: usize, gain: bool| {
+            w.0.resize(w.0.len().next_multiple_of(DEFAULT_ALIGNMENT), 0);
+            if let Some(enc) = drawn.filter(|_| !gain) {
+                let exp = fixture_half_exp(enc);
+                if enc == Encoding::F16 {
+                    for _ in 0..rows * cols {
+                        let (bits, value) = fixture_half(seq.next(), exp);
+                        if twin {
+                            w.u32(fixed_to_f32_bits(value, TWIN_FRAC));
+                        } else {
+                            w.0.extend_from_slice(&bits.to_le_bytes());
+                        }
+                    }
+                    return;
+                }
+                for _ in 0..rows * cols / BLOCK_ELEMS {
+                    let (scale, unit) = fixture_half(seq.next(), exp);
+                    let mut q = [0i32; BLOCK_ELEMS];
+                    for step in q.iter_mut() {
+                        *step = if enc == Encoding::Q8 {
+                            (seq.next() % Q8_SPAN) as i32 - Q8_MAX
+                        } else {
+                            (seq.next() % Q4_VALUES) as i32 - Q4_BIAS
+                        };
+                    }
+                    if twin {
+                        for step in q {
+                            w.u32(fixed_to_f32_bits(step * unit, TWIN_FRAC));
+                        }
+                        continue;
+                    }
+                    w.0.extend_from_slice(&scale.to_le_bytes());
+                    if enc == Encoding::Q8 {
+                        w.0.extend(q.iter().map(|&step| step as i8 as u8));
+                    } else {
+                        let (low, high) = q.split_at(BLOCK_ELEMS / 2);
+                        w.0.extend(low.iter().zip(high).map(|(&l, &h)| {
+                            ((l + Q4_BIAS) | ((h + Q4_BIAS) << NIBBLE_BITS)) as u8
+                        }));
+                    }
+                }
+                return;
+            }
+            for _ in 0..rows * cols {
+                let v = if gain {
+                    (1 << FIXTURE_FRAC) + (seq.next() % (2 * FIXTURE_GAIN_SPREAD + 1)) as i32
+                        - FIXTURE_GAIN_SPREAD as i32
+                } else {
+                    (seq.next() % (2 * FIXTURE_SPREAD + 1)) as i32 - FIXTURE_SPREAD as i32
+                };
+                w.u32(fixed_to_f32_bits(v, FIXTURE_FRAC));
+            }
+        };
     data(&mut w, VOCAB.len(), N_EMBD, false);
     data(&mut w, 1, N_EMBD, true);
     data(&mut w, VOCAB.len(), N_EMBD, false);
@@ -231,8 +344,8 @@ const U64_BYTES: usize = 8;
 /// Where the container's version and its tensor count lie: straight after the magic.
 const VERSION_AT: usize = MAGIC.len();
 const TENSOR_COUNT_AT: usize = VERSION_AT + U32_BYTES;
-/// GGUF's tensor type code for half precision, which the engine does not compute with.
-const TENSOR_F16: u32 = 1;
+/// GGUF's tensor type code for llama.cpp's `Q4_K`: a K-quant, none of which the engine reads.
+const TENSOR_UNREAD: u32 = 12;
 
 /// From the start of a text key to its value's bytes: the key, the type code, the length.
 fn text_value_at(key_at: usize, key: &[u8]) -> usize {
@@ -243,6 +356,12 @@ fn text_value_at(key_at: usize, key: &[u8]) -> usize {
 /// dimensions. Its offset field follows the type code.
 fn tensor_type_at(name_at: usize, name: &[u8]) -> usize {
     name_at + name.len() + U32_BYTES + 2 * U64_BYTES
+}
+
+/// From the start of a vector's name to its type code: the name, the dimension count, one
+/// dimension.
+fn vector_type_at(name_at: usize, name: &[u8]) -> usize {
+    name_at + name.len() + U32_BYTES + U64_BYTES
 }
 
 /// The offset of `needle` in `hay`. The suite patches the fixture by name.
@@ -422,7 +541,12 @@ pub fn infer_suite(
         let wrong_version =
             gguf::parse(&patched(&model, VERSION_AT, &(VERSION - 1).to_le_bytes())).err();
         let wrong_arch = gguf::parse(&patched(&model, arch, b"gpt2x")).err();
-        let wrong_type = gguf::parse(&patched(&model, q_type, &TENSOR_F16.to_le_bytes())).err();
+        let wrong_type = gguf::parse(&patched(&model, q_type, &TENSOR_UNREAD.to_le_bytes())).err();
+        // A gain vector of sixteen elements is half a block.
+        let gain_name = b"blk.0.attn_norm.weight";
+        let gain = find(&model, gain_name).unwrap_or(0);
+        let gain_type = vector_type_at(gain, gain_name);
+        let half_block = gguf::parse(&patched(&model, gain_type, &TENSOR_Q8_0.to_le_bytes())).err();
         let unknown = gguf::parse(&patched(&model, q, b"blk.0.attn_b.weight")).err();
         let duplicate = gguf::parse(&patched(&model, q, b"blk.0.attn_k.weight")).err();
         let too_many =
@@ -434,6 +558,8 @@ pub fn infer_suite(
                 && wrong_version == Some(ModelRefusal::Version)
                 && wrong_arch == Some(ModelRefusal::Architecture)
                 && wrong_type == Some(ModelRefusal::TensorType)
+                && gain > 0
+                && half_block == Some(ModelRefusal::TensorBlocks)
                 && unknown == Some(ModelRefusal::UnknownTensor)
                 && duplicate == Some(ModelRefusal::DuplicateTensor)
                 && too_many == Some(ModelRefusal::TooMany),
@@ -488,12 +614,35 @@ pub fn infer_suite(
         );
     }
 
+    // 10 — a model stored as halves or in blocks (ADR-279) is the model its values spell: it
+    // loads to the same weights, bit for bit, as singles holding those values, and so yields
+    // the same tokens. The twin's values come from the draws, not from the decoder.
+    {
+        let mut same = true;
+        for enc in [Encoding::F16, Encoding::Q8, Encoding::Q4] {
+            let stored = build_stored(SEED, Stored::As(enc));
+            let read_as = gguf::parse(&stored)
+                .is_ok_and(|m| m.layers[0].attn_q.enc == enc && m.decoded_bytes() > 0);
+            let run = |file: Vec<u8>| {
+                let mut engine = Engine::load(file, N_CTX).ok()?;
+                let said = engine.generate(PINNED_PROMPT, PINNED_TOKENS, |_| {}).ok()?;
+                Some((engine.weights_digest(), said))
+            };
+            let (a, b) = (run(stored), run(build_stored(SEED, Stored::TwinOf(enc))));
+            same &= read_as && a.is_some() && a == b;
+        }
+        check!(
+            same,
+            "infer: a model stored as halves or in blocks is the singles its values spell"
+        );
+    }
+
     let Ok(mut engine) = Engine::load(model, N_CTX) else {
         check!(false, "infer: the fixture loads");
         return Ok(n);
     };
 
-    // 10 — the tokenizer merges by score, leftmost first, and falls back to a byte token and
+    // 11 — the tokenizer merges by score, leftmost first, and falls back to a byte token and
     // then to the unknown token for what the vocabulary cannot spell.
     {
         let spaced = engine
@@ -511,7 +660,7 @@ pub fn infer_suite(
         );
     }
 
-    // 11 — a token prints as its text with the space restored, a byte token as its byte, and
+    // 12 — a token prints as its text with the space restored, a byte token as its byte, and
     // a control token as nothing: the model's end-of-text never reaches the operator.
     {
         let mut out = [0u8; gguf::MAX_TOKEN_LEN];
@@ -529,7 +678,7 @@ pub fn infer_suite(
         );
     }
 
-    // 12 — the same prompt yields the same tokens, here and on every other CPU: the digest is
+    // 13 — the same prompt yields the same tokens, here and on every other CPU: the digest is
     // one constant for all of them.
     let first = engine.generate(PINNED_PROMPT, PINNED_TOKENS, |_| {});
     {
@@ -544,7 +693,7 @@ pub fn infer_suite(
         );
     }
 
-    // 13 — generating allocates NOTHING: everything was reserved when the model loaded.
+    // 14 — generating allocates NOTHING: everything was reserved when the model loaded.
     {
         let before = used_bytes();
         let mut ok = true;
@@ -560,7 +709,7 @@ pub fn infer_suite(
         );
     }
 
-    // 14 — the context is a hard bound: a generation that reaches it stops and says so, and
+    // 15 — the context is a hard bound: a generation that reaches it stops and says so, and
     // a token placed past it or outside the vocabulary is refused by name.
     {
         let full = engine.generate(PINNED_PROMPT, usize::MAX, |_| {});

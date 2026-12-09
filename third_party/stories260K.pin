@@ -19,3 +19,22 @@ weights = https://huggingface.co/karpathy/tinyllamas (stories260K)
 source  = https://huggingface.co/ggml-org/models/resolve/main/tinyllamas/stories260K.gguf
 revision = 499bc8821c6b12b4e53c5bffcb21ec206f212d81
 taken   = 2026-12-08
+
+# The same model as llama.cpp's quantiser writes it (ADR-279), made on 2026-12-09 with llama.cpp
+# 0.8.0 (Homebrew) from the file above:
+#
+#     llama-quantize --pure stories260K.gguf stories260K-q8_0.gguf Q8_0
+#     llama-quantize --pure stories260K.gguf stories260K-q4_0.gguf Q4_0
+#
+# The five ffn_down matrices are 172 wide, not a whole number of 32-element blocks, so the
+# quantiser writes them as F16. The llama.cpp answers they are compared with were taken on
+# llama.cpp's own dequantisation of each file (llama-quantize --allow-requantize --pure FILE TWIN
+# F32): docs/evidence/infer001/reference-q8_0.txt and reference-q4_0.txt.
+
+file    = kernel-core/models/stories260K-q8_0.gguf
+sha256  = ff8701a45da28293b7af11a695ab33575b692e9b109a2eae6238c906c31415da
+bytes   = 379168
+
+file    = kernel-core/models/stories260K-q4_0.gguf
+sha256  = d6eafc51d502a0fb7c2a30f0cf17395302502196b0ac3bd4df1ee90a6b56480c
+bytes   = 260640

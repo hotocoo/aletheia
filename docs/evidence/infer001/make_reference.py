@@ -8,6 +8,12 @@ tests run.
 
     python3 make_reference.py /path/to/stories260K.gguf > reference.txt
 
+For a quantised file (ADR-279) the reference is taken on llama.cpp's own dequantisation of it,
+because llama.cpp's product for block weights also quantises the activations:
+
+    llama-quantize --allow-requantize --pure stories260K-q4_0.gguf twin.gguf F32
+    python3 make_reference.py twin.gguf > reference-q4_0.txt
+
 Needs a C compiler, pkg-config and llama.cpp's library (reference.c is built against it).
 The reference decodes greedily on the CPU with one thread.
 
