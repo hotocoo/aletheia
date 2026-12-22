@@ -98,6 +98,16 @@ impl ShellHost for Host {
     fn jobs_live(&self) -> bool {
         crate::usermode::jobs_live()
     }
+    /// Only the PIT kept running for the desktop or a USB keyboard ends the halt: a console-only
+    /// machine stops it (ADR-168), so it keeps asking (ADR-287), so it is late by one
+    /// tick at most. With neither the console keeps asking for turns.
+    fn jobs_resting(&self) -> bool {
+        #[cfg(feature = "interactive")]
+        return crate::usermode::jobs_asleep()
+            && (crate::desktop::is_live() || crate::usbkbd::is_armed());
+        #[cfg(not(feature = "interactive"))]
+        false
+    }
     fn tick_jobs(
         &self,
         services: &mut dyn kernel_core::progout::ProgramServices,

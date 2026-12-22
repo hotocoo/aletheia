@@ -1137,7 +1137,7 @@ impl ShellHost for JobHost {
         ended: &mut dyn FnMut(u32, &kernel_core::jobs::JobName, &kernel_core::shell::ProgramRun),
     ) {
         let mut jobs = self.0.borrow_mut();
-        let Some(job) = jobs.next_turn() else { return };
+        let Some(job) = jobs.next_turn(0) else { return };
         job.slot -= 1;
         if job.slot == 0 {
             let id = job.id;

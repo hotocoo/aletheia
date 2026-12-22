@@ -48,6 +48,12 @@ pub const SYS_CLOCK: u64 = 15;
 /// what it holds, up to `progout::DATA_CEILING_PAGES` above its stack. `0` asks for the current
 /// top; returns the top after the call, or `u64::MAX` when refused (memory never shrinks).
 pub const SYS_BRK: u64 = 16;
+/// Give up the processor for `ns` nanoseconds of the monotonic clock (ADR-287): the program is not
+/// given a turn until then. A longer request than [`MAX_SLEEP_NS`] is cut to it; returns 0.
+pub const SYS_SLEEP: u64 = 17;
+/// The longest one [`SYS_SLEEP`] lasts: one hour, so a deadline is always a time the machine can
+/// reach and no arithmetic on it can wrap.
+pub const MAX_SLEEP_NS: u64 = 3_600_000_000_000;
 /// Upper 32 bits of [`SYS_PROCESS_INFO`] response.
 pub const PROCESS_INFO_TERMINATED_SHIFT: u32 = 32;
 
@@ -83,6 +89,7 @@ pub enum Syscall {
     PollInput,
     Clock,
     Brk,
+    Sleep,
 }
 
 impl Syscall {
@@ -105,6 +112,7 @@ impl Syscall {
             SYS_POLL_INPUT => Some(Self::PollInput),
             SYS_CLOCK => Some(Self::Clock),
             SYS_BRK => Some(Self::Brk),
+            SYS_SLEEP => Some(Self::Sleep),
             _ => None,
         }
     }
@@ -128,6 +136,7 @@ impl Syscall {
             Self::PollInput => SYS_POLL_INPUT,
             Self::Clock => SYS_CLOCK,
             Self::Brk => SYS_BRK,
+            Self::Sleep => SYS_SLEEP,
         }
     }
 
@@ -145,8 +154,11 @@ impl Syscall {
             Self::WriteConsole => Some("console.output"),
             Self::Present | Self::PollInput => Some("window.present"),
             // Reading the clock touches no object: like yielding, it needs no authority. Growing
-            // memory is bounded by the program's own ceiling, as its stack is (ADR-230).
-            Self::Yield | Self::Exit | Self::Regcheck | Self::Clock | Self::Brk => None,
+            // memory is bounded by the program's own ceiling, as its stack is (ADR-230). Sleeping
+            // only gives the processor up (ADR-287).
+            Self::Yield | Self::Exit | Self::Regcheck | Self::Clock | Self::Brk | Self::Sleep => {
+                None
+            }
         }
     }
 }
@@ -174,6 +186,7 @@ mod tests {
             Syscall::PollInput,
             Syscall::Clock,
             Syscall::Brk,
+            Syscall::Sleep,
         ] {
             assert_eq!(Syscall::decode(syscall.number()), Some(syscall));
         }
@@ -181,7 +194,7 @@ mod tests {
 
     #[test]
     fn unknown_numbers_fail_closed() {
-        for number in [0, 17, 99, u64::MAX] {
+        for number in [0, 18, 99, u64::MAX] {
             assert_eq!(Syscall::decode(number), None);
         }
     }

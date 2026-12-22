@@ -54,7 +54,7 @@ const USB_POLL_HZ: u64 = 100;
 
 /// Whether the timer runs under the console: a live desktop's pump, or a held USB keyboard.
 #[cfg(feature = "interactive")]
-fn ticking() -> bool {
+pub fn ticking() -> bool {
     crate::desktop::is_live() || crate::usbkbd::is_armed()
 }
 

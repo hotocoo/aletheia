@@ -11,6 +11,9 @@ mod sys;
 /// its data page, and a `&[u8]` constant would sit in `.rodata`, which is code.
 static mut NOTE: [u8; 4] = *b"note";
 
+/// How long the `nap` case sleeps: ten of the longest timer slice, so spinning it would show.
+const NAP_NS: u64 = 80_000_000;
+
 /// The entry point the kernel jumps to.
 ///
 /// # Safety
@@ -65,6 +68,17 @@ pub unsafe extern "C" fn _start(args: *const u8, len: usize) -> ! {
         // The served path allocates nothing per read (ADR-086 storm discipline).
         b"loop16" => reads(16, name, stack_buf),
         b"loop256" => reads(256, name, stack_buf),
+        // Sleep (ADR-287): 1 when the clock moved at least as far as was asked.
+        b"nap" => {
+            let t0 = sys::clock_ns();
+            sys::sleep_ns(NAP_NS);
+            u64::from(sys::clock_ns() - t0 >= NAP_NS)
+        }
+        // A sleep longer than any run waits for.
+        b"sleepever" => {
+            sys::sleep_ns(u64::MAX);
+            0
+        }
         _ => 7,
     };
     sys::exit(r)

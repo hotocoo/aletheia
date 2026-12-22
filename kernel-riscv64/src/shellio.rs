@@ -100,6 +100,14 @@ impl ShellHost for Host {
     fn jobs_live(&self) -> bool {
         crate::usermode::jobs_live()
     }
+    /// Only the desktop's pump (ADR-085) keeps the S-timer armed here (ADR-287), so it is late by one
+    /// tick at most. With neither the console keeps asking for turns.
+    fn jobs_resting(&self) -> bool {
+        #[cfg(feature = "interactive")]
+        return crate::usermode::jobs_asleep() && crate::desktop::is_live();
+        #[cfg(not(feature = "interactive"))]
+        false
+    }
     fn tick_jobs(
         &self,
         services: &mut dyn kernel_core::progout::ProgramServices,

@@ -44,8 +44,8 @@ use kernel_core::frameown::Owner;
 use kernel_core::sched::{RoundRobin, TaskId, TaskState};
 use kernel_core::syscall::{
     pack_process_info, Syscall, SYS_BRK, SYS_CLOCK, SYS_EMIT, SYS_EXIT, SYS_FS_READ, SYS_FS_WRITE,
-    SYS_POLL_INPUT, SYS_PRESENT, SYS_PROCESS_INFO, SYS_RECV, SYS_SEND, SYS_WRITE_CONSOLE,
-    SYS_YIELD,
+    SYS_POLL_INPUT, SYS_PRESENT, SYS_PROCESS_INFO, SYS_RECV, SYS_SEND, SYS_SLEEP,
+    SYS_WRITE_CONSOLE, SYS_YIELD,
 };
 // REQ-IPC-008: the shared grant-table is the arch-independent authority/lifecycle layer over a
 // shared-memory region; THIS target's Sv39 `vm.rs` performs the real page mapping into each space.
@@ -517,6 +517,10 @@ extern "C" fn _user_trap_rust(frame: *mut TrapFrame) {
                     // The machine's monotonic clock (ADR-222), answered here: it reads a counter
                     // and touches nothing of the program's. The result goes back in a0 below.
                     ActiveHal::ticks_to_ns(ActiveHal::timer_ticks())
+                } else if num == SYS_SLEEP {
+                    // The turn ends here; the run loop records the sleep on the slot (ADR-287).
+                    *addr_of_mut!(PENDING_SLEEP) = Some(arg);
+                    0
                 } else if num == SYS_BRK {
                     // A query is answered here; growth is mapped by the run loop, which holds the
                     // program's frames (ADR-230).
@@ -831,6 +835,15 @@ fn timer_arm() {
 }
 fn timer_disable() {
     sbi::set_timer(u64::MAX); // push the deadline out of range
+}
+/// Wait a slice at most for a sleeping program (ADR-287). `sstatus.SIE` is clear and `sie` holds
+/// only the timer: `wfi` ends on it, and setting the next deadline withdraws it, so it cannot end
+/// the next program's slice before it starts.
+fn wait_for_sleeper() {
+    timer_arm();
+    // SAFETY: a hint with no memory effects.
+    unsafe { asm!("wfi", options(nomem, nostack, preserves_flags)) };
+    timer_arm();
 }
 fn stie_enable() {
     // SAFETY: setting sie.STIE only affects S-mode timer-interrupt masking; sound at S-mode.
@@ -1278,6 +1291,8 @@ static mut PROGRAM_WINDOW_NOW: kernel_core::progout::Window = kernel_core::progo
 static mut PENDING_POLL: bool = false;
 /// Pages a `SYS_BRK` the handler admitted asks for, for the run loop to map (ADR-230).
 static mut PENDING_BRK: Option<usize> = None;
+/// Nanoseconds a `SYS_SLEEP` asked for, for the run loop to record (ADR-287).
+static mut PENDING_SLEEP: Option<u64> = None;
 /// A `SYS_PRESENT` the handler admitted, for the run loop to serve (ADR-215).
 static mut PENDING_PRESENT: Option<kernel_core::progout::PresentRequest> = None;
 /// A `SYS_FS_READ` or `SYS_FS_WRITE` the handler admitted, for the run loop to serve (ADR-207,
@@ -1321,6 +1336,8 @@ const PROGRAM_DISPATCHES: u32 = 65_536;
 /// The boot suite's spinner budget: the same proof (preempted every slice, abandoned at the
 /// budget) without spending 64 real slices of every boot on it.
 const BOOT_SPIN_SLICES: u32 = 4;
+/// The longest the boot suite gives a background sleeper to wake and end (ADR-287).
+const BOOT_SLEEP_WAIT_NS: u64 = 30_000_000_000;
 
 /// Where this target places a program: U-mode code at [`USER_CODE_VA`] (ADR-201).
 pub const PROGRAM_TARGET: kernel_core::elf::Target = kernel_core::elf::Target {
@@ -1370,6 +1387,7 @@ struct Slot {
     window: kernel_core::progout::Window,
     out: kernel_core::progout::OutputSink,
     run: kernel_core::shell::ProgramRun,
+    nap: kernel_core::jobs::Nap,
 }
 
 impl Slot {
@@ -1513,7 +1531,14 @@ fn place_program(program: &kernel_core::elf::Placement, args: &[u8]) -> Option<S
         },
         out: kernel_core::progout::OutputSink::new(),
         run: kernel_core::shell::ProgramRun::default(),
+        nap: kernel_core::jobs::Nap::default(),
     })
+}
+
+/// The machine's monotonic clock in nanoseconds: what a sleep is measured on (ADR-287).
+fn now_ns() -> u64 {
+    use crate::hal::{ActiveHal, Hal};
+    ActiveHal::ticks_to_ns(ActiveHal::timer_ticks())
 }
 
 /// Give one program one turn on the CPU (ADR-212, ADR-213): its state onto the CPU, its address
@@ -1527,6 +1552,7 @@ fn run_slice(
     use kernel_core::mlsched::resident;
     use kernel_core::taskfeat::Outcome;
 
+    slot.nap.wake_ns = 0;
     let dead_before = supervisor().terminated();
     // SAFETY: single-threaded scheduler state, reset before the slice as in
     // `run_advised_scheduler`; the slot's state goes onto the CPU for exactly this slice.
@@ -1569,6 +1595,7 @@ fn run_slice(
             *addr_of_mut!(PENDING_PRESENT) = None;
             *addr_of_mut!(PENDING_POLL) = false;
             *addr_of_mut!(PENDING_BRK) = None;
+            *addr_of_mut!(PENDING_SLEEP) = None;
             (*addr_of_mut!(SUPERVISOR)).reap(TaskId(slot.task))
         };
         slot.run.terminated = Some(reason.map_or("fault", |r| r.name()));
@@ -1623,6 +1650,13 @@ fn run_slice(
         #[cfg(not(feature = "interactive"))]
         let event = u64::MAX;
         slot.frame.regs[10] = event;
+    }
+    // A sleep is recorded on THIS program's slot; whoever gives the turns holds them back until the
+    // clock passes it (ADR-287).
+    // SAFETY: single-threaded; the program is off the CPU.
+    if let Some(ns) = unsafe { (*addr_of_mut!(PENDING_SLEEP)).take() } {
+        slot.nap.sleep(now_ns(), ns);
+        slot.frame.regs[10] = 0;
     }
     // Growth is mapped into THIS program's space, zeroed, above what it holds (ADR-230).
     // SAFETY: single-threaded; the program is off the CPU.
@@ -1745,6 +1779,7 @@ fn run_programs(
         *addr_of_mut!(PENDING_PRESENT) = None;
         *addr_of_mut!(PENDING_POLL) = false;
         *addr_of_mut!(PENDING_BRK) = None;
+        *addr_of_mut!(PENDING_SLEEP) = None;
     }
     // Preemptible (ADR-203): the S-timer is the only source enabled while the program runs, so a
     // slice the program never yields ends at the deadline; a fresh one, so none is already pending.
@@ -1753,16 +1788,30 @@ fn run_programs(
     // The budget is timer slices; a syscall returns here without spending one, so a separate cap
     // bounds a program that does nothing but trap (ADR-204).
     let mut dispatched = 0u32;
-    while let Some(id) = policy.schedule_next() {
+    // A sleeper is out of the scheduler until it is due, and costs no dispatch and no budget
+    // meanwhile (ADR-287).
+    while let Some(id) = kernel_core::jobs::next_awake(
+        &mut policy,
+        &mut slots,
+        |s| &mut s.nap,
+        now_ns,
+        wait_for_sleeper,
+    ) {
         dispatched += 1;
         let slot = &mut slots[id.0 as usize];
         slot.run.ended_at = dispatched;
         let ended = run_slice(slot, root_main, services);
-        let spent = slot.run.preempted >= budget || slot.run.slices >= PROGRAM_DISPATCHES;
+        let spent = slot.run.preempted >= budget
+            || slot.run.slices >= PROGRAM_DISPATCHES
+            || slot.nap.over_run_budget();
         // Ended, or its budget spent (abandoned): the others keep their turns either way.
         if let Some(outcome) = ended.or(spent.then_some(Outcome::Evicted)) {
+            // Nothing is waited for on a program that is over.
+            slot.nap.wake_ns = 0;
             policy.finish(id);
             resident::observe_outcome(JobId(2), UserId(0), outcome);
+        } else if slot.nap.wake_ns != 0 {
+            policy.suspend(id);
         }
     }
     stie_disable();
@@ -1854,6 +1903,11 @@ pub fn tick_jobs_live(
     services: &mut dyn kernel_core::progout::ProgramServices,
     ended: &mut dyn FnMut(u32, &kernel_core::jobs::JobName, &kernel_core::shell::ProgramRun),
 ) {
+    // With every program asleep there is no turn to set the machine up for (ADR-287).
+    if jobs_asleep() {
+        reclaim_jobs(ended);
+        return;
+    }
     fenced(|| tick_jobs(services, ended, true))
 }
 
@@ -1873,8 +1927,10 @@ fn tick_jobs(
     let jobs = unsafe { &mut *addr_of_mut!(JOBS) };
     timer_arm();
     stie_enable();
-    let done = jobs.next_turn().and_then(|job| {
-        run_slice(&mut job.slot, root_main, services).map(|outcome| (job.id, outcome))
+    let done = jobs.next_turn(now_ns()).and_then(|job| {
+        let outcome = run_slice(&mut job.slot, root_main, services);
+        job.wake_ns = job.slot.nap.wake_ns;
+        outcome.map(|outcome| (job.id, outcome))
     });
     stie_disable();
     if !live {
@@ -1895,6 +1951,12 @@ fn tick_jobs(
         ended(id, &job.name, &run);
     }
     reclaim_jobs(ended);
+}
+
+/// Whether every background program is asleep (ADR-287).
+pub fn jobs_asleep() -> bool {
+    // SAFETY: a read of the table on the console's own thread, which is the only one that writes it.
+    unsafe { (*addr_of!(JOBS)).earliest_wake(now_ns()).is_some() }
 }
 
 /// Under memory pressure, take background programs' frames back in the eviction forest's order
@@ -3341,6 +3403,60 @@ pub fn selftest() -> Result<u32, (u32, &'static str)> {
         check!(
             frames::free_count() == frames0 && crate::heap::live_bytes() == heap0,
             "jobs: background programs give back every frame and heap byte"
+        );
+        // Sleep (ADR-287). Time is only ever asserted from below: a loaded host makes it longer. The
+        // one call that sleeps is counted apart from any slice a tick ended first.
+        let (frames0, heap0) = (frames::free_count(), crate::heap::live_bytes());
+        let probe = |case: &[u8]| {
+            judge(USERLAND_PROBE, t).ok().and_then(|p| {
+                run_program(
+                    &p,
+                    case,
+                    &mut kernel_core::progout::NoServices,
+                    false,
+                    PROGRAM_SLICES,
+                )
+            })
+        };
+        check!(
+            probe(b"nap").is_some_and(|r| r.exited
+                && r.status == 1
+                && r.preempted == 0),
+            "sleep: a program that sleeps is given its turn again only once the clock has passed its deadline"
+        );
+        check!(
+            probe(b"sleepever").is_some_and(|r| !r.exited
+                && r.terminated.is_none()
+                && r.slices - r.preempted == 1),
+            "sleep: a sleep longer than a run waits for abandons the program at once"
+        );
+        let (nap_job, ever_job) = match judge(USERLAND_PROBE, t) {
+            Ok(p) => (
+                start_program_live("nap", &p, b"nap"),
+                start_program_live("ever", &p, b"sleepever"),
+            ),
+            Err(_) => (Err("judge"), Err("judge")),
+        };
+        let mut ended: Option<(u32, kernel_core::shell::ProgramRun)> = None;
+        let give_up = now_ns() + BOOT_SLEEP_WAIT_NS;
+        while ended.is_none() && now_ns() < give_up {
+            tick_jobs(
+                &mut kernel_core::progout::NoServices,
+                &mut |id, _, run| ended = Some((id, run.clone())),
+                false,
+            );
+        }
+        let asleep = jobs_asleep();
+        let killed = ever_job.ok().and_then(kill_job_live);
+        let woke = ended.is_some_and(|(id, r)| Ok(id) == nap_job && r.exited && r.status == 1);
+        check!(
+            woke
+                && asleep
+                && killed.is_some_and(|(_, r)| !r.exited && r.slices - r.preempted == 1)
+                && !jobs_live()
+                && frames::free_count() == frames0
+                && crate::heap::live_bytes() == heap0,
+            "sleep: a background sleeper wakes and ends, one asleep for an hour gets no turn, is killed, and everything is given back"
         );
         if STORMS {
             let (held, frames0, heap0) = (

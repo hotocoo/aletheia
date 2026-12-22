@@ -10,6 +10,7 @@ pub const SYS_PRESENT: u64 = 13;
 pub const SYS_POLL_INPUT: u64 = 14;
 pub const SYS_CLOCK: u64 = 15;
 pub const SYS_BRK: u64 = 16;
+pub const SYS_SLEEP: u64 = 17;
 
 #[cfg(target_arch = "aarch64")]
 unsafe fn syscall2(num: u64, a0: u64, a1: u64) -> u64 {
@@ -181,6 +182,12 @@ pub fn poll_input() -> Result<Option<Input>, ()> {
 pub fn clock_ns() -> u64 {
     // SAFETY: the call takes no pointers.
     unsafe { syscall2(SYS_CLOCK, 0, 0) }
+}
+
+/// Give up the processor for at least `ns` nanoseconds (ADR-287).
+pub fn sleep_ns(ns: u64) {
+    // SAFETY: the call takes no pointers.
+    unsafe { syscall2(SYS_SLEEP, ns, 0) };
 }
 
 /// Grow writable memory to `top` (ADR-230), in zeroed pages above what the program holds; `0` asks

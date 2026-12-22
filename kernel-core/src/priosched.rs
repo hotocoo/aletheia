@@ -445,6 +445,25 @@ impl PriorityScheduler {
         Some(winner)
     }
 
+    /// Take a task out of the running without retiring it (ADR-287): a sleeper is not dispatched,
+    /// and so cannot displace anyone, until [`Self::resume`].
+    pub fn suspend(&mut self, id: TaskId) {
+        self.ready_dequeue(id);
+        self.state.insert(id, TaskState::Blocked);
+        if self.current == Some(id) {
+            self.current = None;
+        }
+    }
+
+    /// Put a suspended task back in the ready pool; no effect on any other.
+    pub fn resume(&mut self, id: TaskId) {
+        if self.state.get(&id) == Some(&TaskState::Blocked) {
+            self.state.insert(id, TaskState::Ready);
+            let prio = self.effective_priority(id);
+            self.ready_enqueue(id, prio);
+        }
+    }
+
     /// Retire a task; it leaves the rotation and any endpoints it held are released to no one (a real
     /// supervisor would reclaim them — that is REQ-REL-001).
     pub fn finish(&mut self, id: TaskId) {

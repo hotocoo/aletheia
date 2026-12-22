@@ -1099,6 +1099,12 @@ pub trait ShellHost {
         _ended: &mut dyn FnMut(u32, &crate::jobs::JobName, &ProgramRun),
     ) {
     }
+    /// Whether every background program sleeps and an interrupt already set up will end
+    /// [`Self::idle`] soon after the first is due (ADR-287). `false`, the default, keeps the console
+    /// asking for turns, which is safe on any target.
+    fn jobs_resting(&self) -> bool {
+        false
+    }
     /// Every background program still running, in place order (ADR-213).
     fn jobs(&self, _each: &mut dyn FnMut(&crate::jobs::JobFacts)) {}
     /// End background job `id` now (ADR-213): its name and report, or `None` if there is none.
@@ -4751,7 +4757,11 @@ pub fn run_loop_serviced<H: ShellHost, D: BlockDevice>(
                 if ended {
                     session.prompt(out);
                 }
-                continue;
+                // A turn was asked for even when every program sleeps, so memory reclaim is still
+                // asked for; then the console may halt (ADR-287).
+                if !host.jobs_resting() {
+                    continue;
+                }
             }
             // Nothing typed. Wait for an interrupt rather than asking again immediately; see
             // `ShellHost::idle`, which does nothing at all unless a target has said it is safe.

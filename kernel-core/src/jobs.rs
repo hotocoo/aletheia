@@ -22,12 +22,74 @@ use crate::frameown::Owner;
 use crate::mlrisk::Verdict;
 use crate::mlrisk_contract::N_FEATURES;
 use crate::mlsched::MemoryMeter;
-use crate::priosched::Priority;
+use crate::priosched::{Priority, PriorityScheduler};
 use crate::reclaim::{Candidate, ReclaimOps, ReclaimOutcome, ReclaimRefusal, Reclaimer};
 use crate::sched::TaskId;
+use crate::syscall::MAX_SLEEP_NS;
 
 /// Most programs left running at once.
 pub const MAX_JOBS: usize = 4;
+
+/// The most one program may sleep, all told, in a blocking `run` or `together` (ADR-287): the
+/// console waits for it, so a request that would pass this abandons the program instead.
+pub const RUN_SLEEP_BUDGET_NS: u64 = 60_000_000_000;
+
+/// One program's sleep (ADR-287), kept in the target's slot.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Nap {
+    /// The clock reading it wants its next turn at; 0 while it is not asking for one.
+    pub wake_ns: u64,
+    slept_ns: u64,
+}
+
+impl Nap {
+    /// Ask to sleep `ns` from `now_ns`, cut to [`MAX_SLEEP_NS`].
+    pub fn sleep(&mut self, now_ns: u64, ns: u64) {
+        let ns = ns.min(MAX_SLEEP_NS);
+        self.slept_ns = self.slept_ns.saturating_add(ns);
+        self.wake_ns = now_ns.saturating_add(ns);
+    }
+
+    /// Whether it has asked for more sleep than a blocking run allows.
+    pub fn over_run_budget(&self) -> bool {
+        self.slept_ns > RUN_SLEEP_BUDGET_NS
+    }
+}
+
+/// The next program of a blocking run (ADR-287): every sleeper that is due goes back to `policy`
+/// (program `i` is `TaskId(i)`), and while all that remain sleep, `wait` is called. `wait` must
+/// return for the clock to be read again; `None` when nothing is left.
+pub fn next_awake<S>(
+    policy: &mut PriorityScheduler,
+    slots: &mut [S],
+    nap: impl Fn(&mut S) -> &mut Nap,
+    now_ns: impl Fn() -> u64,
+    mut wait: impl FnMut(),
+) -> Option<TaskId> {
+    loop {
+        let now = now_ns();
+        let mut sleeping = false;
+        for (i, slot) in slots.iter_mut().enumerate() {
+            let nap = nap(slot);
+            if nap.wake_ns == 0 {
+                continue;
+            }
+            if nap.wake_ns <= now {
+                nap.wake_ns = 0;
+                policy.resume(TaskId(i as u64));
+            } else {
+                sleeping = true;
+            }
+        }
+        if let Some(id) = policy.schedule_next() {
+            return Some(id);
+        }
+        if !sleeping {
+            return None;
+        }
+        wait();
+    }
+}
 
 /// A job's name, kept by value so a job outlives the line that started it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,6 +127,8 @@ pub struct Job<S> {
     pub admission: Admission,
     /// Its share of turns relative to the others (ADR-239), `1..=MAX_WEIGHT`.
     pub weight: u32,
+    /// It gets no turn before the clock reads this (ADR-287); 0 when it is not sleeping.
+    pub wake_ns: u64,
     /// Virtual time it has used: the lowest runs next.
     pass: u64,
 }
@@ -147,7 +211,12 @@ impl<S> Jobs<S> {
             return Err(slot);
         };
         // A newcomer starts at the lowest pass already running (the present), never at zero.
-        let pass = self.iter().map(|j| j.pass).min().unwrap_or(self.now);
+        // A sleeper's pass is behind the present, so it is not taken below it.
+        let pass = self
+            .iter()
+            .map(|j| j.pass.max(self.now))
+            .min()
+            .unwrap_or(self.now);
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1).max(1);
         self.jobs[free] = Some(Job {
@@ -156,21 +225,34 @@ impl<S> Jobs<S> {
             slot,
             admission,
             weight: DEFAULT_WEIGHT,
+            wake_ns: 0,
             pass,
         });
         Ok(id)
     }
 
-    /// The job whose turn it is: the lowest pass, then the advisor's tie order, then the lowest id.
-    pub fn next_turn(&mut self) -> Option<&mut Job<S>> {
+    /// The job whose turn it is at `now_ns`: of those not sleeping, the lowest pass, then the
+    /// advisor's tie order, then the lowest id. A pass counts as no less than the present, so time
+    /// slept is not saved up as turns (ADR-287).
+    pub fn next_turn(&mut self, now_ns: u64) -> Option<&mut Job<S>> {
+        let now = self.now;
         let job = self
             .jobs
             .iter_mut()
             .flatten()
-            .min_by_key(|j| (j.pass, j.admission.tie(), j.id))?;
-        self.now = job.pass;
-        job.pass += STRIDE / u64::from(job.weight);
+            .filter(|j| j.wake_ns <= now_ns)
+            .min_by_key(|j| (j.pass.max(now), j.admission.tie(), j.id))?;
+        self.now = job.pass.max(now);
+        job.pass = self.now + STRIDE / u64::from(job.weight);
+        job.wake_ns = 0;
         Some(job)
+    }
+
+    /// When the first job wakes, if every job is asleep at `now_ns`; `None` when one can run now
+    /// or there is none (ADR-287).
+    pub fn earliest_wake(&self, now_ns: u64) -> Option<u64> {
+        let first = self.iter().map(|j| j.wake_ns).min()?;
+        (first > now_ns).then_some(first)
     }
 
     /// Set a job's weight (ADR-239); the weight it had, or `None` for no such job. A weight outside
@@ -280,10 +362,10 @@ mod tests {
         let b = t.add("b", 20, Admission::NONE).unwrap();
         let c = t.add("c", 30, Admission::NONE).unwrap();
         assert_eq!((a, b, c), (1, 2, 3));
-        let turns: Vec<u32> = (0..6).map(|_| t.next_turn().unwrap().id).collect();
+        let turns: Vec<u32> = (0..6).map(|_| t.next_turn(0).unwrap().id).collect();
         assert_eq!(turns, [1, 2, 3, 1, 2, 3]);
         assert_eq!(t.take(b).map(|j| j.slot), Some(20));
-        let turns: Vec<u32> = (0..4).map(|_| t.next_turn().unwrap().id).collect();
+        let turns: Vec<u32> = (0..4).map(|_| t.next_turn(0).unwrap().id).collect();
         assert_eq!(turns, [1, 3, 1, 3]);
         assert!(t.take(b).is_none());
     }
@@ -299,7 +381,7 @@ mod tests {
         t.set_weight(c, 4).unwrap();
         let mut n = [0u32; 4];
         for _ in 0..700 {
-            n[t.next_turn().unwrap().id as usize] += 1;
+            n[t.next_turn(0).unwrap().id as usize] += 1;
         }
         assert_eq!(&n[1..], [100, 200, 400]);
         assert_eq!(t.set_weight(a, 0), Err(Some(1)));
@@ -312,7 +394,7 @@ mod tests {
         let mut t: Jobs<u8> = Jobs::new();
         let old = t.add("old", 0, Admission::NONE).unwrap();
         for _ in 0..50 {
-            t.next_turn();
+            t.next_turn(0);
         }
         let elevated = Admission {
             verdict: Some(Verdict::Elevated),
@@ -326,8 +408,80 @@ mod tests {
         let l = t.add("l", 0, low).unwrap();
         // The newcomers start where the old job is now, not at zero: they do not get 50 turns in
         // a row. Among the three equal passes the Low verdict goes first, Elevated last.
-        let turns: Vec<u32> = (0..6).map(|_| t.next_turn().unwrap().id).collect();
+        let turns: Vec<u32> = (0..6).map(|_| t.next_turn(0).unwrap().id).collect();
         assert_eq!(turns, [l, old, e, l, old, e]);
+    }
+
+    #[test]
+    fn a_sleeper_gets_no_turn_before_its_time_and_saves_none_up() {
+        let mut t: Jobs<u8> = Jobs::new();
+        let a = t.add("a", 0, Admission::NONE).unwrap();
+        let b = t.add("b", 0, Admission::NONE).unwrap();
+        t.next_turn(0).unwrap().wake_ns = 100;
+        assert_eq!(t.earliest_wake(0), None);
+        for _ in 0..50 {
+            assert_eq!(t.next_turn(99).unwrap().id, b);
+        }
+        // A newcomer starts at the present, not at the sleeper's old pass.
+        let c = t.add("c", 0, Admission::NONE).unwrap();
+        // Awake again, `a` is at the present: one turn ahead at most, not 50 in a row.
+        let turns: Vec<u32> = (0..6).map(|_| t.next_turn(100).unwrap().id).collect();
+        assert_eq!(turns, [a, c, a, b, c, a]);
+        t.take(b);
+        t.take(c);
+        t.next_turn(100).unwrap().wake_ns = 300;
+        assert!(t.next_turn(299).is_none());
+        assert_eq!(t.earliest_wake(299), Some(300));
+        assert_eq!(t.earliest_wake(300), None);
+        t.take(a);
+        assert_eq!(t.earliest_wake(0), None);
+    }
+
+    #[test]
+    fn a_nap_is_cut_to_the_maximum_and_counted_against_a_run() {
+        let mut n = Nap::default();
+        n.sleep(u64::MAX - 5, 10);
+        assert_eq!(n.wake_ns, u64::MAX);
+        n.sleep(7, RUN_SLEEP_BUDGET_NS - 10);
+        assert!(!n.over_run_budget());
+        n.sleep(7, 1);
+        assert!(n.over_run_budget());
+        n.sleep(7, u64::MAX);
+        assert_eq!(n.wake_ns, 7 + MAX_SLEEP_NS);
+    }
+
+    #[test]
+    fn a_blocking_run_waits_only_when_every_program_sleeps() {
+        use core::cell::Cell;
+        let mut policy = PriorityScheduler::default();
+        let mut naps = [Nap::default(); 2];
+        policy.admit(TaskId(0), Priority(5));
+        policy.admit(TaskId(1), Priority(5));
+        let clock = Cell::new(1);
+        let mut waits = 0;
+        let mut next = |p: &mut PriorityScheduler, naps: &mut [Nap; 2]| {
+            next_awake(
+                p,
+                naps,
+                |n| n,
+                || clock.get(),
+                || {
+                    waits += 1;
+                    clock.set(clock.get() + 1);
+                },
+            )
+        };
+        assert_eq!(next(&mut policy, &mut naps), Some(TaskId(0)));
+        naps[0].sleep(1, 10);
+        policy.suspend(TaskId(0));
+        assert_eq!(next(&mut policy, &mut naps), Some(TaskId(1)));
+        assert_eq!(next(&mut policy, &mut naps), Some(TaskId(1)));
+        policy.finish(TaskId(1));
+        assert_eq!(next(&mut policy, &mut naps), Some(TaskId(0)));
+        assert_eq!(clock.get(), 11);
+        policy.finish(TaskId(0));
+        assert_eq!(next(&mut policy, &mut naps), None);
+        assert_eq!(waits, 10);
     }
 
     #[test]
@@ -344,7 +498,7 @@ mod tests {
             t.take(id);
         }
         assert!(t.is_empty());
-        assert!(t.next_turn().is_none());
+        assert!(t.next_turn(0).is_none());
     }
 
     fn meter(free: u64) -> MemoryMeter {
