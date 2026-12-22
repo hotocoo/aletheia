@@ -372,6 +372,67 @@ pub fn dropped() -> u64 {
     n
 }
 
+/// Watch for the operator's Ctrl-C while a blocking run is on (ADR-293).
+///
+/// SAFETY for all three: the caller is the console's thread with interrupts masked, so the handler
+/// cannot reach the ring meanwhile.
+pub fn watch_interrupt(on: bool) {
+    // SAFETY: as above.
+    unsafe { (*core::ptr::addr_of_mut!(RING)).watch(on) };
+}
+
+/// Whether the operator typed Ctrl-C since the run began. The device is read here, since its
+/// interrupt may still be pending; a USB keyboard is polled.
+pub fn interrupt_typed() -> bool {
+    drain_uart();
+    #[cfg(feature = "interactive")]
+    while let Some(b) = crate::usbkbd::getc() {
+        type_byte(b);
+    }
+    // SAFETY: as `watch_interrupt`.
+    unsafe { (*core::ptr::addr_of_mut!(RING)).take_interrupt() }
+}
+
+/// One byte as if the device had offered it, and the next one kept: the boot suite's console.
+pub fn type_byte(byte: u8) {
+    // SAFETY: as `watch_interrupt`.
+    unsafe { (*core::ptr::addr_of_mut!(RING)).push(byte) };
+}
+
+pub fn take_typed() -> Option<u8> {
+    // SAFETY: as `watch_interrupt`.
+    unsafe { (*core::ptr::addr_of_mut!(RING)).pop() }
+}
+
+/// Move everything the UART holds into the ring. IRQs are masked at every call.
+fn drain_uart() {
+    // Acknowledge BEFORE draining, not after. Clearing afterwards loses a byte that lands during the
+    // drain: its RX condition would be cleared while the byte still sits in the FIFO, so no further
+    // interrupt is raised for it and the console goes deaf until the operator types again — which
+    // is exactly how this first appeared, as a session that answered six commands and then ignored
+    // the seventh. Clearing first means a byte arriving mid-drain re-asserts and fires again.
+    uart::rx_clear_pending();
+    // Drain the whole receive FIFO: the UART raises one interrupt for a burst, so stopping after one
+    // byte would leave the rest sitting there until the next keystroke pushed them out.
+    while let Some(b) = uart::rx_take() {
+        // SAFETY: every caller runs with IRQs masked, so there is one producer and no other
+        // reference to RING exists here.
+        unsafe {
+            (*core::ptr::addr_of_mut!(RING)).push(b);
+        }
+    }
+}
+
+/// The console's interrupt taken while a program was on the processor: drained, so its level line
+/// drops, and not charged to the program's slice. `false` for any other source.
+pub fn on_user_irq(intid: u32) -> bool {
+    if intid != UART_INTID {
+        return false;
+    }
+    drain_uart();
+    true
+}
+
 /// The EL1 IRQ handler, called from vector 0x280 (`el1_irq_entry` in vectors.s).
 ///
 /// Fatal by default. The vector it replaces was a catch-all that exited 102, and that safety net is
@@ -429,20 +490,6 @@ pub extern "C" fn el1_irq() {
         kprintln!("[irq] FATAL: unexpected EL1 interrupt, INTID {}", intid);
         crate::semihosting::exit(102);
     }
-    // Acknowledge BEFORE draining, not after. Clearing afterwards loses a byte that lands during the
-    // drain: its RX condition would be cleared while the byte still sits in the FIFO, so no further
-    // interrupt is raised for it and the console goes deaf until the operator types again — which
-    // is exactly how this first appeared, as a session that answered six commands and then ignored
-    // the seventh. Clearing first means a byte arriving mid-drain re-asserts and fires again.
-    uart::rx_clear_pending();
-    // Drain the whole receive FIFO: the UART raises one interrupt for a burst, so stopping after one
-    // byte would leave the rest sitting there until the next keystroke pushed them out.
-    while let Some(b) = uart::rx_take() {
-        // SAFETY: the handler is the only producer and cannot be re-entered (IRQs stay masked until
-        // `eret`), so no other reference to RING exists here.
-        unsafe {
-            (*core::ptr::addr_of_mut!(RING)).push(b);
-        }
-    }
+    drain_uart();
     gicc_w32(GICC_EOIR, iar);
 }

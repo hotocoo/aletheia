@@ -24,7 +24,7 @@ use crate::mlrisk_contract::N_FEATURES;
 use crate::mlsched::MemoryMeter;
 use crate::priosched::{Priority, PriorityScheduler};
 use crate::reclaim::{Candidate, ReclaimOps, ReclaimOutcome, ReclaimRefusal, Reclaimer};
-use crate::sched::TaskId;
+use crate::sched::{TaskId, TaskState};
 use crate::syscall::MAX_SLEEP_NS;
 
 /// Most programs left running at once.
@@ -33,6 +33,19 @@ pub const MAX_JOBS: usize = 4;
 /// The most one program may sleep, all told, in a blocking `run` or `together` (ADR-287): the
 /// console waits for it, so a request that would pass this abandons the program instead.
 pub const RUN_SLEEP_BUDGET_NS: u64 = 60_000_000_000;
+
+/// How a program of a blocking run the operator ended with Ctrl-C is reported (ADR-293).
+pub const INTERRUPTED: &str = "interrupted by the operator";
+
+/// Give `end` every program of a blocking run that `policy` has not finished (program `i` is
+/// `TaskId(i)`), asleep ones included.
+pub fn end_unfinished<S>(policy: &PriorityScheduler, slots: &mut [S], mut end: impl FnMut(&mut S)) {
+    for (i, slot) in slots.iter_mut().enumerate() {
+        if policy.state(TaskId(i as u64)) != Some(TaskState::Finished) {
+            end(slot);
+        }
+    }
+}
 
 /// One program's sleep (ADR-287), kept in the target's slot.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -58,15 +71,20 @@ impl Nap {
 
 /// The next program of a blocking run (ADR-287): every sleeper that is due goes back to `policy`
 /// (program `i` is `TaskId(i)`), and while all that remain sleep, `wait` is called. `wait` must
-/// return for the clock to be read again; `None` when nothing is left.
+/// return for the clock to be read again. `stop` is asked before every turn and every wait
+/// (ADR-293). `None` when nothing is left, or `stop` said so.
 pub fn next_awake<S>(
     policy: &mut PriorityScheduler,
     slots: &mut [S],
     nap: impl Fn(&mut S) -> &mut Nap,
     now_ns: impl Fn() -> u64,
     mut wait: impl FnMut(),
+    mut stop: impl FnMut() -> bool,
 ) -> Option<TaskId> {
     loop {
+        if stop() {
+            return None;
+        }
         let now = now_ns();
         let mut sleeping = false;
         for (i, slot) in slots.iter_mut().enumerate() {
@@ -476,6 +494,7 @@ mod tests {
                     waits += 1;
                     clock.set(clock.get() + 1);
                 },
+                || false,
             )
         };
         assert_eq!(next(&mut policy, &mut naps), Some(TaskId(0)));
@@ -489,6 +508,33 @@ mod tests {
         policy.finish(TaskId(0));
         assert_eq!(next(&mut policy, &mut naps), None);
         assert_eq!(waits, 10);
+    }
+
+    #[test]
+    fn a_stopped_run_stops_while_asleep_and_names_only_the_unfinished() {
+        let mut policy = PriorityScheduler::default();
+        let mut slots = [(Nap::default(), 0u32); 3];
+        for i in 0..3 {
+            policy.admit(TaskId(i), Priority(5));
+        }
+        policy.finish(TaskId(0));
+        slots[1].0.sleep(1, 10);
+        policy.suspend(TaskId(1));
+        policy.suspend(TaskId(2));
+        slots[2].0.sleep(1, 10);
+        // Everything sleeps and the clock never moves: only `stop` ends the wait.
+        let waits = core::cell::Cell::new(0);
+        let got = next_awake(
+            &mut policy,
+            &mut slots,
+            |s| &mut s.0,
+            || 1,
+            || waits.set(waits.get() + 1),
+            || waits.get() == 3,
+        );
+        assert_eq!((got, waits.get()), (None, 3));
+        end_unfinished(&policy, &mut slots, |s| s.1 += 1);
+        assert_eq!([slots[0].1, slots[1].1, slots[2].1], [0, 1, 1]);
     }
 
     #[test]

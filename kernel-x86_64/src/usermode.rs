@@ -2496,12 +2496,19 @@ fn run_programs(
     let mut dispatched = 0u32;
     // A sleeper is out of the scheduler until it is due, and costs no dispatch and no budget
     // meanwhile (ADR-287).
+    // The operator's Ctrl-C ends the whole run (ADR-293).
+    let mut stopped = false;
+    crate::conirq::watch_interrupt(true);
     while let Some(id) = kernel_core::jobs::next_awake(
         &mut policy,
         &mut slots,
         |s| &mut s.nap,
         now_ns,
         wait_for_sleeper,
+        || {
+            stopped |= crate::conirq::interrupt_typed();
+            stopped
+        },
     ) {
         dispatched += 1;
         let slot = &mut slots[id.0 as usize];
@@ -2519,6 +2526,13 @@ fn run_programs(
         } else if slot.nap.wake_ns != 0 {
             policy.suspend(id);
         }
+    }
+    crate::conirq::watch_interrupt(false);
+    if stopped {
+        kernel_core::jobs::end_unfinished(&policy, &mut slots, |slot| {
+            slot.run.terminated = Some(kernel_core::jobs::INTERRUPTED);
+            resident::observe_outcome(JobId(2), UserId(0), Outcome::Evicted);
+        });
     }
     Some(slots.into_iter().map(Slot::finish).collect())
 }
@@ -4168,6 +4182,45 @@ pub fn selftest() -> Result<u32, (u32, &'static str)> {
             frames::free_count() == frames0 && crate::heap::live_bytes() == heap0,
             "jobs: background programs give back every frame and heap byte"
         );
+        // Ctrl-C (ADR-293): typed while a run is on - here as the program's read is served, with
+        // a byte either side - it ends every program still running and keeps the other bytes.
+        {
+            use kernel_core::fs::FsError;
+            struct Typing;
+            impl kernel_core::progout::ProgramServices for Typing {
+                fn read_object(&mut self, _: &str, _: &mut [u8]) -> Result<usize, FsError> {
+                    for b in [b'a', kernel_core::shell::CTRL_C, b'b'] {
+                        crate::conirq::type_byte(b);
+                    }
+                    Ok(0)
+                }
+            }
+            let (frames0, heap0) = (frames::free_count(), crate::heap::live_bytes());
+            let ran = match (judge(USERLAND_PROBE, t), judge(&spin, t)) {
+                (Ok(p), Ok(s)) => {
+                    run_programs(&[(&p, b"loop16"), (&s, b"")], &mut Typing, PROGRAM_SLICES)
+                }
+                _ => None,
+            };
+            let kept = [
+                crate::conirq::take_typed(),
+                crate::conirq::take_typed(),
+                crate::conirq::take_typed(),
+            ];
+            check!(
+                ran.as_deref().is_some_and(|r| r.len() == 2
+                    && r.iter().all(|r| !r.exited
+                        && r.terminated == Some(kernel_core::jobs::INTERRUPTED))
+                    && r[1].preempted < PROGRAM_SLICES)
+                    && kept == [Some(b'a'), Some(b'b'), None],
+                "interrupt: Ctrl-C ends every program of a blocking run by name and keeps what else was typed"
+            );
+            drop(ran);
+            check!(
+                frames::free_count() == frames0 && crate::heap::live_bytes() == heap0,
+                "interrupt: an interrupted run gives back every frame and heap byte"
+            );
+        }
         // Sleep (ADR-287). Time is only ever asserted from below: a loaded host makes it longer. The
         // one call that sleeps is counted apart from any slice a tick ended first.
         let (frames0, heap0) = (frames::free_count(), crate::heap::live_bytes());

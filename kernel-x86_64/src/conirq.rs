@@ -188,3 +188,37 @@ pub fn on_serial_irq() {
         }
     }
 }
+
+/// Watch for the operator's Ctrl-C while a blocking run is on (ADR-293).
+///
+/// SAFETY for all three: the caller is the console's thread with interrupts masked, so the handler
+/// cannot reach the ring meanwhile.
+pub fn watch_interrupt(on: bool) {
+    // SAFETY: as above.
+    unsafe { (*core::ptr::addr_of_mut!(RING)).watch(on) };
+}
+
+/// Whether the operator typed Ctrl-C since the run began. COM1 is read here too; the PS/2
+/// keyboard arrives by IRQ1 while a program or the halt has interrupts on.
+pub fn interrupt_typed() -> bool {
+    while let Some(b) = serial::getc() {
+        type_byte(b);
+    }
+    #[cfg(feature = "interactive")]
+    while let Some(b) = crate::usbkbd::getc() {
+        type_byte(b);
+    }
+    // SAFETY: as `watch_interrupt`.
+    unsafe { (*core::ptr::addr_of_mut!(RING)).take_interrupt() }
+}
+
+/// One byte as if the device had offered it, and the next one kept: the boot suite's console.
+pub fn type_byte(byte: u8) {
+    // SAFETY: as `watch_interrupt`.
+    unsafe { (*core::ptr::addr_of_mut!(RING)).push(byte) };
+}
+
+pub fn take_typed() -> Option<u8> {
+    // SAFETY: as `watch_interrupt`.
+    unsafe { (*core::ptr::addr_of_mut!(RING)).pop() }
+}

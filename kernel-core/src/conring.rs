@@ -54,6 +54,10 @@ pub struct ConsoleRing {
     dropped: u64,
     /// A byte of the line now arriving was dropped: its terminator is delivered as Ctrl-C.
     damaged: bool,
+    /// A blocking run is on (ADR-293): a Ctrl-C the device offers is the run's, not the editor's.
+    watching: bool,
+    /// One arrived and has not been taken.
+    interrupted: bool,
 }
 
 impl Default for ConsoleRing {
@@ -71,6 +75,8 @@ impl ConsoleRing {
             len: 0,
             dropped: 0,
             damaged: false,
+            watching: false,
+            interrupted: false,
         }
     }
 
@@ -92,11 +98,28 @@ impl ConsoleRing {
         self.dropped
     }
 
+    /// Start or stop watching for the operator's interrupt (ADR-293). While watching, a Ctrl-C the
+    /// device offers is noted and not kept, even by a full ring; every other byte is treated as
+    /// always. Decided on the offered byte, so the cancel a damaged line turns into is not one.
+    pub fn watch(&mut self, on: bool) {
+        self.watching = on;
+        self.interrupted = false;
+    }
+
+    /// Whether a Ctrl-C arrived since the last call, while watching.
+    pub fn take_interrupt(&mut self) -> bool {
+        core::mem::take(&mut self.interrupted)
+    }
+
     /// Accept one byte from the device. Returns `false` when the ring was full and the byte was
     /// DROPPED — nothing already accepted is disturbed.
     ///
     /// Called from interrupt context, so it does no work that can fail, block, or allocate.
     pub fn push(&mut self, byte: u8) -> bool {
+        if self.watching && byte == crate::shell::CTRL_C {
+            self.interrupted = true;
+            return true;
+        }
         let terminator = is_terminator(byte);
         // A data byte may not take the slot kept for the terminator.
         let room = if terminator {
@@ -366,4 +389,43 @@ pub fn ring_suite<F: FnMut(u32, bool, &str)>(logger: &mut F) -> Result<u32, (u32
     );
 
     Ok(n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_watched_interrupt_is_taken_and_every_other_byte_is_kept() {
+        let ctrl_c = crate::shell::CTRL_C;
+        let mut r = ConsoleRing::new();
+        // Not watching: it is the editor's, in order.
+        r.push(ctrl_c);
+        assert!(!r.take_interrupt());
+        assert_eq!(r.pop(), Some(ctrl_c));
+        r.watch(true);
+        for b in [b'a', ctrl_c, b'b'] {
+            assert!(r.push(b));
+        }
+        assert!(r.take_interrupt());
+        assert!(!r.take_interrupt());
+        assert_eq!((r.pop(), r.pop(), r.pop()), (Some(b'a'), Some(b'b'), None));
+        // A line that lost bytes still ends in a cancel, which is not an interrupt.
+        for _ in 0..DATA_CAPACITY + 1 {
+            r.push(b'x');
+        }
+        r.push(b'\r');
+        assert!(!r.take_interrupt());
+        // A full ring still hears the operator.
+        r.push(ctrl_c);
+        assert!(r.take_interrupt());
+        let mut last = 0;
+        while let Some(b) = r.pop() {
+            last = b;
+        }
+        assert_eq!(last, ctrl_c, "the damaged line is still cancelled");
+        r.push(ctrl_c);
+        r.watch(false);
+        assert!(!r.take_interrupt(), "nothing is carried to the next run");
+    }
 }
