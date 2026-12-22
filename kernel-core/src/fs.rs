@@ -448,6 +448,19 @@ impl Filesystem {
         ))
     }
 
+    /// Whether a live entry other than `slot` claims data block `b` (bitmap-relative). A healthy
+    /// namespace never does; a damaged `start` or `len` can point one object at another's blocks,
+    /// and those are neither zeroed nor freed on its behalf (ADR-288). Saturating, so a nonsense
+    /// neighbour claims too much, which only leaks.
+    fn claimed_elsewhere(dir: &[u8; BLOCK_SIZE], slot: usize, b: usize) -> bool {
+        let block = FILE_DATA_START + b;
+        (1..=MAX_FILES).filter(|&s| s != slot).any(|s| {
+            Self::slot_extent(dir, s).is_some_and(|(start, len)| {
+                start <= block && block < start.saturating_add(len.div_ceil(BLOCK_SIZE))
+            })
+        })
+    }
+
     fn find_slot(dir: &[u8; BLOCK_SIZE], name: &str) -> Option<usize> {
         (1..=MAX_FILES).find(|&slot| Self::slot_is(dir, slot, name))
     }
@@ -580,8 +593,10 @@ impl Filesystem {
         // very blocks — an in-place update of the same size is then the common, cheap case.
         let mut bitmap = self.bitmap(dev)?;
         let old_first = old_start - FILE_DATA_START;
-        for i in 0..old_blocks {
-            Self::set_bit(&mut bitmap, old_first + i, false);
+        for b in old_first..old_first + old_blocks {
+            if !Self::claimed_elsewhere(&dir, slot, b) {
+                Self::set_bit(&mut bitmap, b, false);
+            }
         }
         let cap = Self::data_capacity(dev);
         let first = match Self::find_extent(&bitmap, cap, new_blocks) {
@@ -595,7 +610,7 @@ impl Filesystem {
         // Old blocks the new extent does NOT reuse are erased in this same transaction.
         for i in 0..old_blocks {
             let b = old_first + i;
-            if b < first || b >= first + new_blocks {
+            if (b < first || b >= first + new_blocks) && !Self::claimed_elsewhere(&dir, slot, b) {
                 updates.push((FILE_DATA_START + b, [0u8; BLOCK_SIZE]));
             }
         }
@@ -822,9 +837,11 @@ impl Filesystem {
         let Filesystem { journal, staging } = self;
         staging.clear();
         let updates = staging;
-        for i in 0..nblocks {
-            updates.push((e_start + i, [0u8; BLOCK_SIZE])); // erase on delete
-            Self::set_bit(&mut bitmap, first + i, false);
+        for b in first..first + nblocks {
+            if !Self::claimed_elsewhere(&dir, slot, b) {
+                updates.push((FILE_DATA_START + b, [0u8; BLOCK_SIZE])); // erase on delete
+                Self::set_bit(&mut bitmap, b, false);
+            }
         }
         let off = slot * SLOT;
         dir[off..off + SLOT].fill(0);

@@ -35,6 +35,8 @@ ask whether the directory and the block map still agreed.
   `fsck: K problem(s), ...`. It takes the filesystem and the device by shared reference, allocates
   nothing in the filesystem, and is authorised as inspection. It may name `.users` or `.owners`,
   never their contents.
+* **No block two entries claim is zeroed or freed.** `remove` and `replace` check the other
+  entries in the directory block already in hand, in the same one transaction.
 * **An extent is judged against the bitmap's range without overflow**, so a nonsense `start` or
   `len` is a refusal and not an arithmetic fault.
 
@@ -45,7 +47,8 @@ The checksum detects accident. It is not keyed: whoever can write the disk can r
 * Host: a flipped data byte is refused by `read` and by a short `read_into`, which leaves zeros;
   flips of the name, the length, the checksum and both flags are found; bitmap flips in each
   direction, an overlap and a repeated name are reported; an entry without a checksum reads, is
-  counted and gains one; `cat` and `cp` name the damaged object.
+  counted and gains one; with a `start` moved onto a neighbour or a `len` running into it,
+  `rm` and overwrite leave the neighbour intact and checked, and `fsck` reports only leaks; `cat` and `cp` name the damaged object.
 * Cost: a host release build reads a 248 KiB object, checksum included, at 1.08 ns per byte
   (400 reads, one run on a loaded machine), about 0.3 ms for the largest object. Emulated guests
   are slower per byte; their gate times were not compared with a build before this change.
@@ -61,9 +64,12 @@ The checksum detects accident. It is not keyed: whoever can write the disk can r
   `fsck` names both.
 
 * **No repair.** A damaged object stays until it is removed or overwritten.
-* **`rm` and `replace` still trust the entry's extent.** If it is the entry that is damaged, and
-  `start` or `len` still lies inside the data area, they zero whatever is there, possibly another
-  object's blocks. `fsck` shows the overlap first.
+* **A damaged extent can still cost blocks, not another object.** `remove` and `replace` leave
+  alone every block another live entry claims, so they neither zero nor free a neighbour. What the
+  damaged entry really owned stays marked used with no owner, or is left unerased, and `fsck`
+  reports it. A block no entry claims is trusted to the damaged one and zeroed. An entry whose
+  `len` is damaged beyond one transaction cannot be removed (`TooLarge`). `create` still allocates
+  by the bitmap alone, so a bitmap that calls an owned block free can still hand it out.
 * **The block cache answers for what it holds.** Rot on the medium under a cached block is seen
   only once the block is read from the device again.
 * **A damaged `.users` leaves the console locked**, as an unreadable one already did, and `fsck`

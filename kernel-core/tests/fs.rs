@@ -605,3 +605,38 @@ fn an_entry_without_a_checksum_is_unchecked_until_written() {
     fs.replace(&mut dev, "big", b"new").unwrap();
     assert_eq!(problems(&fs, &dev).0.unchecked, 0);
 }
+
+/// A damaged extent that reaches a neighbour costs the neighbour nothing on `rm` or overwrite.
+#[test]
+fn removing_or_overwriting_a_damaged_entry_spares_its_neighbour() {
+    let (dev, fs) = checked_pair();
+    let two = fs.stat(&dev, "two").unwrap();
+    // `big`'s start moved onto `two`'s block; then `big`'s length running into it.
+    for (field, value) in [(40, two.start as u64), (48, 3 * BLOCK_SIZE as u64)] {
+        for overwrite in [false, true] {
+            let (mut dev, mut fs) = checked_pair();
+            let mut dir = [0u8; BLOCK_SIZE];
+            dev.read_block(DIR_BLOCK, &mut dir).unwrap();
+            dir[SLOT_BYTES + field..][..8].copy_from_slice(&value.to_le_bytes());
+            if field == 40 {
+                // One block, so that only the neighbour's block is in reach.
+                dir[SLOT_BYTES + 48..][..8].copy_from_slice(&6u64.to_le_bytes());
+            }
+            dev.write_block(DIR_BLOCK, &dir).unwrap();
+            if overwrite {
+                fs.replace(&mut dev, "big", b"fresh").unwrap();
+                assert_eq!(fs.read(&dev, "big").as_deref(), Ok(&b"fresh"[..]));
+            } else {
+                fs.remove(&mut dev, "big").unwrap();
+                assert_eq!(fs.stat(&dev, "big"), Err(FsError::NotFound));
+            }
+            assert_eq!(fs.read(&dev, "two").as_deref(), Ok(&b"second"[..]));
+            let (sum, found) = problems(&fs, &dev);
+            assert_eq!(sum.unchecked, 0);
+            assert!(
+                found.iter().all(|p| matches!(p, Problem::Leaked { .. })),
+                "field {field}, overwrite {overwrite}: {found:?}"
+            );
+        }
+    }
+}
