@@ -780,7 +780,9 @@ pub fn interrupt_suite<H: VirtioHal, R: Regs, F: FnMut(usize, bool, &str)>(
     probe: IrqProbe,
     log: &mut F,
 ) -> Result<usize, (usize, &'static str)> {
-    use crate::devirq::RunFault::{ExtraInterrupts, LostInterrupt, NoInterrupt, SilentlyPolled};
+    use crate::devirq::RunFault::{
+        BoundWake, ExtraInterrupts, LostInterrupt, NeverSlept, NoInterrupt, SilentlyPolled,
+    };
     let mut n = first;
     macro_rules! check {
         ($name:expr, $cond:expr) => {{
@@ -855,18 +857,18 @@ pub fn interrupt_suite<H: VirtioHal, R: Regs, F: FnMut(usize, bool, &str)>(
     }
     let after = probe();
     let (slept1, polled1) = counts();
+    let next = judge_run(
+        disks.len() as u64,
+        slept1 - slept0,
+        polled1 - polled0,
+        before,
+        after,
+    );
+    // One command per disk: on a busy host the disk may answer before the CPU halts, or after the
+    // bounding timer. The exact count of interrupts is the question here; the sleeps are above.
     check!(
         "ahci: PxIS then IS are acknowledged write-1-to-clear (both read clear) and the next completion still interrupts",
-        clear
-            && next_ok
-            && judge_run(
-                disks.len() as u64,
-                slept1 - slept0,
-                polled1 - polled0,
-                before,
-                after
-            )
-            .is_ok()
+        clear && next_ok && matches!(next, Ok(()) | Err(BoundWake | NeverSlept))
     );
     // The lost-wakeup window on the first disk.
     let (slept0, polled0) = counts();

@@ -53,7 +53,7 @@ fail=0
 # with shell variables ("$ROOT/scripts/vm-e2e.sh", "$X86/scripts/smoke-test.sh") that no regex can
 # turn back into a repo-relative path. Basenames are unique across the tree; the check below fails
 # loudly if that ever stops being true, rather than silently resolving to the wrong script.
-INDEX="$(find "$ROOT" -name '*.sh' -not -path '*/target/*' -not -path '*/.git/*' \
+INDEX="$(find "$ROOT" -name '*.sh' -not -path '*/target/*' -not -path '*/.git/*' -not -path "$ROOT/.claude/*" \
   | sed -e "s#^$ROOT/##" | awk -F/ '{ print $NF "\t" $0 }' | sort -u)"
 dupes="$(printf '%s\n' "$INDEX" | cut -f1 | uniq -d)"
 if [ -n "$dupes" ]; then
