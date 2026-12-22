@@ -26,6 +26,10 @@ if [ -x "$HOME/.cargo/bin/cargo" ]; then export PATH="$HOME/.cargo/bin:$PATH"; f
 # the exact count so a silently truncated line cannot pass as a write.
 BODY="the OS you can sit in front of"
 WROTE="wrote 30 bytes to manifesto"
+# `kernel_core::jobs::RUNNING_NOTICE`: the console is watching for Ctrl-C.
+RUNNING_NOTICE="console: a blocking run is on"
+# The timer slices a blocking program gets (`PROGRAM_SLICES`).
+PROGRAM_SLICES=64
 
 # Drive one session: boot the machine, WAIT FOR ITS PROMPT, then type.
 #
@@ -80,6 +84,30 @@ drive_session() {
     # every command and then "never received" the last one).
     # `+N` is not typed: the operator waits N seconds, so a clock that stops while idle shows (ADR-200).
     if [[ "$line" =~ ^\+([0-9]+)$ ]]; then sleep "${BASH_REMATCH[1]}"; continue; fi
+    # `@COMMAND@TYPED` (ADR-293): start a blocking run, and type TYPED (with `\r`, `\x03`) only once
+    # the console says the run is on. It is not waited for by a fixed sleep: a run is short, so the
+    # notice is polled for often.
+    if [[ "$line" =~ ^@([^@]+)@(.*)$ ]]; then
+      local command="${BASH_REMATCH[1]}" typed="${BASH_REMATCH[2]}" before after tries=0
+      before="$(grep -ac "$RUNNING_NOTICE" "$log")"
+      after=$(( $(prompt_count "$log") + 2 ))
+      printf '%s\r' "$command" >&3
+      while [ "$(grep -ac "$RUNNING_NOTICE" "$log")" -le "$before" ]; do
+        kill -0 "$qpid" 2>/dev/null || break
+        sleep 0.02
+        tries=$((tries + 1))
+        [ "$tries" -ge 1500 ] && break
+      done
+      printf '%b' "$typed" >&3
+      tries=0
+      while [ "$(prompt_count "$log")" -lt "$after" ]; do
+        kill -0 "$qpid" 2>/dev/null || break
+        sleep 1
+        tries=$((tries + 1))
+        [ "$tries" -ge 30 ] && break
+      done
+      continue
+    fi
     local want cur spun=0
     want=$(( $(prompt_count "$log") + 1 ))
     printf '%s\r' "$line" >&3
@@ -192,6 +220,21 @@ check_session() {
       || { echo "  FAIL [$label/first] run trap was not contained twice"; bad=1; }
     [ "$(grep -Ec "run: hello exited with status 55 after [0-9]+ slice\(s\)" <<<"$log")" -ge 3 ] \
       || { echo "  FAIL [$label/first] hello did not run again after trap was contained"; bad=1; }
+    # Ctrl-C ends a blocking run (ADR-293): all four programs by name, and the line typed during
+    # the run, before the Ctrl-C, is kept and runs afterwards.
+    [ "$(grep -ac "run: spin TERMINATED (interrupted by the operator)" <<<"$log")" -eq 4 ] \
+      || { echo "  FAIL [$label/first] Ctrl-C did not end the blocking run by name"; bad=1; }
+    sed -n '/interrupted by the operator/,$p' <<<"$log" | grep -a "wrote 4 bytes to during" >/dev/null \
+      || { echo "  FAIL [$label/first] the line typed during the interrupted run did not execute"; bad=1; }
+    grep -aq "wrote 4 bytes to charged" <<<"$log" \
+      || { echo "  FAIL [$label/first] the line typed during run spin did not execute"; bad=1; }
+    # aarch64 takes the UART interrupt from the running program: that slice is not charged to its
+    # budget, so more slices are reported than the timer ended (ADR-293).
+    if [ "$label" = aarch64 ]; then
+      grep -aE "run: spin did not exit: abandoned after [0-9]+ slice\(s\), $PROGRAM_SLICES of them ended by the timer" <<<"$log" \
+        | awk -v budget="$PROGRAM_SLICES" '{ for (i = 1; i <= NF; i++) if ($i == "after") n = $(i + 1); if (n + 0 > budget + 0) found = 1 } END { exit !found }' \
+        || { echo "  FAIL [$label/first] a byte typed during run spin was charged to its budget"; bad=1; }
+    fi
     # A program that never yields is preempted by the timer and abandoned at its budget (ADR-203),
     # under the live desktop, and the console answers the next command.
     grep -Eq "run: spin did not exit: abandoned after [0-9]+ slice\(s\), 64 of them ended by the timer; the machine continues" <<<"$log" \
@@ -392,7 +435,7 @@ mmio_leg() {
   echo "--> session 1: an operator writes an object through the console"
   drive_session "$log" 180 "help" "ver" "arch" "mem" "lsblk" "net" "write manifesto $BODY" "cat manifesto" \
     "append manifesto and work in" "wc manifesto" "grep work manifesto" "cp manifesto copy" \
-    "mv copy backup" "touch marker" "find man" "hexdump marker" "history" "ls" "input" "mem" "tasks" "tasks" "run hello" "run hello" "run trap" "run trap" "run spin" "run hello" "run hello to the world" "run show manifesto" "run counter manifesto" "cp manifesto sorted" "run sort sorted" "cat sorted" "run manifesto" "run nosuch" "together spin hello trap" "start spin" "start hello" "+1" "mem" "+2" "mem" "jobs" "kill spin" "jobs" "start spin" "start spin" "weight spin 1" "jobs" "+2" "jobs" "kill spin" "kill spin" "start draw" "+2" "input" "kill draw" "input" "refresh 120" "refresh" "persona macos" "persona" "autostart add hello" "autostart" "mem" "together trap trap trap" "+2" "mlstat" "date" "uptime" "+10" "date" "uptime" "passwd ada" "Sesame-42" "Sesame-42" "sync" "lsblk" "fsck" "halt"
+    "mv copy backup" "touch marker" "find man" "hexdump marker" "history" "ls" "input" "mem" "tasks" "tasks" "run hello" "run hello" "run trap" "run trap" "run spin" "run hello" "run hello to the world" "run show manifesto" "run counter manifesto" "cp manifesto sorted" "run sort sorted" "cat sorted" "run manifesto" "run nosuch" "together spin hello trap" "@run spin@write charged kept\r" "@together spin spin spin spin@write during kept\r\x03" "start spin" "start hello" "+1" "mem" "+2" "mem" "jobs" "kill spin" "jobs" "start spin" "start spin" "weight spin 1" "jobs" "+2" "jobs" "kill spin" "kill spin" "start draw" "+2" "input" "kill draw" "input" "refresh 120" "refresh" "persona macos" "persona" "autostart add hello" "autostart" "mem" "together trap trap trap" "+2" "mlstat" "date" "uptime" "+10" "date" "uptime" "passwd ada" "Sesame-42" "Sesame-42" "sync" "lsblk" "fsck" "halt"
   sed -n '/interactive console/,$p' "$log"
   check_session "$label" "$CONSOLE_RC" 0 "$(cat "$log")" first
   local s1=$?
@@ -473,7 +516,7 @@ x86_leg() {
   echo "--> session 1: an operator writes an object through the console"
   drive_session "$log" 180 "help" "ver" "arch" "mem" "lsblk" "net" "write manifesto $BODY" "cat manifesto" \
     "append manifesto and work in" "wc manifesto" "grep work manifesto" "cp manifesto copy" \
-    "mv copy backup" "touch marker" "find man" "hexdump marker" "history" "ls" "input" "mem" "tasks" "tasks" "run hello" "run hello" "run trap" "run trap" "run spin" "run hello" "run hello to the world" "run show manifesto" "run counter manifesto" "cp manifesto sorted" "run sort sorted" "cat sorted" "run manifesto" "run nosuch" "together spin hello trap" "start spin" "start hello" "+1" "mem" "+2" "mem" "jobs" "kill spin" "jobs" "start spin" "start spin" "weight spin 1" "jobs" "+2" "jobs" "kill spin" "kill spin" "start draw" "+2" "input" "kill draw" "input" "refresh 120" "refresh" "persona macos" "persona" "autostart add hello" "autostart" "mem" "together trap trap trap" "+2" "mlstat" "date" "uptime" "+10" "date" "uptime" "passwd ada" "Sesame-42" "Sesame-42" "sync" "lsblk" "fsck" "halt"
+    "mv copy backup" "touch marker" "find man" "hexdump marker" "history" "ls" "input" "mem" "tasks" "tasks" "run hello" "run hello" "run trap" "run trap" "run spin" "run hello" "run hello to the world" "run show manifesto" "run counter manifesto" "cp manifesto sorted" "run sort sorted" "cat sorted" "run manifesto" "run nosuch" "together spin hello trap" "@run spin@write charged kept\r" "@together spin spin spin spin@write during kept\r\x03" "start spin" "start hello" "+1" "mem" "+2" "mem" "jobs" "kill spin" "jobs" "start spin" "start spin" "weight spin 1" "jobs" "+2" "jobs" "kill spin" "kill spin" "start draw" "+2" "input" "kill draw" "input" "refresh 120" "refresh" "persona macos" "persona" "autostart add hello" "autostart" "mem" "together trap trap trap" "+2" "mlstat" "date" "uptime" "+10" "date" "uptime" "passwd ada" "Sesame-42" "Sesame-42" "sync" "lsblk" "fsck" "halt"
   sed -n '/interactive console/,$p' "$log"
   check_session "$label" "$CONSOLE_RC" 33 "$(cat "$log")" first
   local s1=$?

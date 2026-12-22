@@ -13,6 +13,8 @@ a run made every `wfi` return at once.
 
 ## Decision
 
+* **The live console says when a run is watching:** `console: a blocking run is on; Ctrl-C ends
+  it`. A program's own output is held until it ends, so nothing else showed it.
 * **While a blocking run is on, a Ctrl-C the device offers belongs to the run.** The ring notes it
   and does not keep it, even when full. It is judged on the offered byte, so the cancel that ends a
   line which lost bytes is never taken for one. Every other byte is kept, in order, for the editor.
@@ -34,13 +36,15 @@ a run made every `wfi` return at once.
 * Boot suites on the three processors: two new invariants. A Ctrl-C between two other bytes, offered
   while a program's read is served, ends that program and a spinner, the two bytes remain, and every
   frame and heap byte comes back.
-* By hand, not a gate: on the three processors under QEMU, `ve`, Ctrl-C, `r` typed over serial
-  during `together spin spin spin spin` ended all four programs, and `ver` then ran at the prompt.
+* `scripts/console-e2e.sh` on the three processors: once the console says a blocking run is on, a
+  line and Ctrl-C typed over serial end all four spinners by name and the line then runs. On
+  aarch64 a line typed during `run spin` leaves it more slices than the timer ended.
 
 ## What not
 
-* **The boot suites offer the byte to the ring, not through a device.** The device reads, the
-  aarch64 interrupt path and the keyboards are not covered by a gate.
+* **The boot suites offer the byte to the ring, not through a device.** Only the serial line is
+  covered through a device; no gate types Ctrl-C on a keyboard.
+* **That `wfi` no longer returns at once on aarch64 is not measured.**
 * **Not the desktop's terminal window.** Its keys are queued by the input session, which the run
   loop does not read.
 * **Typed ahead is not an interrupt.** A Ctrl-C that reaches the ring before the run starts, as in a

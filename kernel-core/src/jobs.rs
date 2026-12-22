@@ -37,6 +37,10 @@ pub const RUN_SLEEP_BUDGET_NS: u64 = 60_000_000_000;
 /// How a program of a blocking run the operator ended with Ctrl-C is reported (ADR-293).
 pub const INTERRUPTED: &str = "interrupted by the operator";
 
+/// What the live console says once a blocking run is watching for Ctrl-C (ADR-293): a byte typed
+/// after this line is the run's.
+pub const RUNNING_NOTICE: &str = "console: a blocking run is on; Ctrl-C ends it";
+
 /// Give `end` every program of a blocking run that `policy` has not finished (program `i` is
 /// `TaskId(i)`), asleep ones included.
 pub fn end_unfinished<S>(policy: &PriorityScheduler, slots: &mut [S], mut end: impl FnMut(&mut S)) {

@@ -379,6 +379,11 @@ pub fn dropped() -> u64 {
 pub fn watch_interrupt(on: bool) {
     // SAFETY: as above.
     unsafe { (*core::ptr::addr_of_mut!(RING)).watch(on) };
+    // Only the live console is told: a boot suite's runs have no operator.
+    // SAFETY: written once before interrupts are first enabled.
+    if on && unsafe { ARMED } {
+        crate::kprintln!("{}", kernel_core::jobs::RUNNING_NOTICE);
+    }
 }
 
 /// Whether the operator typed Ctrl-C since the run began. The device is read here, since its
