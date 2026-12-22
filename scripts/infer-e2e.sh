@@ -127,6 +127,14 @@ prompts() {
   printf '%s' "${n:-0}"
 }
 
+# Typed lines the machine has answered and then prompted after. A prompt alone is not an answer:
+# one is also printed after every peer served, and any program on this host may dial HOST_PORT.
+answers() {
+  LC_ALL=C awk '/^\[infer\] ([0-9]+ prompt |refused: )/ { done = 1 }
+    /infer> / && done { n++; done = 0 }
+    END { print n + 0 }' "$1"
+}
+
 SESSION_ARGV=()
 # What `drive` runs once the machine prompts, before it types anything: nothing, or a dial.
 ON_READY=()
@@ -145,9 +153,9 @@ drive() {
   done
   [ "${#ON_READY[@]}" -eq 0 ] || "${ON_READY[@]}"
   for line in "$@"; do
-    local want=$(( $(prompts "$log") + 1 )) spun=0
+    local want=$(( $(answers "$log") + 1 )) spun=0
     printf '%s\r' "$line" >&3
-    while [ "$(prompts "$log")" -lt "$want" ] && kill -0 "$qpid" 2>/dev/null && [ "$spun" -lt "$ANSWER_TIMEOUT" ]; do
+    while [ "$(answers "$log")" -lt "$want" ] && kill -0 "$qpid" 2>/dev/null && [ "$spun" -lt "$ANSWER_TIMEOUT" ]; do
       sleep 1; spun=$((spun + 1))
     done
   done
