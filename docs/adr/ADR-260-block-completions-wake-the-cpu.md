@@ -69,3 +69,19 @@ causes, both fixed in `kernel-x86_64/src/shellio.rs`:
 
 A dead interrupt still fails the gate: every sleep then ends by the one-shot with no device
 interrupt, and the readout shows those bound wakes.
+
+## Addendum 2026-12-22: a slow answer is not a dead interrupt
+
+The same gate went red again on a CI run: `104 interrupts, 103 sleeps, 1 bound wakes` on x86-64. Every
+completion had its interrupt; one read took longer than the 134 ms bound. A longer bound only moves
+the race, so the verdict changed instead, once for every wait (`devirq::slept_past_completion`: the
+console's block wait on all three CPUs, NVMe and AHCI on x86-64 and aarch64):
+
+* A bound wake is counted only when the timer ended the sleep, the request HAD completed, and no
+  interrupt came. If the request is still in flight the device is slow; the caller sleeps again and
+  that sleep is judged in its turn.
+* aarch64 and riscv64 counted in the timer's handler, as x86-64 did before the first addendum. Their
+  waiters judge now too.
+
+A dead interrupt is still caught: its request completes unannounced, so some sleep ends on the bound
+with the answer already there. What is no longer reported is a device that is merely slow.

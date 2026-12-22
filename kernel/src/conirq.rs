@@ -69,6 +69,10 @@ static mut BLK_INTID: u32 = 0;
 static BLK_IRQS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 #[cfg(feature = "interactive")]
 static BLK_SLEEPS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Expiries of a block wait's one-shot, counted by its handler; an edge across one sleep, no verdict.
+#[cfg(feature = "interactive")]
+static BLK_BOUND_FIRED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Sleeps the one-shot ended although the device had answered: the dead-interrupt signature.
 #[cfg(feature = "interactive")]
 static BLK_BOUND_WAKES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// QEMU virt wires virtio-mmio slot `n` to SPI 16 + n, which is INTID 48 + n.
@@ -126,12 +130,24 @@ pub fn blk_wait(ready: &dyn Fn() -> bool) {
         return;
     }
     if !ready() {
+        use core::sync::atomic::Ordering::Relaxed;
+        let (irqs, fired) = (BLK_IRQS.load(Relaxed), BLK_BOUND_FIRED.load(Relaxed));
         if !ticking() {
             timer_arm();
         }
         BLK_SLEEPS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         // SAFETY: a hint with no memory effects; a pending IRQ ends it even while masked.
         unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)) };
+        restore_irqs(were);
+        if kernel_core::devirq::slept_past_completion(
+            BLK_BOUND_FIRED.load(Relaxed) != fired,
+            ready,
+            irqs,
+            || BLK_IRQS.load(Relaxed),
+        ) {
+            BLK_BOUND_WAKES.fetch_add(1, Relaxed);
+        }
+        return;
     }
     restore_irqs(were);
 }
@@ -384,7 +400,7 @@ pub extern "C" fn el1_irq() {
         } else {
             // Only a block wait's one-shot runs the timer on this machine (ADR-261).
             timer_disarm();
-            BLK_BOUND_WAKES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            BLK_BOUND_FIRED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         }
         gicc_w32(GICC_EOIR, iar);
         return;

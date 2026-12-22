@@ -180,17 +180,22 @@ fn halt_until(ready: &dyn Fn() -> bool, stats: &IrqStats) {
         return;
     }
     if !ready() {
+        let irqs = stats.sample().interrupts;
         timer_arm_oneshot();
         stats.sleep();
         // SAFETY: a hint with no memory effects; a pending interrupt ends it even while masked.
         unsafe { asm!("wfi", options(nomem, nostack, preserves_flags)) };
-        // The one-shot reached its deadline: the sleep ended on the bound, whether or not the
-        // completion is visible by now. A wake lost by wfi (completion posted, interrupt pending)
-        // is exactly that case, so `ready()` must not gate the count.
-        if timer_ctl() & CNTP_ISTATUS != 0 {
+        // The one-shot reached its deadline. That alone is a slow device, not a dead interrupt:
+        // the wait is judged once a pending interrupt has been taken (ADR-260).
+        let fired = timer_ctl() & CNTP_ISTATUS != 0;
+        timer_disarm();
+        restore_irqs(were);
+        if kernel_core::devirq::slept_past_completion(fired, ready, irqs, || {
+            stats.sample().interrupts
+        }) {
             stats.bound_wake();
         }
-        timer_disarm();
+        return;
     }
     restore_irqs(were);
 }

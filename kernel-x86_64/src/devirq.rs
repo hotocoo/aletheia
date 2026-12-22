@@ -67,13 +67,18 @@ fn halt_until(ready: &dyn Fn() -> bool, stats: &IrqStats) {
     unsafe { core::arch::asm!("sti; hlt", options(nomem, nostack, preserves_flags)) };
     // Disarm with interrupts off (ADR-260 addendum), then count: a one-shot that expired in the
     // instant after a completion interrupt already woke the CPU is not a dead interrupt. A bound
-    // wake is the timer firing while this device did not interrupt during the sleep.
+    // wake is the timer firing while this device had answered and did not interrupt.
     interrupts::disable();
     crate::smp::lapic_oneshot(crate::idt::BLK_TIMEOUT_VECTOR, 0);
-    if crate::idt::blk_bound_wakes() != fired && stats.sample().interrupts == irqs {
+    interrupts::enable();
+    if kernel_core::devirq::slept_past_completion(
+        crate::idt::blk_bound_wakes() != fired,
+        ready,
+        irqs,
+        || stats.sample().interrupts,
+    ) {
         stats.bound_wake();
     }
-    interrupts::enable();
 }
 
 /// The NVMe driver's completion wait.

@@ -481,10 +481,15 @@ fn blk_wait(ready: &dyn Fn() -> bool) {
     unsafe { core::arch::asm!("sti; hlt", options(nomem, nostack, preserves_flags)) };
     interrupts::disable();
     crate::smp::lapic_oneshot(crate::idt::BLK_TIMEOUT_VECTOR, 0);
-    if crate::idt::blk_bound_wakes() != fired && crate::idt::blk_msix_hits() == hits {
+    interrupts::enable();
+    if kernel_core::devirq::slept_past_completion(
+        crate::idt::blk_bound_wakes() != fired,
+        ready,
+        hits,
+        crate::idt::blk_msix_hits,
+    ) {
         BLK_TIMER_ENDED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     }
-    interrupts::enable();
 }
 
 #[cfg(feature = "interactive")]

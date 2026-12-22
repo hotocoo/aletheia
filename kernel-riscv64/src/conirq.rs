@@ -159,7 +159,7 @@ pub fn on_timer_irq() -> bool {
         }
         // A block wait's one-shot (ADR-261): cancel it, which also clears the pending bit.
         crate::sbi::set_timer(u64::MAX);
-        BLK_BOUND_WAKES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        BLK_BOUND_FIRED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         return true;
     }
     timer_arm();
@@ -178,6 +178,10 @@ static mut BLK_SOURCE: u32 = 0;
 static BLK_IRQS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 #[cfg(feature = "interactive")]
 static BLK_SLEEPS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Expiries of a block wait's one-shot, counted by its handler; an edge across one sleep, no verdict.
+#[cfg(feature = "interactive")]
+static BLK_BOUND_FIRED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Sleeps the one-shot ended although the device had answered: the dead-interrupt signature.
 #[cfg(feature = "interactive")]
 static BLK_BOUND_WAKES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// QEMU virt wires virtio-mmio slot `n` (base 0x1000_1000 + 0x1000 n) to PLIC source 1 + n.
@@ -233,6 +237,8 @@ pub fn blk_wait(ready: &dyn Fn() -> bool) {
         return;
     }
     if !ready() {
+        use core::sync::atomic::Ordering::Relaxed;
+        let (irqs, fired) = (BLK_IRQS.load(Relaxed), BLK_BOUND_FIRED.load(Relaxed));
         if !crate::desktop::is_live() {
             let now: u64;
             // SAFETY: reading the `time` CSR is side-effect free.
@@ -242,6 +248,16 @@ pub fn blk_wait(ready: &dyn Fn() -> bool) {
         BLK_SLEEPS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         // SAFETY: a hint with no memory effects; a pending interrupt ends it even with SIE clear.
         unsafe { asm!("wfi", options(nomem, nostack, preserves_flags)) };
+        restore_irqs(were);
+        if kernel_core::devirq::slept_past_completion(
+            BLK_BOUND_FIRED.load(Relaxed) != fired,
+            ready,
+            irqs,
+            || BLK_IRQS.load(Relaxed),
+        ) {
+            BLK_BOUND_WAKES.fetch_add(1, Relaxed);
+        }
+        return;
     }
     restore_irqs(were);
 }

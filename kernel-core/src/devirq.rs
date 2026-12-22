@@ -62,6 +62,19 @@ impl Default for IrqStats {
     }
 }
 
+/// Whether the bounding timer ended a sleep that the device's interrupt should have ended (ADR-260).
+/// `fired`: the timer expired during the sleep. A request still in flight is a slow device, not a
+/// dead interrupt: the caller sleeps again and is judged then. `ready` is read before the count, and
+/// the caller has interrupts on, so a completion that lands just now has its interrupt counted.
+pub fn slept_past_completion(
+    fired: bool,
+    ready: &dyn Fn() -> bool,
+    interrupts_before: u64,
+    interrupts: impl Fn() -> u64,
+) -> bool {
+    fired && ready() && interrupts() == interrupts_before
+}
+
 /// How the suite reads its platform's counters. A platform's reading first lets any interrupt
 /// that is already pending be taken, so a sample never misses one on the wire.
 pub type IrqProbe<'a> = &'a dyn Fn() -> IrqSample;
@@ -199,6 +212,25 @@ mod tests {
             judge_run(10, 10, 0, z, at(10, 0, 0)),
             Err(RunFault::NeverSlept)
         );
+    }
+
+    #[test]
+    fn a_bound_wake_is_a_completion_nobody_signalled() {
+        // Completed, timer fired, no interrupt: the source is dead.
+        assert!(slept_past_completion(true, &|| true, 7, || 7));
+        // Still in flight when the timer fired: a slow device, slept on again.
+        assert!(!slept_past_completion(true, &|| false, 7, || 7));
+        // The interrupt came as well, or the timer never fired.
+        assert!(!slept_past_completion(true, &|| true, 7, || 8));
+        assert!(!slept_past_completion(false, &|| true, 7, || 7));
+        // A completion landing during the check brings its interrupt with it: the count is read
+        // after `ready`.
+        let taken = core::cell::Cell::new(7);
+        let lands_now = || {
+            taken.set(8);
+            true
+        };
+        assert!(!slept_past_completion(true, &lands_now, 7, || taken.get()));
     }
 
     #[test]
