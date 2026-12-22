@@ -12,8 +12,10 @@ use kernel_core::ggmlquant::decode_block;
 use kernel_core::gguf::{self, Encoding, ModelRefusal};
 use kernel_core::infer::{Engine, Stop, MIN_PART_WEIGHTS, PROMPT_CAP, W_FRAC};
 use kernel_core::infersuite::{build_model, build_stored, infer_suite, Stored, N_CTX, SEED};
+use kernel_core::netguard::SECRET_LEN;
 use kernel_core::storage::{BlockDevice, MemBlockDevice, StorageError, BLOCK_SIZE};
-use kernel_core::tcpnet::{dialer, ServerLink};
+use kernel_core::tcp::{build_segment, Segment, SYN};
+use kernel_core::tcpnet::{dialer, LinkError, ServerLink, LISTEN_BACKLOG};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -1167,6 +1169,102 @@ impl Door for PeerDoor {
 /// Serial reads that find the line idle: each is one look at the network.
 const LOOKS: usize = 64;
 const NET_PROMPT: &[u8] = b"Once upon a time\n";
+
+/// A wire on which strangers' SYNs fill the backlog before the scripted peer is heard.
+struct Crowded {
+    peer: &'static dialer::Dialer,
+    strangers: core::cell::Cell<u8>,
+}
+
+impl ServerLink for Crowded {
+    fn recv_from(
+        &self,
+        spins: u64,
+        protocol: u8,
+        out: &mut [u8],
+    ) -> Result<Option<(usize, [u8; 6])>, LinkError> {
+        let n = self.strangers.get();
+        if usize::from(n) == LISTEN_BACKLOG {
+            return self.peer.recv_from(spins, protocol, out);
+        }
+        self.strangers.set(n + 1);
+        let syn = Segment {
+            seq: 1,
+            ack: 0,
+            flags: SYN,
+            window: 512,
+            payload: &[],
+        };
+        let wire = build_segment(
+            out,
+            1,
+            [10, 0, 2, 100 + n],
+            dialer::LISTENER,
+            dialer::CALLER_PORT,
+            dialer::LISTEN_PORT,
+            &syn,
+        )
+        .ok_or(LinkError::TooLong)?;
+        Ok(Some((wire.len(), [n; 6])))
+    }
+    fn send_to(&self, station: [u8; 6], datagram: &[u8]) -> Result<(), LinkError> {
+        self.peer.send_to(station, datagram)
+    }
+    fn local_ip(&self) -> [u8; 4] {
+        dialer::LISTENER
+    }
+}
+
+/// [`PeerDoor`] on a machine with entropy: a cookie key, and a count of sequence numbers asked
+/// for, which a keyed listener never does.
+struct KeyedDoor {
+    wire: &'static Crowded,
+    asked_iss: usize,
+}
+
+impl Door for KeyedDoor {
+    fn open(&mut self) -> Result<&'static dyn ServerLink, &'static str> {
+        Ok(self.wire)
+    }
+    fn iss(&mut self, _: [u8; 4], _: u16, _: [u8; 4], _: u16) -> u32 {
+        self.asked_iss += 1;
+        dialer::LISTENER_ISS
+    }
+    fn seed(&mut self) -> &'static str {
+        "a test"
+    }
+    fn cookie_key(&mut self) -> Option<[u8; SECRET_LEN]> {
+        Some([0x5A; SECRET_LEN])
+    }
+}
+
+/// The inference mode's listener with SYN cookies on (ADR-305): behind a full backlog the peer
+/// is answered statelessly, returns the cookie, and gets its tokens.
+#[test]
+fn the_keyed_listener_of_the_mode_serves_a_peer_behind_a_full_backlog() {
+    let dev = volume(&asking(
+        &std::fs::read(MODEL).unwrap(),
+        dialer::LISTEN_PORT as u32,
+    ));
+    let peer = PeerDoor::calling(NET_PROMPT).link;
+    let mut door = KeyedDoor {
+        wire: Box::leak(Box::new(Crowded {
+            peer,
+            strangers: Default::default(),
+        })),
+        asked_iss: 0,
+    };
+    let mut m = Scripted::new(b"").idling(LOOKS);
+    assert_eq!(appliance::run(&dev, &mut m, &mut door), Ok(()));
+    let t = m.transcript();
+    assert!(t.contains("[infer] served 10.0.2.2:49152: "), "{t}");
+    assert_eq!(door.asked_iss, 0, "a keyed listener numbers by cookie");
+    let answer = String::from_utf8(peer.answer()).unwrap();
+    assert!(
+        answer.ends_with(&format!("digest {SERIAL_DIGEST}\n")),
+        "{answer}"
+    );
+}
 
 #[test]
 fn a_model_that_asks_is_served_on_both_doors_with_the_same_tokens() {

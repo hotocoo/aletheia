@@ -15,6 +15,11 @@
 # and finishes only after the second has been answered, which a listener without a backlog cannot
 # pass. The guest must print what each sent and where it came from, and each must be answered.
 #
+# Then silent callers (ADR-305): as many host connections as the listener has slots open and say
+# nothing, and a fifth sends a line. It must be answered, which without the eviction it is not: the
+# silent ones keep every slot for as long as the guest waits. They end only when the guest or the
+# gate ends them, so nothing here has to land inside a short window.
+#
 # A guest that cannot reach the peer must FAIL here rather than print a friendly refusal: a console
 # that says "the peer did not answer" when a peer is answering is exactly the bug this gate exists
 # to catch.
@@ -76,6 +81,31 @@ for attempt in range(2):
     except Exception as exc:
         print("dialer error:", exc, flush=True)
     time.sleep(1)
+PYSRC
+# The silent callers, one per listener slot (tcpnet::LISTEN_BACKLOG), then one with a line.
+SILENT_CALLERS=4
+CROWD_KNOCK="past-the-silent-ones"
+CROWD_ANSWER="aletheia-made-room"
+CROWD_PY="$(mktemp)"
+cat > "$CROWD_PY" <<'PYSRC'
+import socket, sys, time
+
+port, silent, knock = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3].encode()
+held = [socket.create_connection(("127.0.0.1", port), timeout=10) for _ in range(silent)]
+time.sleep(1)                      # the forward dials the guest: let the silent ones get there first
+data = b""
+try:
+    c = socket.create_connection(("127.0.0.1", port), timeout=10)
+    c.settimeout(25)               # under the guest's own 30 s wait
+    c.sendall(knock + b"\n")
+    while True:
+        chunk = c.recv(1024)
+        if not chunk:
+            break
+        data += chunk
+except Exception as exc:
+    print("crowd error:", exc, flush=True)
+print("crowded dialer got:", data, flush=True)
 PYSRC
 free_port() { python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])'; }
 HOST_PORT=0
@@ -145,7 +175,7 @@ echo "==> the peer is listening on 127.0.0.1:$PEER_PORT (the guest dials 10.0.2.
 
 cleanup() {
   kill "$PEER_PID" 2>/dev/null
-  rm -f "$PORT_FILE" "$PEER_PY" "$DIAL_PY"
+  rm -f "$PORT_FILE" "$PEER_PY" "$DIAL_PY" "$CROWD_PY"
 }
 trap cleanup EXIT
 
@@ -184,6 +214,8 @@ drive_session() {
     # The host client dials in once the guest has had a moment to start listening.
     case "$line" in "listen ${LISTEN_PORT}x2 "*)
       ( sleep 3; python3 "$DIAL_PY" "$HOST_PORT" "$KNOCK" "$SECOND_KNOCK" >> "$DIAL_LOG" 2>&1 ) & ;;
+      "listen ${LISTEN_PORT}x1 "*)
+      ( sleep 3; python3 "$CROWD_PY" "$HOST_PORT" "$SILENT_CALLERS" "$CROWD_KNOCK" >> "$DIAL_LOG" 2>&1 ) & ;;
     esac
     printf '%s\r' "$line" >&3
     [ "$line" = "halt" ] && break
@@ -222,8 +254,9 @@ fail=0
 declare -a RESULTS=()
 PEER_SEEN=0
 DIALS_SEEN=0
+CROWDS_SEEN=0
 SESSION_CMDS=("tcp 10.0.2.2 1 nobody-listens-here" "tcp 10.0.2.2 $PEER_PORT $REQUEST"
-  "listen 0 nothing" "listen ${LISTEN_PORT}x2 $LISTEN_ANSWER" "halt")
+  "listen 0 nothing" "listen ${LISTEN_PORT}x2 $LISTEN_ANSWER" "listen ${LISTEN_PORT}x1 $CROWD_ANSWER" "halt")
 
 check_transcript() {
   local label="$1" log="$2" bad=0
@@ -256,6 +289,10 @@ check_transcript() {
     grep -q "^$SECOND_KNOCK" <<<"$log" || { echo "  FAIL [$label] what the second client sent never reached the console"; bad=1; }
     [ "$(grep -c "dialer got: b'$LISTEN_ANSWER'" "$DIAL_LOG")" -ge $(( DIALS_SEEN + 2 )) ] \
         || { echo "  FAIL [$label] both host clients did not receive the guest's answer"; bad=1; }
+    # Past the silent callers (ADR-305).
+    grep -q "^$CROWD_KNOCK" <<<"$log" || { echo "  FAIL [$label] the line sent past the silent callers never reached the console"; bad=1; }
+    [ "$(grep -c "crowded dialer got: b'$CROWD_ANSWER'" "$DIAL_LOG")" -gt "$CROWDS_SEEN" ] \
+        || { echo "  FAIL [$label] the caller behind the silent ones was not answered"; bad=1; }
   [ "$bad" -eq 0 ] || fail=1
   return $bad
 }
@@ -284,6 +321,7 @@ mmio_leg() {
   # A dead port first (the refusal must be named), then the live peer.
   PEER_SEEN="$(grep -c "peer received: b'$REQUEST'" "$PEER_LOG")"
   DIALS_SEEN="$(grep -c "dialer got: b'$LISTEN_ANSWER'" "$DIAL_LOG")"
+  CROWDS_SEEN="$(grep -c "crowded dialer got: b'$CROWD_ANSWER'" "$DIAL_LOG")"
   drive_session "$log" 240 "${SESSION_CMDS[@]}"
   sed -n '/interactive console/,$p' "$log"
   check_transcript "$label" "$(cat "$log")"
@@ -333,6 +371,7 @@ x86_leg() {
   local log="$work/serial.log"
   PEER_SEEN="$(grep -c "peer received: b'$REQUEST'" "$PEER_LOG")"
   DIALS_SEEN="$(grep -c "dialer got: b'$LISTEN_ANSWER'" "$DIAL_LOG")"
+  CROWDS_SEEN="$(grep -c "crowded dialer got: b'$CROWD_ANSWER'" "$DIAL_LOG")"
   drive_session "$log" 400 "${SESSION_CMDS[@]}"
   sed -n '/interactive console/,$p' "$log"
   check_transcript "$label" "$(cat "$log")"

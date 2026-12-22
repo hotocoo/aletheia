@@ -298,6 +298,25 @@ pub const RESET_BURST: u32 = 4;
 /// That window, in initial retransmission timeouts (1 s at the console's 200 ms).
 pub const RESET_WINDOW_RTOS: u64 = 5;
 
+/// How long an established peer whose request is not whole may make no progress before a newly
+/// proved peer may take its slot (ADR-305), in initial retransmission timeouts: 3 s at the
+/// console's 200 ms. A client sends its request right after the handshake, and 3 s covers a lost
+/// segment's first retransmissions.
+pub const REQUEST_GRACE_RTOS: u64 = 15;
+/// Progress is this many further bytes of the request, taken in order, inside one grace: about
+/// 11 bytes a second. A retransmitted or out-of-order byte is never taken, so it does not count.
+pub const REQUEST_PROGRESS_BYTES: usize = 32;
+
+/// Whether the request this connection holds is whole, for a caller whose buffer holds `cap`.
+fn request_whole(c: &Connection, cap: usize) -> bool {
+    let got = c.received();
+    match c.state() {
+        TcpState::CloseWait => true,
+        TcpState::Established => got.len() >= cap.min(RECV_CAP) || got.contains(&b'\n'),
+        _ => false,
+    }
+}
+
 /// What [`Listener::deliver`] did with a segment.
 enum Delivery {
     /// A slot's connection saw it.
@@ -306,6 +325,9 @@ enum Delivery {
     Reply(usize),
     /// The segment was refused, and `tx[..n]` is the reset that says so.
     Reset(usize),
+    /// A proved peer took an established peer's slot (ADR-305): `tx[..n]` is the reset owed to
+    /// the displaced peer, at `station`.
+    Displaced(usize, [u8; 6]),
     /// Dropped.
     Dropped,
 }
@@ -320,6 +342,11 @@ struct Slot {
     called: u64,
     /// When the peer completed the handshake; `None` until then.
     since: Option<u64>,
+    /// When the request last made progress, and the bytes it held then (ADR-305).
+    heard: u64,
+    marked: usize,
+    /// Its request was taken to be answered: the slot gives way to nobody.
+    answering: bool,
 }
 
 impl Slot {
@@ -350,6 +377,10 @@ impl Slot {
 /// replaced. Dropping the new SYN instead would let a flood that never stops retake every slot as
 /// it expires, so a real peer would have to win a race. Replacing means a real peer is in as long
 /// as fewer than [`LISTEN_BACKLOG`] strangers' SYNs arrive between its SYN and its acknowledgement.
+///
+/// ADR-305 narrows "never replaced" above, with a cookie key only: when no slot is free or
+/// half-open, a peer that returned its cookie takes the slot of an established peer that
+/// [`Listener::victim`] names.
 pub struct Listener {
     slots: [Slot; LISTEN_BACKLOG],
     admitted: u64,
@@ -357,6 +388,10 @@ pub struct Listener {
     pub half_open_dropped: u64,
     /// Established peers reset because their time ran out.
     pub overstayed: u64,
+    /// Established peers reset so that another proved peer could have their slot.
+    pub displaced: u64,
+    /// The request length at which the current caller of [`serve`] takes a request as whole.
+    whole_at: usize,
     /// Segments put on the wire.
     pub segments_out: u64,
     /// Keys the SYN cookies; `None` on a machine with no entropy.
@@ -380,10 +415,15 @@ impl Listener {
                 order: 0,
                 called: 0,
                 since: None,
+                heard: 0,
+                marked: 0,
+                answering: false,
             }),
             admitted: 0,
             half_open_dropped: 0,
             overstayed: 0,
+            displaced: 0,
+            whole_at: RECV_CAP,
             segments_out: 0,
             cookie_key: None,
             cookies_sent: 0,
@@ -450,7 +490,61 @@ impl Listener {
             order: self.admitted,
             called: now,
             since: None,
+            heard: now,
+            marked: 0,
+            answering: false,
         };
+    }
+
+    /// Start the clock of every newly established peer, and restart it for one whose request grew
+    /// by [`REQUEST_PROGRESS_BYTES`] since it last did.
+    fn note_progress(&mut self, now: u64) {
+        for slot in self.slots.iter_mut().filter(|s| s.taken()) {
+            let got = slot.conn.received().len();
+            if slot.since.is_none() {
+                slot.since = Some(now);
+                (slot.heard, slot.marked) = (now, got);
+            } else if got >= slot.marked + REQUEST_PROGRESS_BYTES {
+                (slot.heard, slot.marked) = (now, got);
+            }
+        }
+    }
+
+    /// The established peer that gives way to a proved peer at `src` (ADR-305), if any does.
+    /// Two reasons, and never the peer being answered:
+    /// its request is not whole and made no progress for [`REQUEST_GRACE_RTOS`]; or `src` holds
+    /// no slot and the victim's address holds two or more. An address's only slot is therefore
+    /// taken for silence alone. Silent peers go first, then the address holding most, then an
+    /// unfinished request, then the longest without progress.
+    fn victim(&self, src: [u8; 4], now: u64) -> Option<usize> {
+        let held = |address: [u8; 4]| {
+            self.slots
+                .iter()
+                .filter(|s| s.taken() && s.conn.peer().0 == address)
+                .count()
+        };
+        let grace = self.slots[0]
+            .conn
+            .rto_floor()
+            .saturating_mul(REQUEST_GRACE_RTOS);
+        let newcomer = held(src) == 0;
+        (0..LISTEN_BACKLOG)
+            .filter_map(|i| {
+                let s = &self.slots[i];
+                if !s.taken() || s.answering {
+                    return None;
+                }
+                let unfinished = !request_whole(&s.conn, self.whole_at);
+                let silent = s.conn.state() == TcpState::Established
+                    && unfinished
+                    && s.since.is_some()
+                    && now.saturating_sub(s.heard) >= grace;
+                let share = held(s.conn.peer().0);
+                (silent || (newcomer && share >= 2))
+                    .then_some((i, (silent, share, unfinished, u64::MAX - s.heard)))
+            })
+            .max_by_key(|&(_, rank)| rank)
+            .map(|(i, _)| i)
     }
 
     /// Tell a peer that believes in a connection this listener does not hold (RFC 793: the reset
@@ -551,13 +645,14 @@ impl Listener {
                 self.cookies_refused += 1;
                 return self.reset_unknown(view, now, tx);
             }
-            // Every slot established: dropped without a word, so the peer sends its bytes again
-            // and gets in if a slot is free before the cookie is too old.
+            // Every slot established and none gives way: dropped without a word, so the peer
+            // sends its bytes again and gets in if a slot is free before the cookie is too old.
             let Some(i) = self
                 .slots
                 .iter()
                 .position(Slot::free)
                 .or_else(|| self.oldest_half_open())
+                .or_else(|| self.victim(view.src, now))
             else {
                 return Delivery::Dropped;
             };
@@ -572,7 +667,18 @@ impl Listener {
                 return Delivery::Dropped;
             };
             let event = conn.on_segment(view, now);
+            // An established peer in the way is told before its slot is reused.
+            let old = self.slots[i].station;
+            let told = if self.slots[i].taken() {
+                self.displaced += 1;
+                self.slots[i].conn.abort(tx)
+            } else {
+                None
+            };
             self.place(i, conn, station, now);
+            if let Some(n) = told {
+                return Delivery::Displaced(n, old);
+            }
             return Delivery::Slot(i, event);
         }
         // Judge the SYN on a fresh listener first, so a segment that opens nothing evicts nothing
@@ -594,7 +700,10 @@ impl Listener {
             }
             Some(key) => {
                 // With nothing but established peers, a cookie would promise a slot there is not.
-                if free.is_none() && self.oldest_half_open().is_none() {
+                if free.is_none()
+                    && self.oldest_half_open().is_none()
+                    && self.victim(view.src, now).is_none()
+                {
                     return Delivery::Dropped;
                 }
                 let cookie = self.cookie(&key, view, view.seq, self.cookie_count(now));
@@ -669,6 +778,7 @@ pub fn serve<L: ServerLink + ?Sized>(
     let mut offered = 0usize;
     let mut closing = false;
     let waiting_since = now();
+    listener.whole_at = request.len();
 
     for turn in 0..plan.budget {
         out.turns = turn + 1;
@@ -684,6 +794,12 @@ pub fn serve<L: ServerLink + ?Sized>(
                                 out.refused += 1
                             }
                             Delivery::Slot(..) => out.recv_segments += 1,
+                            Delivery::Displaced(n, station) => {
+                                out.recv_segments += 1;
+                                link.send_to(station, &tx[..n])?;
+                                out.sent_segments += 1;
+                                listener.segments_out += 1;
+                            }
                             Delivery::Reply(n) | Delivery::Reset(n) => {
                                 out.refused += u64::from(matches!(delivery, Delivery::Reset(_)));
                                 link.send_to(from, &tx[..n])?;
@@ -698,6 +814,8 @@ pub fn serve<L: ServerLink + ?Sized>(
 
         // Every established peer has its own time, answered or waiting.
         let t = now();
+        // Before the loop below, which would otherwise be what first marks a peer established.
+        listener.note_progress(t);
         for i in 0..LISTEN_BACKLOG {
             let slot = &mut listener.slots[i];
             if !slot.taken() {
@@ -720,20 +838,11 @@ pub fn serve<L: ServerLink + ?Sized>(
 
         if active.is_none() {
             active = (0..LISTEN_BACKLOG)
-                .filter(|&i| {
-                    let c = &listener.slots[i].conn;
-                    let got = c.received();
-                    match c.state() {
-                        TcpState::CloseWait => true,
-                        TcpState::Established => {
-                            got.len() >= request.len().min(RECV_CAP) || got.contains(&b'\n')
-                        }
-                        _ => false,
-                    }
-                })
+                .filter(|&i| request_whole(&listener.slots[i].conn, request.len()))
                 .min_by_key(|&i| listener.slots[i].order);
             if let Some(i) = active {
                 let slot = &mut listener.slots[i];
+                slot.answering = true;
                 (out.peer, out.peer_port) = slot.conn.peer();
                 out.received = slot.conn.recv(request);
                 if let Answer::Computed(buf, compute) = &mut answer {
@@ -750,6 +859,7 @@ pub fn serve<L: ServerLink + ?Sized>(
                         .filter(|(j, _)| *j != i)
                     {
                         other.since = other.since.map(|s| s + ended.saturating_sub(began));
+                        other.heard = other.heard.saturating_add(ended.saturating_sub(began));
                     }
                 }
             }
@@ -2166,6 +2276,10 @@ mod tests {
                 },
             );
             assert!(got.is_ok_and(|s| s.peer == peer), "{got:?}");
+            // Nor is the computing counted as its silence (ADR-305).
+            for slot in conn.slots.iter().filter(|s| s.taken() && !s.answering) {
+                assert!(tick.get() - slot.heard < plan.peer_ticks);
+            }
         }
         assert!(crowd.echoed(0) && crowd.echoed(1));
         assert_eq!(conn.overstayed, 0);
@@ -2201,6 +2315,200 @@ mod tests {
             ));
         }
         assert_eq!((listener.cookies_refused, listener.resets_sent), (0, 0));
+    }
+
+    /// The proofs' grace in ticks.
+    const GRACE: u64 = dialer::RTO * REQUEST_GRACE_RTOS;
+
+    /// A peer at `10.8.0.host` returns a good cookie, carrying `bytes`; what the listener did.
+    fn join(listener: &mut Listener, host: u8, now: u64, bytes: &[u8], tx: &mut [u8]) -> Delivery {
+        let key = listener.cookie_key.unwrap();
+        let mut view = from_caller([10, 8, 0, host], COOKIE_PEER_ISN + 1, 0, ACK);
+        view.sport += u16::from(listener.admitted as u8);
+        let cookie = listener.cookie(&key, &view, COOKIE_PEER_ISN, listener.cookie_count(now));
+        view.ack = cookie.wrapping_add(1);
+        view.payload = bytes;
+        listener.deliver(&view, [host; 6], &mut |_, _| 0, now, tx)
+    }
+
+    /// A keyed listener whose four slots are established at [`COOKIE_NOW`] by these hosts.
+    fn full(hosts: [u8; LISTEN_BACKLOG], tx: &mut [u8]) -> Listener {
+        let mut listener = Listener::new(dialer::LISTENER, dialer::LISTEN_PORT, dialer::RTO);
+        listener.set_cookie_key(Some([7; SECRET_LEN]));
+        for host in hosts {
+            assert!(matches!(
+                join(&mut listener, host, COOKIE_NOW, b"", tx),
+                Delivery::Slot(..)
+            ));
+        }
+        listener.note_progress(COOKIE_NOW);
+        listener
+    }
+
+    fn hosts_of(listener: &Listener) -> [u8; LISTEN_BACKLOG] {
+        core::array::from_fn(|i| listener.slots[i].conn.peer().0[3])
+    }
+
+    /// More of the request from the peer in slot `i`.
+    fn say(listener: &mut Listener, i: usize, bytes: &[u8], now: u64, tx: &mut [u8]) {
+        let (src, sport) = listener.slots[i].conn.peer();
+        let key = listener.cookie_key.unwrap();
+        let mut view = from_caller(src, COOKIE_PEER_ISN + 1, 0, ACK);
+        view.sport = sport;
+        let cookie = listener.cookie(
+            &key,
+            &view,
+            COOKIE_PEER_ISN,
+            listener.cookie_count(COOKIE_NOW),
+        );
+        view.seq += listener.slots[i].conn.received().len() as u32;
+        view.ack = cookie.wrapping_add(1);
+        view.payload = bytes;
+        let got = listener.deliver(&view, listener.slots[i].station, &mut |_, _| 0, now, tx);
+        assert!(matches!(got, Delivery::Slot(_, TcpEvent::Data(_))));
+        listener.note_progress(now);
+    }
+
+    /// A silent peer keeps its slot for the grace and no longer, is told when it loses it, and
+    /// loses nothing while a slot is free.
+    #[test]
+    fn a_silent_peer_gives_way_after_the_grace_and_is_told() {
+        let mut tx = [0u8; TX_BUF_MIN];
+        let mut listener = full([1, 2, 3, 4], &mut tx);
+        let early = join(&mut listener, 5, COOKIE_NOW + GRACE - 1, b"", &mut tx);
+        assert!(matches!(early, Delivery::Dropped));
+        let due = join(&mut listener, 5, COOKIE_NOW + GRACE, b"", &mut tx);
+        let Delivery::Displaced(n, station) = due else {
+            panic!("a silent peer gives way");
+        };
+        let ip = parse_ipv4(&tx[..n]).unwrap();
+        let reset = parse_tcp(&ip).unwrap();
+        assert_eq!((reset.flags & RST, ip.dst[3]), (RST, station[0]));
+        assert_eq!((listener.displaced, listener.half_open_dropped), (1, 0));
+        assert!(hosts_of(&listener).contains(&5));
+
+        let mut roomy = Listener::new(dialer::LISTENER, dialer::LISTEN_PORT, dialer::RTO);
+        roomy.set_cookie_key(Some([7; SECRET_LEN]));
+        join(&mut roomy, 1, COOKIE_NOW, b"", &mut tx);
+        roomy.note_progress(COOKIE_NOW);
+        let got = join(&mut roomy, 2, COOKIE_NOW + 10 * GRACE, b"", &mut tx);
+        assert!(matches!(got, Delivery::Slot(..)) && roomy.displaced == 0);
+    }
+
+    /// Progress is new bytes at the floor rate: that peer outlasts every newcomer, one that
+    /// dribbles under the floor does not, and neither does one whose request is not the newest.
+    #[test]
+    fn only_a_request_that_grows_fast_enough_keeps_its_slot() {
+        let mut tx = [0u8; TX_BUF_MIN];
+        let mut listener = full([1, 2, 3, 4], &mut tx);
+        let mut now = COOKIE_NOW;
+        // Slot 0 sends the floor in each grace, slot 1 one byte, slot 2 a whole line.
+        say(&mut listener, 2, b"hi\n", now, &mut tx);
+        for _ in 0..3 {
+            now += GRACE - 1;
+            say(
+                &mut listener,
+                0,
+                &[b'a'; REQUEST_PROGRESS_BYTES],
+                now,
+                &mut tx,
+            );
+            say(&mut listener, 1, b"b", now, &mut tx);
+        }
+        let mut gone = [0u8; 2];
+        for (n, host) in gone.iter_mut().zip([5u8, 6]) {
+            let before = hosts_of(&listener);
+            assert!(matches!(
+                join(&mut listener, host, now, b"", &mut tx),
+                Delivery::Displaced(..)
+            ));
+            listener.note_progress(now);
+            *n = *before
+                .iter()
+                .find(|h| !hosts_of(&listener).contains(h))
+                .unwrap();
+        }
+        gone.sort_unstable();
+        assert_eq!(gone, [2, 4], "the silent and the dribbler");
+        // The trickler, the finished one and two fresh ones: nobody else gives way.
+        let got = join(&mut listener, 9, now, b"", &mut tx);
+        assert!(
+            matches!(got, Delivery::Dropped),
+            "{:?}",
+            hosts_of(&listener)
+        );
+    }
+
+    /// One address holding every slot, however fresh, cannot keep another out; it cannot then
+    /// take back that other's only slot, and two connections from one address are left alone
+    /// while the newcomer already holds one.
+    #[test]
+    fn one_address_cannot_keep_another_out() {
+        let mut tx = [0u8; TX_BUF_MIN];
+        let mut listener = full([1, 1, 1, 1], &mut tx);
+        let got = join(&mut listener, 2, COOKIE_NOW, b"", &mut tx);
+        assert!(matches!(got, Delivery::Displaced(..)));
+        listener.note_progress(COOKIE_NOW);
+        for host in [1, 2] {
+            let got = join(&mut listener, host, COOKIE_NOW, b"", &mut tx);
+            assert!(matches!(got, Delivery::Dropped), "{host}");
+        }
+        assert_eq!(hosts_of(&listener).iter().filter(|&&h| h == 1).count(), 3);
+    }
+
+    /// The peer being answered is silent by nature and is never the one to give way; a SYN
+    /// without a key displaces nothing.
+    #[test]
+    fn the_answered_peer_and_an_unkeyed_listener_displace_nothing() {
+        let mut tx = [0u8; TX_BUF_MIN];
+        let mut listener = full([1, 1, 1, 1], &mut tx);
+        listener.slots.iter_mut().for_each(|s| s.answering = true);
+        let got = join(&mut listener, 2, COOKIE_NOW + 10 * GRACE, b"", &mut tx);
+        assert!(matches!(got, Delivery::Dropped));
+
+        listener.slots.iter_mut().for_each(|s| s.answering = false);
+        listener.set_cookie_key(None);
+        let syn = from_caller([10, 8, 1, 1], 9, 0, SYN);
+        let got = listener.deliver(
+            &syn,
+            [9; 6],
+            &mut |_, _| 0,
+            COOKIE_NOW + 10 * GRACE,
+            &mut tx,
+        );
+        assert!(matches!(got, Delivery::Dropped) && listener.displaced == 0);
+    }
+
+    /// Through `serve`: four peers that completed the handshake and say nothing, then a real
+    /// client. Its SYN is dropped while they are fresh and it is answered once one is stale,
+    /// well before any of them overstays.
+    #[test]
+    fn a_real_client_gets_past_four_silent_peers() {
+        let mut tx = [0u8; TX_BUF_MIN];
+        let mut listener = full([1, 2, 3, 4], &mut tx);
+        let link = dialer::Dialer::new(dialer::Peer::Asks);
+        let mut request = [0u8; 16];
+        let mut tick = COOKIE_NOW;
+        let got = serve_once(
+            &link,
+            &mut listener,
+            ServePlan {
+                peer_ticks: 100 * GRACE,
+                ..dialer::PLAN
+            },
+            &mut |_, _| 0,
+            &mut request,
+            dialer::ANSWER,
+            &mut || {
+                tick += 1;
+                tick
+            },
+        );
+        assert!(got.is_ok_and(|s| s.peer == dialer::CALLER), "{got:?}");
+        assert!(link.answered(dialer::ANSWER));
+        assert_eq!(listener.slots.iter().filter(|s| s.answering).count(), 1);
+        assert!(tick >= COOKIE_NOW + GRACE);
+        assert_eq!((listener.displaced, listener.overstayed), (1, 0));
     }
 
     /// The same acknowledgement again, while its connection is held, takes no second slot.
