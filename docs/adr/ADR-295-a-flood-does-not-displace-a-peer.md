@@ -33,7 +33,7 @@ connected and heard nothing, because a listener sent nothing to an unknown ackno
 * **An acknowledgement of nothing held is reset** (RFC 793), at most `RESET_BURST` = 4 per
   `RESET_WINDOW_RTOS` = 5 initial timeouts, with or without cookies. A peer that was replaced or
   expired now learns it. A bad cookie is also counted (`cookies_refused`).
-* **The time counter and MSS.** No MSS index is encoded. This stack reads no option on either path
+* **No MSS index is encoded.** This stack reads no option on either path
   and never sends more than 536 bytes, so there is nothing to remember.
 * **No per-address limit.** It would have to allow at least two connections (the live gate dials two
   from one address), so two addresses would still fill the backlog, and every client behind one
@@ -49,7 +49,7 @@ connected and heard nothing, because a listener sent nothing to an unknown ackno
 * Each new check was run against broken code (cookie path off, refusal skipped, each hashed field
   left out, no rate bound, no eviction on acknowledgement) and failed.
 * Host: with four established peers a SYN and a valid acknowledgement are both dropped, and nothing
-  is reset.
+  is reset; a replayed acknowledgement takes no second slot; a clock-seeded secret gives no key.
 
 ## What this is not
 
@@ -65,5 +65,8 @@ connected and heard nothing, because a listener sent nothing to an unknown ackno
 * **Four peers that complete a handshake and stay silent fill the backlog** for up to 30 s each,
   and a flood from real addresses can do that.
 * **A flood still costs time**: one hash, one SYN+ACK sent to the forged address, per SYN.
+* **A stream of bad acknowledgements spends the reset budget**, so a displaced peer may not be
+  told. Each bad acknowledgement costs two hashes.
+* **The inference mode's keyed listener is not run by any test**: the host door has no key.
 * **No hostile inbound traffic live.** QEMU's user network cannot deliver it, so
   `scripts/tcp-e2e.sh` does not reach the stateless path.

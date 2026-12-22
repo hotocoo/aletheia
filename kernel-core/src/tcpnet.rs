@@ -2203,6 +2203,34 @@ mod tests {
         assert_eq!((listener.cookies_refused, listener.resets_sent), (0, 0));
     }
 
+    /// The same acknowledgement again, while its connection is held, takes no second slot.
+    #[test]
+    fn a_replayed_cookie_takes_no_second_slot() {
+        let mut tx = [0u8; TX_BUF_MIN];
+        let mut listener = Listener::new(dialer::LISTENER, dialer::LISTEN_PORT, dialer::RTO);
+        listener.set_cookie_key(Some([7; SECRET_LEN]));
+        let good = cookie_ack(take_cookie(&mut listener, &mut tx).unwrap());
+        assert!(opens(&mut listener, &good, COOKIE_NOW, &mut tx));
+        let admitted = listener.admitted;
+        let again = listener.deliver(&good, dialer::STATION, &mut |_, _| 0, COOKIE_NOW, &mut tx);
+        assert!(matches!(again, Delivery::Slot(..)));
+        assert_eq!(listener.admitted, admitted);
+        assert_eq!(listener.slots.iter().filter(|s| s.taken()).count(), 1);
+    }
+
+    /// Only a secret from the entropy source keys cookies, and never as itself.
+    #[test]
+    fn cookies_are_keyed_only_from_entropy() {
+        use crate::netguard::NetSecret;
+        assert_eq!(NetSecret::new(Err("no device"), 5).cookie_key(), None);
+        let key = |byte| {
+            NetSecret::new(Ok([byte; SECRET_LEN]), 0)
+                .cookie_key()
+                .unwrap()
+        };
+        assert!(key(1) != [1; SECRET_LEN] && key(1) != key(2));
+    }
+
     /// A link records what was sent and plays back a list of arrivals.
     struct Scripted {
         sent: core::cell::RefCell<alloc::vec::Vec<alloc::vec::Vec<u8>>>,
