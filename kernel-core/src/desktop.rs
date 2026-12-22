@@ -47,6 +47,9 @@ use crate::Hal;
 /// terminal/editor byte; Ctrl+Tab is consumed here before it can reach the focused application.
 use crate::vinput::KEY_TAB;
 
+/// Attempts [`Desktop::recovery_check`] allows: a loaded emulator host can stall one device command
+/// past [`crate::virtiogpu::RECOVERY_BUDGET_NS`], and the live pump would try again too.
+const RECOVERY_CHECK_TRIES: usize = 3;
 /// Linux keycode for `a`, the key [`Desktop::recovery_check`] types.
 const KEY_A: u16 = 30;
 /// Linux keycode for Enter, reserved with Ctrl+Alt as the desktop maximize toggle.
@@ -2345,7 +2348,7 @@ impl<H: VirtioHal + Hal, T: Transport + ConfigWrite> Desktop<H, T> {
 
     /// The boot's proof that THIS desktop survives losing its display (ADR-299). The wedge is
     /// forced, since QEMU always answers, and the back-off is skipped, so the check costs one
-    /// attempt and no wait. Run it before anyone is typing: it types an `a` and a `?` and takes
+    /// attempt (up to [`RECOVERY_CHECK_TRIES`] on a stalled host) and no wait. Run it before anyone is typing: it types an `a` and a `?` and takes
     /// both back.
     ///
     /// # Safety
@@ -2376,11 +2379,17 @@ impl<H: VirtioHal + Hal, T: Transport + ConfigWrite> Desktop<H, T> {
         self.term_write(b"\x08");
         // A frame command tried while down would be refused by the driver and counted.
         let quiet = self.gpu.cmds_sent() == sent && self.gpu.local_refusals() == refused;
-        self.gpu.retry_now();
-        self.pump(frames_free, frames_total);
-        // Create, attach, scanout, then the whole frame's transfer and flush.
-        let back =
-            !self.display_down() && self.gpu.recoveries() == 1 && self.gpu.cmds_sent() == sent + 5;
+        let mut back = false;
+        for _ in 0..RECOVERY_CHECK_TRIES {
+            let sent = self.gpu.cmds_sent();
+            self.gpu.retry_now();
+            self.pump(frames_free, frames_total);
+            if !self.display_down() {
+                // Create, attach, scanout, then the whole frame's transfer and flush.
+                back = self.gpu.recoveries() == 1 && self.gpu.cmds_sent() == sent + 5;
+                break;
+            }
+        }
         self.gpu.forget_outage();
         match (down, typed, written, quiet, back) {
             (false, ..) => Err("the desktop did not report the display down"),

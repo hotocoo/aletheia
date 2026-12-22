@@ -52,7 +52,7 @@ refusal, so one silent command left the screen dark until reboot.
   is forced and `pump` driven; the display reads down; a key reaches the terminal and a terminal
   write lands; no frame command is sent or tried; the next pump sends exactly the five recovery
   commands and reports one recovery. `vm-e2e.sh`, `vm-e2e-riscv.sh` and `smoke-test.sh` require its
-  line. It skips the back-off, so it adds one attempt to the boot and no wait, and it clears the
+  line. It skips the back-off, so it adds one attempt to the boot (up to three on a stalled host) and no wait, and it clears the
   outage record afterwards. On riscv64, removing `recover_tick` from `pump` failed it, and so did
   removing the skip in `show_frame`.
 * `vinput-e2e.sh` asserts `display: up, 0 recoveries` on a live, pumping desktop.
