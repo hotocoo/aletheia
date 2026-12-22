@@ -421,6 +421,11 @@ pub struct Xhci<H: VirtioHal, R: NvmeRegs> {
     /// One per bank.
     slot: [u8; 2],
     hub: Option<Hub>,
+    /// The first hub, or device behind one, the boot search passed over, for the operator.
+    passed: Option<UsbNotice>,
+    /// Root ports whose device said it is a hub. A keyboard leaving does not send us to them: a
+    /// spare hub would take the place of the one the keyboard was behind.
+    hubs_seen: [bool; 256],
     /// Per bank: the slot and endpoint of its interrupt transfer, and its completion when that
     /// arrived while something else was being waited for. One transfer is in flight per endpoint.
     watch: [(u8, u8); 2],
@@ -499,6 +504,8 @@ impl<H: VirtioHal, R: NvmeRegs> Xhci<H, R> {
             frames: [[0; 5]; 2],
             slot: [0; 2],
             hub: None,
+            passed: None,
+            hubs_seen: [false; 256],
             watch: [(0, 0); 2],
             held: [None; 2],
             enum_port: 0,
@@ -1171,13 +1178,32 @@ impl<H: VirtioHal, R: NvmeRegs> Xhci<H, R> {
         &mut self,
         port: u8,
     ) -> Result<Option<Keyboard>, (BindStage, XhciError)> {
+        self.open_port(port, false, &mut false)
+    }
+
+    /// [`Self::try_port`], telling the caller whether the device said it is a hub. `let_go`: a
+    /// held hub is given up for a new one even with devices on it, none being a keyboard.
+    unsafe fn open_port(
+        &mut self,
+        port: u8,
+        let_go: bool,
+        is_hub: &mut bool,
+    ) -> Result<Option<Keyboard>, (BindStage, XhciError)> {
         let mut dev = self.address(port).map_err(|e| (BindStage::Address, e))?;
         let class = self
             .device_class(&mut dev)
             .map_err(|e| (BindStage::Describe, e))?;
         if class == CLASS_HUB {
-            if self.hub.is_some() {
-                return Err((BindStage::Describe, XhciError::SecondHub));
+            *is_hub = true;
+            self.hubs_seen[port as usize] = true;
+            if let Some(held) = &self.hub {
+                // An empty hub is let go: the new one may have the keyboard.
+                if !let_go && held.connected != 0 {
+                    return Err((BindStage::Describe, XhciError::SecondHub));
+                }
+                self.hub = None;
+                self.release_bank(HUB)
+                    .map_err(|e| (BindStage::Describe, e))?;
             }
             self.setup_hub(dev)?;
             return Ok(None);
@@ -1429,22 +1455,49 @@ impl<H: VirtioHal, R: NvmeRegs> Xhci<H, R> {
         let Some(hub) = self.hub.as_mut() else {
             return Ok(None);
         };
-        let (ports, connected) = (hub.ports, hub.connected);
+        let (root, ports, connected) = (hub.dev.port, hub.ports, hub.connected);
         hub.settle = [0; HUB_MAX_PORTS as usize];
         pause::<H>(DEBOUNCE_NS);
-        let mut refused = None;
         for port in (1..=ports).filter(|p| connected & 1 << p != 0) {
             match self.try_hub_port(port) {
                 Ok(kb) => return Ok(Some(kb)),
                 Err((stage, e)) => {
                     self.release().map_err(|e| (BindStage::Address, e))?;
-                    if !passed_over(e) {
-                        refused.get_or_insert((stage, e));
+                    // The controller's lie, not the hub's.
+                    if e == XhciError::Unexpected {
+                        return Err((stage, e));
+                    }
+                    if e != XhciError::NotKeyboard {
+                        self.pass_over(root, port, stage, e);
+                    }
+                    // A hub that no longer answers is not held.
+                    if !self.hub_answers() {
+                        self.release_hub().map_err(|e| (BindStage::Address, e))?;
+                        break;
                     }
                 }
             }
         }
-        refused.map_or(Ok(None), Err)
+        Ok(None)
+    }
+
+    unsafe fn hub_answers(&mut self) -> bool {
+        let Some(mut hub) = self.hub.take() else {
+            return false;
+        };
+        let answers = self.hub_status(&mut hub.dev, 0).is_ok();
+        self.hub = Some(hub);
+        answers
+    }
+
+    /// Name what the boot search passed over; the first one is kept.
+    fn pass_over(&mut self, port: u8, hub_port: u8, stage: BindStage, error: XhciError) {
+        self.passed.get_or_insert(UsbNotice::GaveUp {
+            port,
+            hub_port,
+            stage,
+            error,
+        });
     }
 
     /// Try each connected root port in turn and configure the first HID boot keyboard found. A
@@ -1458,23 +1511,39 @@ impl<H: VirtioHal, R: NvmeRegs> Xhci<H, R> {
     /// The controller must be running (after [`Self::init`]).
     pub unsafe fn bind_keyboard(&mut self) -> Result<Option<Keyboard>, (BindStage, XhciError)> {
         let mut refused = None;
+        // The last hub that was set up and had no keyboard.
+        let mut spare = None;
         for port in 1..=self.max_ports() {
             if self.portsc(port) & PORTSC_CCS == 0 {
                 continue;
             }
-            let found = match self.try_port(port) {
+            let mut is_hub = false;
+            let found = match self.open_port(port, true, &mut is_hub) {
                 Ok(None) => self.bind_behind_hub(),
                 found => found,
             };
             match found {
                 Ok(Some(kb)) => return Ok(Some(kb)),
-                Ok(None) => {}
+                Ok(None) => spare = self.hub.as_ref().map(|h| h.dev.port).or(spare),
                 Err((stage, e)) => {
                     self.release().map_err(|e| (BindStage::Address, e))?;
-                    if !passed_over(e) {
+                    // A hub never fails the boot: such a machine booted before hubs were
+                    // driven.
+                    if is_hub && e != XhciError::Unexpected {
+                        self.pass_over(port, 0, stage, e);
+                    } else if !passed_over(e) {
                         refused.get_or_insert((stage, e));
                     }
                 }
+            }
+        }
+        // A spare hub given up for one that then failed is set up again, to see a later plug.
+        if let (None, Some(port)) = (&self.hub, spare) {
+            if self.open_port(port, true, &mut false).is_err() {
+                self.release().map_err(|e| (BindStage::Address, e))?;
+            }
+            if let Some(hub) = self.hub.as_mut() {
+                hub.settle = [0; HUB_MAX_PORTS as usize];
             }
         }
         refused.map_or(Ok(None), Err)
@@ -1730,6 +1799,9 @@ pub unsafe fn device_suite<H: VirtioHal, R: NvmeRegs, F: FnMut(usize, bool, &str
         x.dma_gate_refuses_unregistered()
     );
     let bound = x.bind_keyboard();
+    if let Some(passed) = x.passed.take() {
+        log(n, true, &alloc::format!("xhci: passed over, {passed}"));
+    }
     if matches!(bound, Ok(None)) {
         return Ok(0);
     }
@@ -1871,6 +1943,8 @@ impl<H: VirtioHal, R: NvmeRegs> KeyboardInput<H, R> {
     pub fn new(mut x: Xhci<H, R>, kb: Option<Keyboard>) -> Self {
         // Whatever changed while nobody was looking is read on the first poll.
         x.rescan = true;
+        let mut notices = VecDeque::with_capacity(NOTICES);
+        notices.extend(x.passed.take());
         let settle = alloc::vec![0; x.max_ports() as usize];
         KeyboardInput {
             x,
@@ -1881,7 +1955,7 @@ impl<H: VirtioHal, R: NvmeRegs> KeyboardInput<H, R> {
             keys: Keys::EMPTY,
             at: 0,
             settle,
-            notices: VecDeque::with_capacity(NOTICES),
+            notices,
             failed: None,
         }
     }
@@ -1948,6 +2022,7 @@ impl<H: VirtioHal, R: NvmeRegs> KeyboardInput<H, R> {
                 let mut sc = self.x.portsc(port);
                 if sc & PORTSC_CHANGES != 0 {
                     self.x.ack_port(port, sc);
+                    self.x.hubs_seen[port as usize] = false;
                     self.settle[port as usize - 1] = now;
                     // A change between the read and the clear raises no further event, so decide
                     // from the state after the clear.
@@ -2032,6 +2107,7 @@ impl<H: VirtioHal, R: NvmeRegs> KeyboardInput<H, R> {
     }
 
     fn attach(&mut self, port: u8, hub_port: u8) {
+        let held = self.hub_root();
         // SAFETY: the controller is running: it is halted only by `fail`, and then nothing polls.
         let found = unsafe {
             if hub_port == 0 {
@@ -2059,6 +2135,9 @@ impl<H: VirtioHal, R: NvmeRegs> KeyboardInput<H, R> {
                     stage,
                     error,
                 });
+                if let (Some(old), None) = (held, self.hub_root()) {
+                    self.settle[old as usize - 1] = H::now_ns().max(1);
+                }
             }
         }
     }
@@ -2077,7 +2156,10 @@ impl<H: VirtioHal, R: NvmeRegs> KeyboardInput<H, R> {
         self.note(UsbNotice::Detached { port, hub_port });
         let now = H::now_ns().max(1);
         for p in 1..=self.x.max_ports() {
-            if (hub_port != 0 || p != port) && self.x.portsc(p) & PORTSC_CCS != 0 {
+            if (hub_port != 0 || p != port)
+                && !self.x.hubs_seen[p as usize]
+                && self.x.portsc(p) & PORTSC_CCS != 0
+            {
                 self.settle[p as usize - 1] = now;
             }
         }
@@ -2112,6 +2194,16 @@ impl<H: VirtioHal, R: NvmeRegs> KeyboardInput<H, R> {
             return self.fail(e);
         }
         self.note(UsbNotice::HubDetached { port });
+        // Unplugged: a hub refused as the second one may now be taken.
+        if self.x.portsc(port) & PORTSC_CCS == 0 {
+            let now = H::now_ns().max(1);
+            let bound = self.kb.as_ref().map(|k| k.dev.port);
+            for p in 1..=self.x.max_ports() {
+                if Some(p) != bound && self.x.portsc(p) & PORTSC_CCS != 0 {
+                    self.settle[p as usize - 1] = now;
+                }
+            }
+        }
     }
 
     fn note(&mut self, notice: UsbNotice) {

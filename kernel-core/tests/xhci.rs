@@ -84,6 +84,16 @@ struct Faults {
     hub_reset_hangs: bool,
     /// The device behind the hub says it is a hub.
     child_is_hub: bool,
+    /// Every hub class request stalls.
+    hub_stalls: bool,
+    /// No hub class request is ever answered.
+    hub_silent: bool,
+    /// The hub answers until a port is to be reset, then nothing.
+    hub_silent_from_reset: bool,
+    /// A second hub, on [`HUB2_ROOT`].
+    second_hub: bool,
+    /// The second hub stalls every class request.
+    second_hub_stalls: bool,
     /// The keyboard sends this report while the next hub request is being answered.
     press_during_hub_request: Option<[u8; 8]>,
 }
@@ -157,6 +167,8 @@ struct Sim {
     dev: [Dev; 8],
     /// The hub's ports: (wPortStatus, wPortChange).
     hub_ports: [(u16, u16); HUB_PORTS],
+    /// The second hub's ports.
+    hub2_ports: [(u16, u16); HUB_PORTS],
     /// Slot Context dwords 0..3 as given to each Address Device and Configure Endpoint.
     addressed: Vec<[u32; 3]>,
     configured: Vec<[u32; 3]>,
@@ -165,6 +177,8 @@ struct Sim {
 const HUB_PORTS: usize = 4;
 /// The root port index the simulated hub is on.
 const HUB_ROOT: usize = 1;
+/// The root port index of the second hub.
+const HUB2_ROOT: usize = 3;
 
 /// One device slot: where its device is and its two rings.
 #[derive(Default)]
@@ -193,6 +207,9 @@ impl Sim {
         }
         if let Some(speed) = f.hub {
             s.portsc[HUB_ROOT] = 1 | 1 << 9 | speed << 10;
+        }
+        if f.second_hub {
+            s.portsc[HUB2_ROOT] = 1 | 1 << 9 | 1 << 10;
         }
         s.f = f;
         s
@@ -248,7 +265,9 @@ impl Sim {
     }
 
     fn is_hub(&self, n: usize) -> bool {
-        self.f.hub.is_some() && self.dev[n].root == HUB_ROOT && self.dev[n].route == 0
+        let hub_here = (self.f.hub.is_some() && self.dev[n].root == HUB_ROOT)
+            || (self.f.second_hub && self.dev[n].root == HUB2_ROOT);
+        hub_here && self.dev[n].route == 0
     }
 
     /// Something plugged into hub port `p` (1-based) with these `wPortStatus` speed bits.
@@ -256,6 +275,15 @@ impl Sim {
         self.hub_ports[p - 1].0 = 1 | 1 << 8 | speed_bits;
         self.hub_ports[p - 1].1 |= 1;
         self.hub_deliver();
+    }
+
+    /// The ports of the hub on root port index `root`.
+    fn ports_of(&mut self, root: usize) -> &mut [(u16, u16); HUB_PORTS] {
+        if root == HUB2_ROOT {
+            &mut self.hub2_ports
+        } else {
+            &mut self.hub_ports
+        }
     }
 
     fn unplug_child(&mut self, p: usize) {
@@ -276,6 +304,7 @@ impl Sim {
         let Some(n) = self.slot_at(true) else {
             return;
         };
+        let ports = *self.ports_of(self.dev[n].root);
         let d = &mut self.dev[n];
         if d.pending.is_none() {
             if let Some((at, param, status, _)) = d.intr.next() {
@@ -283,7 +312,7 @@ impl Sim {
             }
         }
         let bitmap = (0..HUB_PORTS)
-            .filter(|&i| self.hub_ports[i].1 != 0)
+            .filter(|&i| ports[i].1 != 0)
             .fold(0u8, |b, i| b | 1 << (i + 1));
         if bitmap == 0 {
             return;
@@ -296,7 +325,10 @@ impl Sim {
     }
 
     /// The hub's answer to a request, `None` for a stall.
-    fn hub_request(&mut self, req: [u8; 8]) -> Option<Vec<u8>> {
+    fn hub_request(&mut self, root: usize, req: [u8; 8]) -> Option<Vec<u8>> {
+        if self.f.hub_stalls || (root == HUB2_ROOT && self.f.second_hub_stalls) {
+            return None;
+        }
         let value = u16::from_le_bytes([req[2], req[3]]);
         let port = req[4] as usize;
         if let Some(r) = self.f.press_during_hub_request.take() {
@@ -313,7 +345,7 @@ impl Sim {
             ),
             (0xA0, 0) => Some(vec![0; 4]),
             (0xA3, 0) => {
-                let (status, change) = self.hub_ports[port - 1];
+                let (status, change) = self.ports_of(root)[port - 1];
                 let mut v = [status.to_le_bytes(), change.to_le_bytes()].concat();
                 if self.f.short_hub_status {
                     v.truncate(2);
@@ -321,15 +353,16 @@ impl Sim {
                 Some(v)
             }
             (0x23, 3) => {
-                let p = &mut self.hub_ports[port - 1];
-                if value == 4 && p.0 & 1 != 0 && !self.f.hub_reset_hangs {
+                let hangs = self.f.hub_reset_hangs;
+                let p = &mut self.ports_of(root)[port - 1];
+                if value == 4 && p.0 & 1 != 0 && !hangs {
                     p.0 |= 2;
                     p.1 |= 1 << 4;
                 }
                 Some(vec![])
             }
             (0x23, 1) => {
-                self.hub_ports[port - 1].1 &= !(1 << (value - 16));
+                self.ports_of(root)[port - 1].1 &= !(1 << (value - 16));
                 Some(vec![])
             }
             _ => None,
@@ -498,6 +531,14 @@ impl Sim {
                     let (rt, rq) = (req[0], req[1]);
                     let value = u16::from_le_bytes([req[2], req[3]]);
                     let hub = self.is_hub(n);
+                    if hub && rt & 0x60 == 0x20 {
+                        self.f.hub_silent |=
+                            self.f.hub_silent_from_reset && (rt, rq, value) == (0x23, 3, 4);
+                        if self.f.hub_silent {
+                            self.dev[n].data = None;
+                            continue;
+                        }
+                    }
                     let behind = self.dev[n].route != 0;
                     let reply: Option<Vec<u8>> = match (rt, rq) {
                         (0x80, 6) => match value >> 8 {
@@ -519,7 +560,7 @@ impl Sim {
                             self.protocol = Some(value);
                             Some(vec![])
                         }
-                        _ if hub => self.hub_request(req),
+                        _ if hub => self.hub_request(self.dev[n].root, req),
                         _ => None,
                     };
                     let Some(reply) = reply else {
@@ -1328,11 +1369,16 @@ fn a_hub_that_lies_is_given_up_and_holds_no_slot() {
     ];
     for (i, f) in bad.into_iter().enumerate() {
         let (mut x, regs) = up(f);
-        // A hub this driver does not drive is passed over at boot (ADR-228); one that lies fails.
-        let passed = matches!(i, 0..=2 | 7);
-        assert_eq!(unsafe { x.bind_keyboard() }.is_ok(), passed, "case {i}");
+        // Whatever the hub does, the boot search goes on and nothing is left enabled.
+        let regions = x.dma_regions();
+        assert!(matches!(unsafe { x.bind_keyboard() }, Ok(None)), "case {i}");
+        assert_eq!(x.dma_regions(), regions, "case {i}");
         assert_eq!(regs.0.borrow().slots, 0, "case {i}");
         let mut input = KeyboardInput::new(x, None);
+        assert!(
+            matches!(input.take_notice(), Some(UsbNotice::GaveUp { port: 2, .. })),
+            "case {i}: the kept machine names what boot passed over"
+        );
         let speed = regs.0.borrow().f.hub.unwrap();
         regs.0.borrow_mut().port_change(HUB_ROOT, 1 | speed << 10);
         let notices = settle(&mut input).1;
@@ -1405,4 +1451,128 @@ fn a_hub_that_turns_bad_takes_its_keyboard_with_it_and_is_not_retried() {
     );
     assert_eq!(regs.0.borrow().slots, 0);
     assert_eq!(input.failed(), None);
+}
+
+#[test]
+fn a_hub_that_stalls_goes_silent_or_lies_does_not_fail_the_boot() {
+    let desc = |d: &[u8]| Faults {
+        hub_desc: Some(d.to_vec()),
+        ..hub(1)
+    };
+    let bad = [
+        Faults {
+            hub_stalls: true,
+            ..hub(1)
+        },
+        Faults {
+            hub_silent: true,
+            ..hub(1)
+        },
+        Faults {
+            hub_silent_from_reset: true,
+            ..hub(1)
+        },
+        desc(&[9, 0x29, 255, 0, 0, 1, 0, 0, 0xFF]),
+        desc(&[200, 0x29, 4, 0, 0, 1, 0, 0, 0xFF]),
+    ];
+    for (i, f) in bad.into_iter().enumerate() {
+        // Alone: the suite passes over it by name and skips.
+        let regs = SimRegs::new(f.clone());
+        regs.0.borrow_mut().hub_ports[2] = (1 | 1 << 8, 1);
+        let mut named = false;
+        let r = unsafe {
+            device_suite::<HostHal, _, _>(regs.clone(), MAP_LEN, &mut |_, ok, name| {
+                named |= ok && name.contains("passed over, port 2");
+            })
+        };
+        assert_eq!(r, Ok(0), "case {i}");
+        assert!(named, "case {i}");
+        assert_eq!(regs.0.borrow().slots, 0, "case {i}");
+        // With a keyboard on a later root port: found, and only its slot is enabled.
+        let (mut x, regs) = up(f);
+        regs.0.borrow_mut().hub_ports[2] = (1 | 1 << 8, 1);
+        regs.0.borrow_mut().portsc[4] = 1 | 1 << 9 | 3 << 10;
+        let regions = x.dma_regions();
+        let kb = unsafe { x.bind_keyboard() }.expect("boot").expect("found");
+        assert_eq!((kb.dev.port, kb.dev.hub_port), (5, 0), "case {i}");
+        assert_eq!(regs.0.borrow().slots, 1, "case {i}");
+        assert_eq!(x.dma_regions(), regions, "case {i}");
+    }
+}
+
+fn two_hubs() -> Faults {
+    Faults {
+        second_hub: true,
+        ..hub(1)
+    }
+}
+
+#[test]
+fn an_empty_hub_does_not_hide_a_keyboard_behind_another() {
+    // At boot, past an empty hub.
+    let (mut x, regs) = up(two_hubs());
+    regs.0.borrow_mut().hub2_ports[0] = (1 | 1 << 8, 1);
+    let kb = unsafe { x.bind_keyboard() }.expect("boot").expect("found");
+    assert_eq!((kb.dev.port, kb.dev.hub_port), (4, 1));
+    assert_eq!(regs.0.borrow().slots, 2, "one hub and the keyboard");
+
+    // Neither has one, and the second cannot be read: the first is set up again.
+    let (mut x, regs) = up(Faults {
+        second_hub_stalls: true,
+        ..two_hubs()
+    });
+    assert!(matches!(unsafe { x.bind_keyboard() }, Ok(None)));
+    assert_eq!(regs.0.borrow().slots, 1);
+    let mut input = KeyboardInput::new(x, None);
+    settle(&mut input);
+    regs.0.borrow_mut().plug_child(3, FULL);
+    assert_eq!(settle(&mut input).1, [BEHIND]);
+}
+
+#[test]
+fn a_second_hub_is_refused_by_name_while_the_first_is_in_use() {
+    let (mut input, regs) = hubbed(hub(1));
+    // Something that is not a keyboard on the first hub.
+    regs.0.borrow_mut().f.mouse = true;
+    regs.0.borrow_mut().plug_child(3, FULL);
+    settle(&mut input);
+    regs.0.borrow_mut().f.second_hub = true;
+    regs.0.borrow_mut().plug(HUB2_ROOT);
+    let notices = settle(&mut input).1;
+    assert!(
+        matches!(
+            notices[..],
+            [UsbNotice::GaveUp {
+                port: 4,
+                error: XhciError::SecondHub,
+                ..
+            }]
+        ),
+        "{notices:?}"
+    );
+    assert_eq!(regs.0.borrow().slots, 1, "the first hub alone");
+    // A keyboard pulled from the first hub and put back is still seen: the spare does not take over.
+    {
+        let mut sim = regs.0.borrow_mut();
+        sim.f.mouse = false;
+        sim.unplug_child(3);
+        sim.plug_child(3, FULL);
+    }
+    assert_eq!(settle(&mut input).1, [BEHIND]);
+    regs.0.borrow_mut().unplug_child(3);
+    assert_eq!(settle(&mut input).1, [BEHIND_GONE]);
+    regs.0.borrow_mut().plug_child(3, FULL);
+    assert_eq!(settle(&mut input).1, [BEHIND]);
+    regs.0.borrow_mut().unplug_child(3);
+    assert_eq!(settle(&mut input).1, [BEHIND_GONE]);
+    // Once the first is unplugged, the second is taken.
+    regs.0.borrow_mut().unplug(HUB_ROOT);
+    assert_eq!(
+        settle(&mut input).1,
+        [
+            UsbNotice::HubDetached { port: 2 },
+            UsbNotice::HubAttached { port: 4, ports: 4 }
+        ]
+    );
+    assert_eq!(regs.0.borrow().slots, 1);
 }
