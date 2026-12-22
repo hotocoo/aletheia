@@ -37,8 +37,13 @@ a run made every `wfi` return at once.
   while a program's read is served, ends that program and a spinner, the two bytes remain, and every
   frame and heap byte comes back.
 * `scripts/console-e2e.sh` on the three processors: once the console says a blocking run is on, a
-  line and Ctrl-C typed over serial end all four spinners by name and the line then runs. On
-  aarch64 a line typed during `run spin` leaves it more slices than the timer ended.
+  line and Ctrl-C typed over serial end all four spinners by name and the line then runs. Run twice
+  on a host at load 80, this step passed on aarch64 and riscv64; x86-64 stopped before the console
+  at an older timing check of its boot suite.
+* aarch64 boot suite, one more invariant: the UART's interrupt, made pending by software while a
+  read is served, is taken in the program and leaves it more slices than its calls and its timer
+  ends account for. The console gate first judged this by a line typed during `run spin`; under
+  load the byte missed the run, so the proof moved here.
 
 ## What not
 

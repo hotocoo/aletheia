@@ -715,6 +715,8 @@ const GICD_BASE: usize = 0x0800_0000;
 const GICC_BASE: usize = 0x0801_0000;
 const GICD_CTLR: usize = 0x000;
 const GICD_ISENABLER: usize = 0x100;
+const GICD_ISPENDR: usize = 0x200;
+const GICD_ITARGETSR: usize = 0x800;
 const GICD_ICENABLER: usize = 0x180;
 const GICD_IPRIORITYR: usize = 0x400;
 const GICC_CTLR: usize = 0x000;
@@ -773,6 +775,19 @@ fn gic_init() {
     );
     gicc_w32(GICC_PMR, 0xF0);
     gicc_w32(GICC_CTLR, 1);
+}
+
+/// Make the console's interrupt pending for this CPU, as a byte arriving would (boot suite only).
+fn pend_console_irq() {
+    let id = crate::conirq::UART_INTID as usize;
+    // SAFETY: IPRIORITYR and ITARGETSR are byte-addressed per INTID; both are valid Device registers.
+    unsafe {
+        // Below the timer's priority, and CPU 0, as `conirq::init` sets them.
+        core::ptr::write_volatile((GICD_BASE + GICD_IPRIORITYR + id) as *mut u8, 0x10);
+        core::ptr::write_volatile((GICD_BASE + GICD_ITARGETSR + id) as *mut u8, 0x01);
+    }
+    gicd_w32(GICD_ISENABLER + (id / 32) * 4, 1 << (id % 32));
+    gicd_w32(GICD_ISPENDR + (id / 32) * 4, 1 << (id % 32));
 }
 
 /// Tear the GIC + timer back down so the later benchmark (EL1, IRQ-masked) is unperturbed.
@@ -3804,6 +3819,34 @@ pub fn selftest() -> Result<u32, (u32, &'static str)> {
             check!(
                 frames::free_count() == frames0 && crate::heap::live_bytes() == heap0,
                 "interrupt: an interrupted run gives back every frame and heap byte"
+            );
+        }
+        // The console's interrupt is not the program's time (ADR-293). It is made pending by software
+        // while a read is served, so it is taken in the program that asked, not whenever a byte lands.
+        {
+            use kernel_core::fs::FsError;
+            struct Pending(bool);
+            impl kernel_core::progout::ProgramServices for Pending {
+                fn read_object(&mut self, _: &str, _: &mut [u8]) -> Result<usize, FsError> {
+                    if self.0 {
+                        pend_console_irq();
+                    }
+                    Ok(0)
+                }
+            }
+            let unspent = |pend: bool| {
+                let p = judge(USERLAND_PROBE, t).ok()?;
+                let r = run_program(&p, b"loop16", &mut Pending(pend), PROGRAM_SLICES)?;
+                r.exited.then_some(r.slices - r.preempted)
+            };
+            let (quiet, typed) = (unspent(false), unspent(true));
+            gicd_w32(
+                GICD_ICENABLER + (crate::conirq::UART_INTID as usize / 32) * 4,
+                1 << (crate::conirq::UART_INTID % 32),
+            );
+            check!(
+                quiet.is_some() && typed > quiet,
+                "interrupt: a console interrupt taken while a program runs is not charged to its budget"
             );
         }
         // Sleep (ADR-287). Time is only ever asserted from below: a loaded host makes it longer. The

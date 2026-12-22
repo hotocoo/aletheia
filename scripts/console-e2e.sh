@@ -28,8 +28,6 @@ BODY="the OS you can sit in front of"
 WROTE="wrote 30 bytes to manifesto"
 # `kernel_core::jobs::RUNNING_NOTICE`: the console is watching for Ctrl-C.
 RUNNING_NOTICE="console: a blocking run is on"
-# The timer slices a blocking program gets (`PROGRAM_SLICES`).
-PROGRAM_SLICES=64
 
 # Drive one session: boot the machine, WAIT FOR ITS PROMPT, then type.
 #
@@ -228,13 +226,6 @@ check_session() {
       || { echo "  FAIL [$label/first] the line typed during the interrupted run did not execute"; bad=1; }
     grep -aq "wrote 4 bytes to charged" <<<"$log" \
       || { echo "  FAIL [$label/first] the line typed during run spin did not execute"; bad=1; }
-    # aarch64 takes the UART interrupt from the running program: that slice is not charged to its
-    # budget, so more slices are reported than the timer ended (ADR-293).
-    if [ "$label" = aarch64 ]; then
-      grep -aE "run: spin did not exit: abandoned after [0-9]+ slice\(s\), $PROGRAM_SLICES of them ended by the timer" <<<"$log" \
-        | awk -v budget="$PROGRAM_SLICES" '{ for (i = 1; i <= NF; i++) if ($i == "after") n = $(i + 1); if (n + 0 > budget + 0) found = 1 } END { exit !found }' \
-        || { echo "  FAIL [$label/first] a byte typed during run spin was charged to its budget"; bad=1; }
-    fi
     # A program that never yields is preempted by the timer and abandoned at its budget (ADR-203),
     # under the live desktop, and the console answers the next command.
     grep -Eq "run: spin did not exit: abandoned after [0-9]+ slice\(s\), 64 of them ended by the timer; the machine continues" <<<"$log" \

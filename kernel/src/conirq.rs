@@ -25,7 +25,7 @@ use kernel_core::conring::ConsoleRing;
 use crate::uart;
 
 /// PL011 UART0 on QEMU `virt`: SPI 1 → INTID 33.
-const UART_INTID: u32 = 33;
+pub(crate) const UART_INTID: u32 = 33;
 /// The EL1 physical timer's PPI on this platform (INTID 30, banked per CPU). It wakes the live
 /// desktop's pump (ADR-085): a desktop nobody ticks shows the first frame and nothing after it.
 #[cfg(feature = "interactive")]
