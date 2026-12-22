@@ -505,7 +505,7 @@ fn the_suite_holds_and_never_writes_the_boot_disk() {
             assert!(ok, "{i}: {name}")
         })
         .unwrap();
-        assert_eq!(n, 26, "invariant count changed - update the VM gates");
+        assert_eq!(n, 28, "invariant count changed - update the VM gates");
         drop(d);
         let st = sim.0.borrow();
         assert_eq!(st.disks[0].writes, 0, "the boot disk must never be written");

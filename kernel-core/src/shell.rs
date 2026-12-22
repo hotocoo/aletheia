@@ -1280,6 +1280,10 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("find PREFIX", "names beginning with PREFIX"),
     ("stat NAME", "one object's extent and length"),
     ("fsck", "check every object and the block map; changes nothing"),
+    (
+        "fsck-repair",
+        "rebuild the block map from the live entries; refused if they cannot be trusted",
+    ),
     ("cat NAME", "an object's contents"),
     ("head NAME [N]", "the first N lines (default 10)"),
     ("wc NAME", "lines, words and bytes"),
@@ -3628,8 +3632,39 @@ pub fn execute_as<H: ShellHost, D: BlockDevice>(
                 Err(e) => out(&fs_error(e)),
             }
         }
+        "fsck-repair" => {
+            if !authorize(host, role, ShellAction::Write, out) {
+                return Outcome::Continue;
+            }
+            if !rest.trim().is_empty() {
+                out("usage: fsck-repair");
+                return Outcome::Continue;
+            }
+            match fs.repair(dev, |p| outf!(out, "fsck: {}", p)) {
+                Ok(crate::fs::Repair::Done {
+                    freed: 0,
+                    claimed: 0,
+                }) => out("fsck: nothing to repair"),
+                Ok(crate::fs::Repair::Done { freed, claimed }) => outf!(
+                    out,
+                    "fsck: repaired, {} block(s) returned to free, {} marked used",
+                    freed,
+                    claimed
+                ),
+                Ok(crate::fs::Repair::Refused { blockers }) => outf!(
+                    out,
+                    "fsck: repair refused, nothing written: {} problem(s) hide which blocks are owned",
+                    blockers
+                ),
+                Err(e) => out(&fs_error(e)),
+            }
+        }
         "fsck" => {
             if !authorize(host, role, ShellAction::Inspect, out) {
+                return Outcome::Continue;
+            }
+            if !rest.trim().is_empty() {
+                out("usage: fsck");
                 return Outcome::Continue;
             }
             match fs.fsck(dev, |p| outf!(out, "fsck: {}", p)) {

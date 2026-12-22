@@ -1701,14 +1701,17 @@ fn roles_limit_what_an_account_may_do() {
     let log = feed_as(
         &host,
         &mut viewer,
-        "login eye\rc\rwhoami\rls\rwrite note hi\rhalt\rpasswd op\rpasswd eye admin\rpasswd eye\rd\rd\r",
+        "login eye\rc\rwhoami\rls\rwrite note hi\rfsck-repair\rhalt\rpasswd op\rpasswd eye admin\rpasswd eye\rd\rd\r",
         &mut fs,
         &mut dev,
     );
     assert!(log.contains("welcome, eye (viewer)"), "{log}");
     assert!(log.contains("\r\neye (viewer)\r\n"), "{log}");
-    assert!(
-        log.contains("permission denied: console.write (not for the viewer role)"),
+    // `write` and `fsck-repair` (ADR-294).
+    assert_eq!(
+        log.matches("permission denied: console.write (not for the viewer role)")
+            .count(),
+        2,
         "{log}"
     );
     assert!(
@@ -2129,4 +2132,30 @@ fn fsck_and_cat_name_a_damaged_object() {
         "{log}"
     );
     assert!(fs.stat(&dev, "other").is_err());
+}
+
+/// `fsck-repair` returns a leaked block; a viewer is refused it, and plain `fsck` writes nothing
+/// (ADR-294).
+#[test]
+fn fsck_repair_rebuilds_the_map_only_when_asked() {
+    let mut dev = device();
+    Filesystem::format(&mut dev).unwrap();
+    let mut fs = Filesystem::mount(&mut dev).unwrap();
+    fs.create(&mut dev, "plan", b"ship it\n").unwrap();
+    let mut map = [0u8; kernel_core::storage::BLOCK_SIZE];
+    dev.read_block(kernel_core::fs::BITMAP_BLOCK, &mut map)
+        .unwrap();
+    map[1] ^= 1;
+    dev.write_block(kernel_core::fs::BITMAP_BLOCK, &map)
+        .unwrap();
+    let log = drive("fsck\rfsck now\rfsck\r", &mut fs, &mut dev);
+    assert!(log.contains("usage: fsck"), "{log}");
+    assert_eq!(log.matches("fsck: 1 problem(s)").count(), 2, "{log}");
+    let log = drive("fsck-repair\rfsck\rfsck-repair\r", &mut fs, &mut dev);
+    assert!(
+        log.contains("fsck: repaired, 1 block(s) returned to free, 0 marked used"),
+        "{log}"
+    );
+    assert!(log.contains("fsck: clean, 1 object(s)"), "{log}");
+    assert!(log.contains("fsck: nothing to repair"), "{log}");
 }

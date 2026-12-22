@@ -571,7 +571,7 @@ fn the_suite_holds_over_a_512_byte_lba_namespace() {
         names.push(name.to_string());
     })
     .expect("suite");
-    assert_eq!(n, 25, "invariant count changed - update the VM gates");
+    assert_eq!(n, 27, "invariant count changed - update the VM gates");
     assert!(names[0].starts_with("nvme: controller enabled"));
     assert!(names[10].starts_with("fs: "));
     drop(dev);

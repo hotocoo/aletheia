@@ -39,7 +39,8 @@
 //!
 //! One flat namespace (no directories), one bitmap block (so at most [`MAX_DATA_BLOCKS`] data blocks),
 //! contiguous extents only (a create can fail with [`FsError::NoSpace`] on fragmentation even when the
-//! total free count would fit), no repair of a damaged object, and no
+//! total free count would fit), no repair of a damaged object ([`Filesystem::repair`] rebuilds the
+//! block map only, ADR-294), and no
 //! capability gating *inside* this module — authority is applied by wrapping the device in
 //! [`crate::device::DeviceGuard`], so the namespace is a mechanism and the policy stays in the
 //! capability engine.
@@ -201,6 +202,9 @@ pub enum Problem {
     Overlap(ObjectName, ObjectName),
     /// An object's blocks are marked free.
     Unallocated(ObjectName),
+    /// A slot not marked live still holds bytes: a removed one is all zeros, so this may be an
+    /// entry that lost its "used" flag (ADR-294).
+    Residue { slot: usize },
     /// Data blocks `first..=last` (device indexes) are marked used and no object owns them.
     Leaked { first: usize, last: usize },
     /// The object's bytes or name do not match its checksum.
@@ -220,6 +224,7 @@ impl core::fmt::Display for Problem {
                 write!(f, "{}: shares blocks with {}", b.as_str(), a.as_str())
             }
             Problem::Unallocated(n) => write!(f, "{}: its blocks are marked free", n.as_str()),
+            Problem::Residue { slot } => write!(f, "slot {slot}: not live but not empty"),
             Problem::Leaked { first, last } => {
                 write!(
                     f,
@@ -239,6 +244,16 @@ pub struct FsckSummary {
     /// Objects written before checksums: readable, not verifiable. Not a problem.
     pub unchecked: usize,
     pub problems: usize,
+}
+
+/// What [`Filesystem::repair`] did (ADR-294).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Repair {
+    /// Nothing was written: `blockers` problems leave it unknown which blocks are owned.
+    Refused { blockers: usize },
+    /// The block map now says what the live entries claim: `freed` leaked blocks returned,
+    /// `claimed` owned blocks marked used. Both zero means nothing was written.
+    Done { freed: usize, claimed: usize },
 }
 
 impl From<StorageError> for FsError {
@@ -461,6 +476,28 @@ impl Filesystem {
         })
     }
 
+    /// Set the bit of every block a live entry other than `skip` claims, so allocation never hands
+    /// out an owned block that a damaged bitmap calls free (ADR-294). An extent outside the data
+    /// area is left out: a nonsense length would otherwise claim the whole disk.
+    fn mark_claimed<D: BlockDevice>(
+        dev: &D,
+        dir: &[u8; BLOCK_SIZE],
+        skip: usize,
+        bitmap: &mut [u8; BLOCK_SIZE],
+    ) {
+        for slot in (1..=MAX_FILES).filter(|&s| s != skip) {
+            let Some((start, len)) = Self::slot_extent(dir, slot) else {
+                continue;
+            };
+            if extent_ok(dev, start, len) {
+                let first = start - FILE_DATA_START;
+                for b in first..first + len.div_ceil(BLOCK_SIZE) {
+                    Self::set_bit(bitmap, b, true);
+                }
+            }
+        }
+    }
+
     fn find_slot(dir: &[u8; BLOCK_SIZE], name: &str) -> Option<usize> {
         (1..=MAX_FILES).find(|&slot| Self::slot_is(dir, slot, name))
     }
@@ -531,6 +568,8 @@ impl Filesystem {
         let mut bitmap = self.bitmap(dev)?;
         let cap = Self::data_capacity(dev);
         let nblocks = data.len().div_ceil(BLOCK_SIZE);
+        // Slot 0 is the header, so this skips no entry.
+        Self::mark_claimed(dev, &dir, 0, &mut bitmap);
         let first = Self::find_extent(&bitmap, cap, nblocks).ok_or(FsError::NoSpace)?;
 
         // The data blocks (zero-padded to the block size — a short tail never leaks adjacent bytes).
@@ -598,6 +637,7 @@ impl Filesystem {
                 Self::set_bit(&mut bitmap, b, false);
             }
         }
+        Self::mark_claimed(dev, &dir, slot, &mut bitmap);
         let cap = Self::data_capacity(dev);
         let first = match Self::find_extent(&bitmap, cap, new_blocks) {
             Some(f) => f,
@@ -729,8 +769,51 @@ impl Filesystem {
     pub fn fsck<D: BlockDevice>(
         &self,
         dev: &D,
-        mut report: impl FnMut(Problem),
+        report: impl FnMut(Problem),
     ) -> Result<FsckSummary, FsError> {
+        Ok(self.check(dev, report)?.0)
+    }
+
+    /// Rebuild the block map from the live entries, in ONE transaction of one block (ADR-294).
+    /// No directory entry and no data block is written. Every problem [`fsck`](Self::fsck) would
+    /// report is reported; any but a wrong bit in the block map refuses the repair, because then
+    /// it is not known which blocks are owned.
+    pub fn repair<D: BlockDevice>(
+        &mut self,
+        dev: &mut D,
+        mut report: impl FnMut(Problem),
+    ) -> Result<Repair, FsError> {
+        let mut blockers = 0;
+        let (_, owned) = self.check(dev, |p| {
+            if !matches!(p, Problem::Unallocated(_) | Problem::Leaked { .. }) {
+                blockers += 1;
+            }
+            report(p);
+        })?;
+        if blockers > 0 {
+            return Ok(Repair::Refused { blockers });
+        }
+        let bitmap = self.bitmap(dev)?;
+        let (mut freed, mut claimed) = (0, 0);
+        for b in 0..MAX_DATA_BLOCKS {
+            match (Self::bit(&bitmap, b), Self::bit(&owned, b)) {
+                (true, false) => freed += 1,
+                (false, true) => claimed += 1,
+                _ => {}
+            }
+        }
+        if freed + claimed > 0 {
+            self.journal.commit(dev, &[(BITMAP_BLOCK, owned)])?;
+        }
+        Ok(Repair::Done { freed, claimed })
+    }
+
+    /// The pass behind `fsck` and `repair`: the summary, and the block map the live entries claim.
+    fn check<D: BlockDevice>(
+        &self,
+        dev: &D,
+        mut report: impl FnMut(Problem),
+    ) -> Result<(FsckSummary, [u8; BLOCK_SIZE]), FsError> {
         let dir = self.dir(dev)?;
         let bitmap = self.bitmap(dev)?;
         let mut owned = [0u8; BLOCK_SIZE];
@@ -750,6 +833,9 @@ impl Filesystem {
         };
         for slot in 1..=MAX_FILES {
             let Some((start, len)) = Self::slot_extent(&dir, slot) else {
+                if dir[slot * SLOT..(slot + 1) * SLOT].iter().any(|&b| b != 0) {
+                    found(Problem::Residue { slot });
+                }
                 continue;
             };
             objects += 1;
@@ -814,7 +900,7 @@ impl Filesystem {
         }
         sum.objects = objects;
         sum.unchecked = unchecked;
-        Ok(sum)
+        Ok((sum, owned))
     }
 
     /// Remove `name`, as ONE transaction: its data blocks are overwritten with zeros (erase on
@@ -939,6 +1025,7 @@ pub fn selftest_on<D: BlockDevice, F: FnMut(usize, bool, &str)>(
         }};
     }
     const FIRST: &str = "fs: a formatted device mounts and is empty";
+    const REPAIRS: &str = "fs: a damaged block map is detected and repaired, no object touched";
 
     // 1. A formatted device mounts, and names nothing.
     if Filesystem::format(dev).is_err() {
@@ -1135,6 +1222,60 @@ pub fn selftest_on<D: BlockDevice, F: FnMut(usize, bool, &str)>(
         finished
     );
 
+    // 16/17. Damage to the block map (ADR-294), injected on this scratch device behind the
+    //     filesystem's back: one owned block marked free, and the last block marked used.
+    let fs = Filesystem::mount(dev);
+    let target = fs.as_ref().ok().and_then(|f| f.stat(dev, "mutable").ok());
+    let mut good = [0u8; BLOCK_SIZE];
+    let ready = dev.read_block(BITMAP_BLOCK, &mut good).is_ok();
+    let (Ok(mut fs), Some(target), true) = (fs, target, ready) else {
+        log(n + 1, false, REPAIRS);
+        return Err((n + 1, REPAIRS));
+    };
+    let mut bad = good;
+    let own = target.start - FILE_DATA_START;
+    Filesystem::set_bit(&mut bad, own, false);
+    Filesystem::set_bit(&mut bad, Filesystem::data_capacity(dev) - 1, true);
+    let injected = dev.write_block(BITMAP_BLOCK, &bad).is_ok();
+    let repaired = fs.repair(dev, |_| {});
+    let mut now = [0u8; BLOCK_SIZE];
+    check!(
+        REPAIRS,
+        injected
+            && repaired
+                == Ok(Repair::Done {
+                    freed: 1,
+                    claimed: 1
+                })
+            && dev.read_block(BITMAP_BLOCK, &mut now).is_ok()
+            && now == good
+            && fs.fsck(dev, |_| {}).map(|s| s.problems) == Ok(0)
+            && fs.read(dev, "mutable").as_deref() == Ok(&other[..])
+    );
+
+    // A damaged object on top of the damaged map: the truth is unknown, so nothing is written.
+    let mut blk = [0u8; BLOCK_SIZE];
+    let mut injected = dev.read_block(target.start, &mut blk).is_ok();
+    blk[0] ^= 1;
+    injected &= dev.write_block(target.start, &blk).is_ok();
+    injected &= dev.write_block(BITMAP_BLOCK, &bad).is_ok();
+    let refused = fs.repair(dev, |_| {});
+    let mut kept = [0u8; BLOCK_SIZE];
+    check!(
+        "fs: repair of a namespace with a damaged object is refused and writes nothing",
+        injected
+            && refused == Ok(Repair::Refused { blockers: 1 })
+            && fs.read(dev, "mutable") == Err(FsError::Damaged("mutable".into()))
+            && dev.read_block(BITMAP_BLOCK, &mut now).is_ok()
+            && now == bad
+            && dev.read_block(target.start, &mut kept).is_ok()
+            && kept == blk
+    );
+    // Leave the device as it was found.
+    blk[0] ^= 1;
+    let _ = dev.write_block(target.start, &blk);
+    let _ = dev.write_block(BITMAP_BLOCK, &good);
+
     Ok(n)
 }
 
@@ -1147,6 +1288,6 @@ mod tests {
     fn suite_holds_on_a_ram_disk() {
         let mut dev = MemBlockDevice::new(FILE_DATA_START + 256);
         let n = selftest_on(&mut dev, |_, _, _| {}).expect("every fs invariant holds");
-        assert_eq!(n, 15);
+        assert_eq!(n, 17);
     }
 }

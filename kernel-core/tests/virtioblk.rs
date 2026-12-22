@@ -40,10 +40,10 @@ fn the_shared_suite_proves_seventeen_invariants_over_a_device() {
     .expect("every invariant holds over a well-behaved device");
 
     assert_eq!(
-        n, 23,
+        n, 25,
         "the suite's invariant count changed - update both VM gates"
     );
-    assert_eq!(seen.len(), 23);
+    assert_eq!(seen.len(), 25);
     for (idx, (i, _)) in seen.iter().enumerate() {
         assert_eq!(*i, idx + 1, "invariant numbering has a gap at {i}");
     }

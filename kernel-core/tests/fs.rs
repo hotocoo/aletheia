@@ -7,8 +7,8 @@
 extern crate alloc;
 
 use kernel_core::fs::{
-    DirEntry, FaultDevice, Filesystem, FsError, FsckSummary, Problem, BITMAP_BLOCK, DIR_BLOCK,
-    FILE_DATA_START, MAX_FILES, MAX_FILE_BYTES,
+    DirEntry, FaultDevice, Filesystem, FsError, FsckSummary, Problem, Repair, BITMAP_BLOCK,
+    DIR_BLOCK, FILE_DATA_START, MAX_FILES, MAX_FILE_BYTES,
 };
 use kernel_core::storage::{BlockDevice, MemBlockDevice, BLOCK_SIZE};
 
@@ -537,10 +537,13 @@ fn a_flipped_entry_bit_is_found() {
     flip(&mut dev, DIR_BLOCK, SLOT_BYTES + 56, 0x01);
     assert_eq!(
         problems(&fs, &dev).1,
-        [Problem::Leaked {
-            first: e.start,
-            last: e.start + 1
-        }]
+        [
+            Problem::Residue { slot: 1 },
+            Problem::Leaked {
+                first: e.start,
+                last: e.start + 1
+            }
+        ]
     );
 }
 
@@ -638,5 +641,127 @@ fn removing_or_overwriting_a_damaged_entry_spares_its_neighbour() {
                 "field {field}, overwrite {overwrite}: {found:?}"
             );
         }
+    }
+}
+
+/// Flip the bit of data block `b` in the block map.
+fn flip_bit(dev: &mut MemBlockDevice, b: usize) {
+    flip(dev, BITMAP_BLOCK, b / 8, 1 << (b % 8));
+}
+
+/// The checked pair with `big`'s first block marked free and block 40 leaked, and no commit record
+/// left for the next mount to replay over the damage.
+fn damaged_map() -> (MemBlockDevice, Filesystem) {
+    let (mut dev, fs) = checked_pair();
+    dev.write_block(0, &[0u8; BLOCK_SIZE]).unwrap();
+    flip_bit(&mut dev, 0);
+    flip_bit(&mut dev, 40);
+    (dev, fs)
+}
+
+fn map(dev: &MemBlockDevice) -> [u8; BLOCK_SIZE] {
+    let mut b = [0u8; BLOCK_SIZE];
+    dev.read_block(BITMAP_BLOCK, &mut b).unwrap();
+    b
+}
+
+#[test]
+fn repair_rebuilds_the_block_map_and_writes_nothing_else() {
+    let (mut dev, mut fs) = damaged_map();
+    let before = dev.snapshot();
+    let done = Repair::Done {
+        freed: 1,
+        claimed: 1,
+    };
+    assert_eq!(fs.repair(&mut dev, |_| {}), Ok(done));
+    assert_eq!(problems(&fs, &dev).0.problems, 0);
+    // Past the journal, only the block map differs.
+    let after = dev.snapshot();
+    for i in DIR_BLOCK..dev.num_blocks() {
+        if i != BITMAP_BLOCK {
+            let mut now = [0u8; BLOCK_SIZE];
+            dev.read_block(i, &mut now).unwrap();
+            dev.restore(&before);
+            let mut was = [0u8; BLOCK_SIZE];
+            dev.read_block(i, &mut was).unwrap();
+            dev.restore(&after);
+            assert_eq!(now, was, "block {i}");
+        }
+    }
+    let nothing = Repair::Done {
+        freed: 0,
+        claimed: 0,
+    };
+    let mut counting = FaultDevice::new(&mut dev, usize::MAX);
+    assert_eq!(fs.repair(&mut counting, |_| {}), Ok(nothing));
+    assert_eq!(counting.used(), 0);
+}
+
+#[test]
+fn a_repair_is_all_or_nothing_at_every_crash_point() {
+    let (mut base, _) = damaged_map();
+    let snap = base.snapshot();
+    let damaged = map(&base);
+    let (mut healthy, _) = checked_pair();
+    let good = map(&healthy);
+    healthy.write_block(0, &[0u8; BLOCK_SIZE]).unwrap();
+    let mut seen = [false; 2];
+    // One journal write, flush, record, flush, one home write, flush, and one past the end.
+    for allow in 0..=7 {
+        base.restore(&snap);
+        let mut fs = Filesystem::mount(&mut base).unwrap();
+        let _ = fs.repair(&mut FaultDevice::new(&mut base, allow), |_| {});
+        let fs = Filesystem::mount(&mut base).unwrap();
+        let now = map(&base);
+        assert!(now == good || now == damaged, "torn map (allow={allow})");
+        seen[usize::from(now == good)] = true;
+        assert_eq!(fs.read(&base, "big"), Ok(vec![7u8; BLOCK_SIZE + 100]));
+        assert_eq!(fs.read(&base, "two").as_deref(), Ok(&b"second"[..]));
+    }
+    assert_eq!(seen, [true, true]);
+}
+
+#[test]
+fn repair_refuses_when_the_owned_blocks_are_not_known() {
+    // Each leaves a leak behind that a careless rebuild would hand back: data rot, a shortened
+    // length, a lost "used" flag, a start off the device, and one object moved onto another.
+    let (probe, fs) = checked_pair();
+    let big = fs.stat(&probe, "big").unwrap();
+    let two = fs.stat(&probe, "two").unwrap();
+    for (block, byte, mask) in [
+        (big.start, 0, 0x01),
+        (DIR_BLOCK, SLOT_BYTES + 49, 0x10),
+        (DIR_BLOCK, SLOT_BYTES + 56, 0x01),
+        (DIR_BLOCK, SLOT_BYTES + 47, 0xFF),
+        (DIR_BLOCK, SLOT_BYTES + 40, (big.start ^ two.start) as u8),
+    ] {
+        let (mut dev, mut fs) = damaged_map();
+        flip(&mut dev, block, byte, mask);
+        let before = map(&dev);
+        let mut counting = FaultDevice::new(&mut dev, usize::MAX);
+        let got = fs.repair(&mut counting, |_| {});
+        assert!(
+            matches!(got, Ok(Repair::Refused { blockers }) if blockers > 0),
+            "block {block} byte {byte}: {got:?}"
+        );
+        assert_eq!(counting.used(), 0);
+        assert_eq!(map(&dev), before);
+    }
+}
+
+#[test]
+fn an_owned_block_marked_free_is_never_allocated() {
+    for overwrite in [false, true] {
+        let (mut dev, mut fs) = checked_pair();
+        for b in 0..3 {
+            flip_bit(&mut dev, b);
+        }
+        if overwrite {
+            fs.replace(&mut dev, "two", &[1u8; 2 * BLOCK_SIZE]).unwrap();
+        } else {
+            fs.create(&mut dev, "new", &[1u8; 2 * BLOCK_SIZE]).unwrap();
+        }
+        assert_eq!(fs.read(&dev, "big"), Ok(vec![7u8; BLOCK_SIZE + 100]));
+        assert_eq!(problems(&fs, &dev).0.problems, 0, "overwrite {overwrite}");
     }
 }

@@ -159,6 +159,9 @@ CONTRACT=(
   "fs: replacing an object's contents updates it in one transaction"
   "fs: a replace that dies before its commit record keeps the OLD contents (never nothing)"
   "fs: a replace that dies after its commit record is completed by the next mount"
+  # Repair (REQ-FS-005, ADR-294): the block map is rebuilt only when the entries can be trusted.
+  "fs: a damaged block map is detected and repaired, no object touched"
+  "fs: repair of a namespace with a damaged object is refused and writes nothing"
   # The OS remembers (REQ-STOR-003, ADR-038). A store that reloads is not enough: loading must
   # RE-VERIFY each entity's content address, so a damaged medium is a refusal rather than accepted
   # state. Every target must agree, because "your data is wrong" must not depend on the CPU.
