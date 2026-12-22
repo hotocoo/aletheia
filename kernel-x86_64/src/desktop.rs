@@ -78,7 +78,12 @@ pub fn install(
     );
     // SAFETY: the GPU and both input functions were brought up by the boot and are exclusively
     // ours here; the pages are identity-mapped frames this kernel owns for the machine's life.
-    let d = unsafe { Desktop::install(gpu, kb.dev, tab.dev, pages, geom)? };
+    let mut d = unsafe { Desktop::install(gpu, kb.dev, tab.dev, pages, geom)? };
+    // SAFETY: single-threaded boot, interrupts off; nothing else holds the desktop yet.
+    match unsafe { d.recovery_check(crate::frames::free_count(), crate::frames::total_count()) } {
+        Ok(()) => crate::kprintln!("[desktop] RECOVERY: display lost and recovered, live desktop"),
+        Err(why) => crate::kprintln!("[desktop] RECOVERY FAILED: {}", why),
+    }
     let grants = d.gpu_grants();
     // SAFETY: single-threaded boot with IF=0; this is the only writer the static ever has until
     // IRQ0 takes over, and IRQ0 cannot run mid-instruction.

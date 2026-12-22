@@ -802,6 +802,23 @@ impl<H: VirtioHal, T: Transport> VirtioGpu<H, T> {
         }
     }
 
+    /// For [`crate::desktop::Desktop::recovery_check`] (ADR-299): wedge as silence would, make a
+    /// scheduled attempt due now rather than after its back-off, and clear the record afterwards
+    /// so the machine's read-out counts only real outages.
+    pub(crate) fn force_wedge(&self) {
+        self.wedged.set(true);
+    }
+
+    pub(crate) fn retry_now(&mut self) {
+        self.retry_at_ns = self.retry_at_ns.min(1);
+    }
+
+    pub(crate) fn forget_outage(&mut self) {
+        (self.backoff_ns, self.retry_at_ns, self.recoveries) = (0, 0, 0);
+        self.recovered_at_ns = 0;
+        self.budget_ns = TIMEOUT_NS;
+    }
+
     /// Recoveries completed since `init` (ADR-299).
     pub fn recoveries(&self) -> u64 {
         self.recoveries

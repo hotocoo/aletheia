@@ -143,6 +143,7 @@ echo "$OUT" | grep -E '\[ahci\] port [0-9]+ read .* us queued 4 in flight' >/dev
 # The composed frame reaches the display device: real backing pages, one flush per changed
 # frame, NOTHING on a quiet one (ALET-P2-021, ADR-078).
 echo "$OUT" | grep "ALL 8 REAL-PIXEL COMPOSITION INVARIANTS HOLD" >/dev/null || { echo "FAIL: real-pixel composition invariants marker missing (ALET-P2-021, ADR-078)"; fail=1; }
+echo "$OUT" | grep -F "[desktop] RECOVERY: display lost and recovered, live desktop" >/dev/null || { echo "FAIL: the live desktop did not recover its display (REQ-GFX-019; ADR-299)"; fail=1; }
 # Focus is authority, the cursor is the compositor's own (ALET-P2-021, ADR-079).
 echo "$OUT" | grep "ALL 13 INPUT-ROUTING INVARIANTS HOLD" >/dev/null || { echo "FAIL: input-routing invariants marker missing (ALET-P2-021, ADR-079)"; fail=1; }
 # The input HARDWARE rung (ALET-P2-021, ADR-080): real virtio-input devices through the

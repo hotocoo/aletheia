@@ -145,6 +145,7 @@ if [ "$RC" -eq 33 ] \
    && grep -q 'ALL 9 IOMMU-CONTRACT INVARIANTS HOLD' "$LOG" \
    && grep -q 'ALL 14 COMPOSITION-CONTRACT INVARIANTS HOLD' "$LOG" \
    && grep -q 'ALL 8 REAL-PIXEL COMPOSITION INVARIANTS HOLD' "$LOG" \
+   && grep -qF '[desktop] RECOVERY: display lost and recovered, live desktop' "$LOG" \
    && grep -q 'ALL 13 INPUT-ROUTING INVARIANTS HOLD' "$LOG" \
    && grep -q 'ALL 10 INPUT-HARDWARE INVARIANTS HOLD' "$LOG" \
    && grep -q 'ALL 7 TEXT-GRID INVARIANTS HOLD' "$LOG" \

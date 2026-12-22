@@ -46,11 +46,18 @@ refusal, so one silent command left the screen dark until reboot.
   two runs. Each of these seven defects was put in on purpose and failed a test: no re-attach, only
   the first run re-attached, an allocation per attempt, no revocation, no doubling, no probation
   budget, no transfer.
-* Boot invariant 14 of the GPU suite now also rebuilds a resource with backing on the real device. Its
-  name and the count are unchanged. `vinput-e2e.sh` asserts `display: up, 0 recoveries` on a live,
-  pumping desktop.
+* Boot invariant 14 of the GPU suite also rebuilds a resource with backing on the real device. Its
+  name and the count are unchanged.
+* `Desktop::recovery_check`, on all three CPUs, on the desktop the boot has just installed: the wedge
+  is forced and `pump` driven; the display reads down; a key reaches the terminal and a terminal
+  write lands; no frame command is sent or tried; the next pump sends exactly the five recovery
+  commands and reports one recovery. `vm-e2e.sh`, `vm-e2e-riscv.sh` and `smoke-test.sh` require its
+  line. It skips the back-off, so it adds one attempt to the boot and no wait, and it clears the
+  outage record afterwards. On riscv64, removing `recover_tick` from `pump` failed it, and so did
+  removing the skip in `show_frame`.
+* `vinput-e2e.sh` asserts `display: up, 0 recoveries` on a live, pumping desktop.
 * Gates: `vm-e2e.sh`, `vm-e2e-riscv.sh`, `vm-e2e-x86.sh`, `vinput-e2e.sh`, `desktop-e2e-dt.sh`. The
-  rebuild half of invariant 14 and the read-out line were not mutated.
+  rebuild half of invariant 14 was not mutated.
 
 ## What this is not
 
@@ -59,10 +66,9 @@ refusal, so one silent command left the screen dark until reboot.
 * **The first silence still costs 5 s** with interrupts off: the normal command budget is unchanged.
   Input arriving in that time waits in the device queues.
 * **Silence is noticed only when something is drawn.** An idle desktop learns of it at its next frame.
-* **The desktop's own wiring has no test**: the skip in `show_frame`, the call in `pump`, the mode
-  switch refusal. No host test builds a `Desktop`, and no gate can make QEMU's device stop answering.
-  That keyboard, windows and console keep working while down follows from the code, and is not shown.
-* **The boot check forces the wedge** by setting the flag; QEMU always answers.
+* **No gate makes a device go silent.** QEMU always answers, so both boot checks force the wedge by
+  setting the flag; real silence is proved only against the simulated device.
+* **The mode switch refusal has no test.**
 * **A device that answers with errors, without going silent, is not recovered** outside a recovery
   attempt.
 * Only the desktop's scanout is restored, and the cursor is part of the composed frame.

@@ -47,6 +47,8 @@ use crate::Hal;
 /// terminal/editor byte; Ctrl+Tab is consumed here before it can reach the focused application.
 use crate::vinput::KEY_TAB;
 
+/// Linux keycode for `a`, the key [`Desktop::recovery_check`] types.
+const KEY_A: u16 = 30;
 /// Linux keycode for Enter, reserved with Ctrl+Alt as the desktop maximize toggle.
 const KEY_ENTER: u16 = 28;
 /// Linux keycode for Backspace, reserved with Ctrl+Alt as the focused-window close shortcut.
@@ -2339,6 +2341,55 @@ impl<H: VirtioHal + Hal, T: Transport + ConfigWrite> Desktop<H, T> {
         self.repaint();
         // Last, so this tick's input and drawing are done before an attempt spends its budget.
         self.gpu.recover_tick(0, DESKTOP_RID);
+    }
+
+    /// The boot's proof that THIS desktop survives losing its display (ADR-299). The wedge is
+    /// forced, since QEMU always answers, and the back-off is skipped, so the check costs one
+    /// attempt and no wait. Run it before anyone is typing: it types an `a` and a `?` and takes
+    /// both back.
+    ///
+    /// # Safety
+    /// As [`Desktop::pump`].
+    pub unsafe fn recovery_check(
+        &mut self,
+        frames_free: usize,
+        frames_total: usize,
+    ) -> Result<(), &'static str> {
+        let posted = self.posted;
+        let sent = self.gpu.cmds_sent();
+        let refused = self.gpu.local_refusals();
+        self.gpu.force_wedge();
+        self.pump(frames_free, frames_total);
+        let down = self.display_down();
+        for value in [1, 0] {
+            self.key_event(vinput::RawEvent {
+                ty: vinput::EV_KEY,
+                code: KEY_A,
+                value,
+            });
+        }
+        self.drain_window();
+        let typed = self.term_getc() == Some(b'a');
+        self.posted = posted;
+        self.term_write(b"?");
+        let written = self.term.last_nonblank_line().ends_with(b"?");
+        self.term_write(b"\x08");
+        // A frame command tried while down would be refused by the driver and counted.
+        let quiet = self.gpu.cmds_sent() == sent && self.gpu.local_refusals() == refused;
+        self.gpu.retry_now();
+        self.pump(frames_free, frames_total);
+        // Create, attach, scanout, then the whole frame's transfer and flush.
+        let back =
+            !self.display_down() && self.gpu.recoveries() == 1 && self.gpu.cmds_sent() == sent + 5;
+        self.gpu.forget_outage();
+        match (down, typed, written, quiet, back) {
+            (false, ..) => Err("the desktop did not report the display down"),
+            (_, false, ..) => Err("a key typed while down did not reach the terminal"),
+            (_, _, false, ..) => Err("a terminal write while down was lost"),
+            (_, _, _, false, _) => Err("a frame command was tried while the display was down"),
+            (.., false) => Err("the pump did not recover the display"),
+            _ => Ok(()),
+        }
     }
 
     /// One key event from a keyboard: the virtio one the pump drains, or a USB one the platform
