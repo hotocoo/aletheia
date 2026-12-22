@@ -300,6 +300,29 @@ mod tests {
         SILENT.set(false);
     }
 
+    /// A silent peer costs sleep, and enough of it ends a blocking run.
+    #[test]
+    fn waiting_on_the_network_spends_the_sleep_budget() {
+        use crate::jobs::{Nap, RUN_SLEEP_BUDGET_NS};
+        use crate::progout::{must_wait, FsRequest, NetBuf, NetRequest};
+        let buf = NetBuf {
+            in_data: false,
+            data_page: 0,
+            off: 0,
+            len: 1,
+        };
+        let recv = FsRequest::Net(NetRequest::Recv(buf));
+        assert!(must_wait(&recv, AGAIN));
+        assert!(!must_wait(&recv, 0) && !must_wait(&recv, u64::MAX));
+        let mut nap = Nap::default();
+        for _ in 0..RUN_SLEEP_BUDGET_NS / POLL_NAP_NS {
+            nap.sleep(0, POLL_NAP_NS);
+        }
+        assert!(!nap.over_run_budget());
+        nap.sleep(0, POLL_NAP_NS);
+        assert!(nap.over_run_budget());
+    }
+
     /// Only the stack or one data page, 1 to [`IO_MAX`] bytes, a real port and the grant.
     #[test]
     fn a_network_call_is_admitted_only_inside_the_programs_pages() {

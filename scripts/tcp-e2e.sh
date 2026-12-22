@@ -128,7 +128,9 @@ PEER_PY="$(mktemp)"
 cat > "$PEER_PY" <<'PYSRC'
 import socket, sys, threading
 
-port_file = sys.argv[1]
+port_file, silent = sys.argv[1], sys.argv[2].encode()
+# How long one connection may say nothing before this peer gives up on it.
+IDLE_S = 30
 srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 srv.bind(("127.0.0.1", 0))
@@ -138,7 +140,7 @@ with open(port_file, "w") as f:
 srv.settimeout(600)
 
 def serve(conn):
-    conn.settimeout(30)
+    conn.settimeout(IDLE_S)
     try:
         data = b""
         while b"\n" not in data and len(data) < 4096:
@@ -149,7 +151,7 @@ def serve(conn):
             if data:
                 break
         print("peer received:", data, flush=True)
-        if data.startswith(b"say-nothing"):
+        if data.startswith(silent):
             try:
                 while conn.recv(1024):
                     pass
@@ -175,7 +177,7 @@ while True:
     print("peer accepted:", addr, flush=True)
     threading.Thread(target=serve, args=(conn,), daemon=True).start()
 PYSRC
-python3 "$PEER_PY" "$PORT_FILE" >"$PEER_LOG" 2>&1 &
+python3 "$PEER_PY" "$PORT_FILE" "$SILENT_REQUEST" >"$PEER_LOG" 2>&1 &
 PEER_PID=$!
 
 # Wait for the peer to publish its port.
@@ -314,8 +316,14 @@ check_transcript() {
     || { echo "  FAIL [$label] a started program, handed no destination, was not refused"; bad=1; }
   grep -q "TERMINATED (interrupted by the operator)" <<<"$log" \
     || { echo "  FAIL [$label] Ctrl-C did not end the program waiting on a silent peer"; bad=1; }
+  # Before the next program's request, not merely by the end: a guest that never closes still loses
+  # the connection when QEMU exits.
+  local ended next
+  ended="$(grep -n "peer silent: the guest ended" "$PEER_LOG" | tail -1 | cut -d: -f1)"
+  next="$(grep -n "peer received: b'$PROGRAM_REQUEST" "$PEER_LOG" | tail -1 | cut -d: -f1)"
   [ "$(grep -c "peer silent: the guest ended" "$PEER_LOG")" -gt "$SILENT_SEEN" ] \
-    || { echo "  FAIL [$label] the silent peer never saw the connection end"; bad=1; }
+      && [ "${ended:-0}" -lt "${next:-0}" ] \
+    || { echo "  FAIL [$label] the interrupted program's connection was not ended when its run was"; bad=1; }
   [ "$(grep -c "peer received: b'$PROGRAM_REQUEST" "$PEER_LOG")" -eq $(( PROGRAM_SEEN + 1 )) ] \
     || { echo "  FAIL [$label] the peer did not receive exactly one program request"; bad=1; }
   # Inbound (ADR-276): the guest names the peer that called (QEMU's forward dials from 10.0.2.2),

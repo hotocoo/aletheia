@@ -34,9 +34,10 @@ The console could open a connection and listen on one. A program could not reach
   grant, the code page, an empty or oversized buffer, a range past a page and a port of 0. A run
   reaches only the typed destination and closes it. Each was broken on purpose and seen to fail
   (destination comparison, close at the end of a run, the reset, the slot reuse).
+  A silent peer's sleeps trip the run budget (`must_wait` broken on purpose and seen to fail).
 * `scripts/tcp-e2e.sh`: `run dial` is answered by a real host peer; a started `dial` is refused;
   Ctrl-C ends a `dial` waiting on a silent peer, the peer sees the connection end, and the next
-  `dial` connects.
+  `dial` connects. With the FIN and the reset removed from `close`, the gate fails on aarch64.
 
 ## What this is not
 
@@ -44,7 +45,8 @@ The console could open a connection and listen on one. A program could not reach
 * **Not for background jobs or `together`.** They are handed no destination.
 * **The boot suites do not exercise the calls.** The live proof is `tcp-e2e.sh`, which refuses a
   missing destination live but a wrong one only in the host test.
-* **The 60 s bound is the sleep budget's**, not measured with a connection.
+* **The 60 s bound is the sleep budget's**, not measured with a connection, and no check fails if a
+  target's run loop stops calling `must_wait`.
 * **Address resolution on connect and closing are waits with their own bounds**; Ctrl-C does not
   cut them short.
 * **A short wait between polls.** A frame that arrives while the program sleeps waits in the
