@@ -19,7 +19,7 @@ const PAGE: u64 = 4096;
 /// way holds no grant and is refused by the same evaluation every syscall effect goes through.
 pub struct Grant {
     engine: CapEngine,
-    tokens: [CapToken; 4],
+    tokens: [CapToken; 5],
 }
 
 /// The action `SYS_WRITE_CONSOLE` is authorized as.
@@ -28,6 +28,8 @@ pub const ACTION: &str = "console.output";
 pub const FS_READ: &str = "fs.read";
 /// The action `SYS_FS_WRITE` is authorized as (ADR-286).
 pub const FS_WRITE: &str = "fs.write";
+/// The action `SYS_FS_LIST` is authorized as (ADR-292).
+pub const FS_LIST: &str = "fs.inspect";
 /// The action `SYS_PRESENT` is authorized as (ADR-215).
 pub const PRESENT: &str = "window.present";
 
@@ -37,10 +39,11 @@ impl Grant {
         let output = engine.mint("program:run", ACTION, Scope::All, Constraints::none());
         let read = engine.mint("program:run", FS_READ, Scope::All, Constraints::none());
         let write = engine.mint("program:run", FS_WRITE, Scope::All, Constraints::none());
+        let list = engine.mint("program:run", FS_LIST, Scope::All, Constraints::none());
         let present = engine.mint("program:run", PRESENT, Scope::All, Constraints::none());
         Grant {
             engine,
-            tokens: [output, read, write, present],
+            tokens: [output, read, write, list, present],
         }
     }
 
@@ -87,7 +90,8 @@ pub struct ReadRequest {
 fn data_page_of(addr: u64, len: usize, first: u64, top: u64) -> Option<(usize, u64)> {
     let index = addr.checked_sub(first)? / PAGE;
     let page = first + index * PAGE;
-    UserSlice::validate(addr, len, page, (page + PAGE).min(top)).ok()?;
+    // Saturating: a program chooses `addr`, and one near the top of the space must be refused.
+    UserSlice::validate(addr, len, page, page.saturating_add(PAGE).min(top)).ok()?;
     Some((index as usize, page))
 }
 
@@ -110,6 +114,20 @@ fn place_name(name: u64, len: usize, w: Window) -> Option<(NamePage, usize)> {
     Some((page, (name - at) as usize))
 }
 
+/// Where a buffer the kernel writes into lies: whether in a data page, which one, and the offset
+/// there. The stack page or ONE data page - never the read+execute code page, where a write
+/// through its frame would rewrite the program's own text.
+fn place_buf(buf: u64, len: usize, w: Window) -> Option<(bool, usize, usize)> {
+    let (in_data, page, at) = match data_page_of(buf, len, w.stack_top, w.data_top) {
+        Some((i, at)) => (true, i, at),
+        None => {
+            UserSlice::validate(buf, len, w.stack_va, w.stack_top).ok()?;
+            (false, 0, w.stack_va)
+        }
+    };
+    Some((in_data, page, (buf - at) as usize))
+}
+
 /// Admit `SYS_FS_READ(name, name_len, buf, buf_len)` or refuse it (`None`), touching no memory.
 /// The name must lie inside ONE of the program's two pages (served through physical frames, which
 /// are not adjacent, a straddling name would have to be stitched: refused) and be at most
@@ -123,32 +141,93 @@ pub fn admit_read(
     buf_len: u64,
     w: Window,
 ) -> Option<ReadRequest> {
-    let (stack_va, stack_top) = (w.stack_va, w.stack_top);
     if !grant.is_some_and(|g| g.allows(FS_READ)) {
         return None;
     }
     let name_len = usize::try_from(name_len).ok()?;
     let buf_len = usize::try_from(buf_len).ok()?;
     let (name_page, name_off) = place_name(name, name_len, w)?;
-    // The buffer goes in the stack page or ONE data page - never the read+execute code page, where
-    // a write through its frame would rewrite the program's own text.
-    let (buf_in_data, buf_data_page, buf_page) =
-        match data_page_of(buf, buf_len, stack_top, w.data_top) {
-            Some((i, at)) => (true, i, at),
-            None => {
-                UserSlice::validate(buf, buf_len, stack_va, stack_top).ok()?;
-                (false, 0, stack_va)
-            }
-        };
+    let (buf_in_data, buf_data_page, buf_off) = place_buf(buf, buf_len, w)?;
     Some(ReadRequest {
         name_off,
         name_len,
         name_page,
-        buf_off: (buf - buf_page) as usize,
+        buf_off,
         buf_len,
         buf_in_data,
         buf_data_page,
     })
+}
+
+/// Admit `SYS_FS_LIST(after, after_len, buf, buf_len)` (ADR-292) or refuse it (`None`), touching no
+/// memory. `after` is the name the walk last saw, taken as a read takes a name; `after_len` 0
+/// starts the walk and the pointer is not looked at. The buffer is placed as a read's is and must
+/// hold the longest name, so a name is never cut.
+pub fn admit_list(
+    grant: Option<&Grant>,
+    after: u64,
+    after_len: u64,
+    buf: u64,
+    buf_len: u64,
+    w: Window,
+) -> Option<ReadRequest> {
+    if !grant.is_some_and(|g| g.allows(FS_LIST)) {
+        return None;
+    }
+    let name_len = usize::try_from(after_len).ok()?;
+    let buf_len = usize::try_from(buf_len)
+        .ok()
+        .filter(|&n| n >= crate::fs::MAX_NAME)?;
+    let (name_page, name_off) = match name_len {
+        0 => (NamePage::Code, 0),
+        _ => place_name(after, name_len, w)?,
+    };
+    let (buf_in_data, buf_data_page, buf_off) = place_buf(buf, buf_len, w)?;
+    Some(ReadRequest {
+        name_off,
+        name_len,
+        name_page,
+        buf_off,
+        buf_len,
+        buf_in_data,
+        buf_data_page,
+    })
+}
+
+/// Serve an admitted list (ADR-292): the next name after the one passed goes into the buffer. The
+/// result is `object length << 32 | name length`, 0 at the end of the walk, or `u64::MAX` when
+/// refused. The name passed is copied out first: it may be the same bytes as the buffer.
+pub fn serve_list(
+    req: &ReadRequest,
+    services: &mut dyn ProgramServices,
+    code_page: &[u8],
+    stack_page: &mut [u8],
+    data_pages: &mut [&mut [u8]],
+) -> u64 {
+    let mut after = [0u8; crate::fs::MAX_NAME];
+    let at = (req.name_page, req.name_off, req.name_len);
+    let Some(after) = copy_name(at, code_page, stack_page, data_pages, &mut after) else {
+        return u64::MAX;
+    };
+    let mut name = [0u8; crate::fs::MAX_NAME];
+    let (len, size) = match services.next_object(after, &mut name) {
+        Ok(Some(found)) => found,
+        Ok(None) => return 0,
+        Err(_) => return u64::MAX,
+    };
+    let target: &mut [u8] = if req.buf_in_data {
+        match data_pages.get_mut(req.buf_data_page) {
+            Some(p) => p,
+            None => return u64::MAX,
+        }
+    } else {
+        stack_page
+    };
+    let Some(buf) = target.get_mut(req.buf_off..req.buf_off + len) else {
+        return u64::MAX;
+    };
+    buf.copy_from_slice(&name[..len]);
+    (size.min(u64::from(u32::MAX)) << 32) | len as u64
 }
 
 /// Copy a placed name out of the program's page; `None` when it is not UTF-8.
@@ -291,16 +370,24 @@ pub fn serve_object_write(
 pub enum FsRequest {
     Read(ReadRequest),
     Write(WriteRequest),
+    List(ReadRequest),
 }
 
-/// Admit namespace syscall `num` with its four arguments: [`admit_write`] for `SYS_FS_WRITE`, else
-/// [`admit_read`].
+/// Admit namespace syscall `num` with its four arguments: [`admit_read`], [`admit_write`] or
+/// [`admit_list`] by number; any other number is refused.
 pub fn admit_fs(num: u64, grant: Option<&Grant>, args: [u64; 4], w: Window) -> Option<FsRequest> {
     let [name, name_len, buf, len] = args;
-    if num == crate::syscall::SYS_FS_WRITE {
-        admit_write(grant, name, name_len, buf, len, w).map(FsRequest::Write)
-    } else {
-        admit_read(grant, name, name_len, buf, len, w).map(FsRequest::Read)
+    match num {
+        crate::syscall::SYS_FS_READ => {
+            admit_read(grant, name, name_len, buf, len, w).map(FsRequest::Read)
+        }
+        crate::syscall::SYS_FS_WRITE => {
+            admit_write(grant, name, name_len, buf, len, w).map(FsRequest::Write)
+        }
+        crate::syscall::SYS_FS_LIST => {
+            admit_list(grant, name, name_len, buf, len, w).map(FsRequest::List)
+        }
+        _ => None,
     }
 }
 
@@ -315,6 +402,7 @@ pub fn serve_fs(
     match req {
         FsRequest::Read(r) => serve_read(r, services, code_page, stack_page, data_pages),
         FsRequest::Write(w) => serve_object_write(w, services, code_page, stack_page, data_pages),
+        FsRequest::List(l) => serve_list(l, services, code_page, stack_page, data_pages),
     }
 }
 
@@ -449,6 +537,16 @@ pub trait ProgramServices {
     fn write_object(&mut self, _name: &str, _bytes: &[u8]) -> bool {
         false
     }
+    /// The first name after `after` in byte order (ADR-292), copied into `name`: its length and the
+    /// object's, `None` when there is no later one, `Err` when the walk is refused. An object that
+    /// stays for a whole walk is seen exactly once, and none twice, whatever else changes.
+    fn next_object(
+        &mut self,
+        _after: &str,
+        _name: &mut [u8; crate::fs::MAX_NAME],
+    ) -> Result<Option<(usize, u64)>, crate::fs::FsError> {
+        Err(crate::fs::FsError::NotFound)
+    }
 }
 
 /// A mounted namespace, as a running program may read it (ADR-207): the console hands its own, the
@@ -466,6 +564,24 @@ impl<D: crate::storage::BlockDevice> ProgramServices for FsServices<'_, D> {
             return Err(crate::fs::FsError::NotFound);
         }
         self.fs.read_into(self.dev, name, out)
+    }
+
+    fn next_object(
+        &mut self,
+        after: &str,
+        name: &mut [u8; crate::fs::MAX_NAME],
+    ) -> Result<Option<(usize, u64)>, crate::fs::FsError> {
+        let mut next: Option<(usize, u64)> = None;
+        self.fs.for_each(self.dev, |n, _, size| {
+            if !crate::login::is_private(n)
+                && n > after
+                && next.is_none_or(|(len, _)| n.as_bytes() < &name[..len])
+            {
+                name[..n.len()].copy_from_slice(n.as_bytes());
+                next = Some((n.len(), size as u64));
+            }
+        })?;
+        Ok(next)
     }
 }
 
@@ -698,6 +814,15 @@ mod tests {
         // A buffer that runs from one data page into the next is refused, as is one past the top.
         assert_eq!(admit_read(Some(&g), 0x5010, 4, 0x4FF0, 0x20, W_DATA3), None);
         assert_eq!(admit_read(Some(&g), 0x5010, 4, 0x6000, 1, W_DATA3), None);
+        // An address at the top of the space is refused, as a name and as a buffer.
+        assert_eq!(
+            admit_read(Some(&g), u64::MAX - 4, 4, 0x4100, 64, W_DATA3),
+            None
+        );
+        assert_eq!(
+            admit_read(Some(&g), 0x1080, 4, u64::MAX - 4, 4, W_DATA3),
+            None
+        );
         // The same buffer address is refused when the program has only one data page.
         assert_eq!(admit_read(Some(&g), 0x1080, 4, 0x4100, 64, W), None);
         // Served: the name is read from page 2 and the object lands in page 1.
@@ -866,6 +991,66 @@ mod tests {
         // A namespace that takes no writes refuses them.
         code[0x80] = b'n';
         let r = serve_fs(&req, &mut One, &code, &mut stack, &mut pages);
+        assert_eq!(r, u64::MAX);
+    }
+
+    #[test]
+    fn a_walk_sees_every_object_once_across_changes_and_never_a_private_record() {
+        use crate::fs::{Filesystem, FILE_DATA_START};
+        let mut dev = crate::storage::MemBlockDevice::new(FILE_DATA_START + 16);
+        Filesystem::format(&mut dev).unwrap();
+        let mut fs = Filesystem::mount(&mut dev).unwrap();
+        for name in ["pear", crate::login::RECORD, "apple", crate::login::OWNERS] {
+            fs.create(&mut dev, name, b"abc").unwrap();
+        }
+        let g = Grant::new(9);
+        let code = [0u8; 4096];
+        let mut stack = [0u8; 4096];
+        // The walk passes the buffer back as the name last seen.
+        let mut walk = |fs: &Filesystem, dev: &crate::storage::MemBlockDevice, len: u64| {
+            let num = crate::syscall::SYS_FS_LIST;
+            let req = admit_fs(num, Some(&g), [0x2100, len, 0x2100, 40], W).unwrap();
+            let mut services = FsServices { fs, dev };
+            let r = serve_fs(&req, &mut services, &code, &mut stack, &mut []);
+            let n = (r & 0xFFFF_FFFF) as usize;
+            let name = core::str::from_utf8(&stack[0x100..0x100 + n]).unwrap();
+            (r >> 32, alloc::string::String::from(name))
+        };
+        assert_eq!(walk(&fs, &dev, 0), (3, "apple".into()));
+        // The name last seen is removed and an earlier one added: neither repeats the walk.
+        fs.remove(&mut dev, "apple").unwrap();
+        fs.create(&mut dev, "aaa", b"x").unwrap();
+        fs.create(&mut dev, "fig", b"12345").unwrap();
+        assert_eq!(walk(&fs, &dev, 5), (5, "fig".into()));
+        assert_eq!(walk(&fs, &dev, 3), (3, "pear".into()));
+        assert_eq!(walk(&fs, &dev, 4).0, 0);
+    }
+
+    #[test]
+    fn a_list_needs_the_grant_a_placed_name_and_room_for_the_longest_name() {
+        let g = Grant::new(9);
+        let list = |after, len, buf, buf_len| admit_list(Some(&g), after, len, buf, buf_len, W);
+        // A walk's start looks at no name pointer.
+        assert!(list(u64::MAX, 0, 0x2100, 40).is_some());
+        assert_eq!(admit_list(None, 0, 0, 0x2100, 40, W), None, "no grant");
+        for (after, len, buf, buf_len, why) in [
+            (0, 0, 0x2100, 39, "too small for a name"),
+            (0, 0, 0x1100, 40, "buffer in the code page"),
+            (0, 0, 0x2FF0, 40, "buffer past the stack"),
+            (0, 0, u64::MAX - 4, 40, "an address that wraps"),
+            (0x0800, 4, 0x2100, 40, "name outside"),
+            (0x1FFE, 4, 0x2100, 40, "name straddling"),
+            (0x2100, 41, 0x2100, 40, "name too long"),
+        ] {
+            assert_eq!(list(after, len, buf, buf_len), None, "{why}");
+        }
+        // Another number is not taken for a read.
+        assert_eq!(admit_fs(99, Some(&g), [0x1080, 4, 0x2100, 64], W), None);
+        // A run with no namespace refuses the walk.
+        let req = list(0, 0, 0x2100, 40).unwrap();
+        let code = [0u8; 4096];
+        let mut stack = [0u8; 4096];
+        let r = serve_list(&req, &mut NoServices, &code, &mut stack, &mut []);
         assert_eq!(r, u64::MAX);
     }
 

@@ -2226,6 +2226,15 @@ impl<D: BlockDevice> crate::progout::ProgramServices for RunServices<'_, D> {
         crate::progout::FsServices { fs, dev }.read_object(name, out)
     }
 
+    fn next_object(
+        &mut self,
+        after: &str,
+        name: &mut [u8; crate::fs::MAX_NAME],
+    ) -> Result<Option<(usize, u64)>, crate::fs::FsError> {
+        let (fs, dev) = (&*self.fs, &*self.dev);
+        crate::progout::FsServices { fs, dev }.next_object(after, name)
+    }
+
     fn write_object(&mut self, name: &str, bytes: &[u8]) -> bool {
         if self.wrote >= MAX_RUN_WRITES
             || crate::login::is_private(name)

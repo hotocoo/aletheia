@@ -112,7 +112,7 @@ echo "$OUT" | grep "ALL 8 STRESS INVARIANTS HOLD" >/dev/null || { echo "FAIL: ri
 echo "$OUT" | grep -E "abstaining workload: [0-9]+ tasks, 0 positions move" >/dev/null || { echo "FAIL: an abstaining model moved a scheduling position (ADR-056 fallback broken)"; fail=1; }
 echo "$OUT" | grep "ALL 21 MEMORY INVARIANTS HOLD" >/dev/null  || { echo "FAIL: memory-management marker missing"; fail=1; }
 echo "$OUT" | grep "ALL 66 VIRTUAL-MEMORY INVARIANTS HOLD" >/dev/null || { echo "FAIL: virtual-memory marker missing"; fail=1; }
-echo "$OUT" | grep "ALL 68 USER-MODE BOUNDARY INVARIANTS HOLD" >/dev/null || { echo "FAIL: user-mode marker missing"; fail=1; }
+echo "$OUT" | grep "ALL 70 USER-MODE BOUNDARY INVARIANTS HOLD" >/dev/null || { echo "FAIL: user-mode marker missing"; fail=1; }
 echo "$OUT" | grep "SMP INVARIANTS HOLD" >/dev/null           || { echo "FAIL: SMP invariants marker missing (-smp 4 boot, suite must run)"; fail=1; }
 echo "$OUT" | grep "ALL 17 FILESYSTEM INVARIANTS HOLD" >/dev/null || { echo "FAIL: filesystem invariants marker missing (REQ-FS-001)"; fail=1; }
 # 5 driver invariants + the 12 filesystem behaviors, all over the REAL device (REQ-DRV-004).
@@ -159,7 +159,7 @@ echo "$OUT" | grep "risk advisor: RESIDENT" >/dev/null             || { echo "FA
 # map by design — the same arch-independent suites must prove the same counts over either bus, and
 # a divergence here is exactly what this assertion exists to catch. See scripts/lib-markers.sh.
 source "$ROOT/scripts/lib-markers.sh"
-RISCV_EXPECTED="bench=12 browser=9 cap=14 clock=7 compose=8 compositor=14 conring=10 content=8 policy=8 console=59 dma=9 dns=9 ed25519=8 edid=5 kheap=5 entropy=7 fbcon=6 fs=17 fsstorm=5 lethe=12 lethed=15 linebuf=4 shellstorm=5 gpu=14 hkdf=9 http=8 infer=18 input=13 iommu=9 keys=12 mlrisk-stress=8 mlrisk=22 mlsched=17 mm=21 net=10 netguard=10 persist=10 pm=14 reclaim=11 anomaly=7 selftest=13 sha512=5 smp=22 soak=12 filepanel=13 persona=8 tcp=9 tcpconn=25 tcpnet=12 textgrid=7 tlsclient=8 tlshandshake=12 tlsrecord=9 trust=9 schedstorm=5 wm=14 wmstorm=6 usermode=68 vault=14 vinput=10 virtio=25 x25519=7 x509=9 vm=66"
+RISCV_EXPECTED="bench=12 browser=9 cap=14 clock=7 compose=8 compositor=14 conring=10 content=8 policy=8 console=59 dma=9 dns=9 ed25519=8 edid=5 kheap=5 entropy=7 fbcon=6 fs=17 fsstorm=5 lethe=12 lethed=15 linebuf=4 shellstorm=5 gpu=14 hkdf=9 http=8 infer=18 input=13 iommu=9 keys=12 mlrisk-stress=8 mlrisk=22 mlsched=17 mm=21 net=10 netguard=10 persist=10 pm=14 reclaim=11 anomaly=7 selftest=13 sha512=5 smp=22 soak=12 filepanel=13 persona=8 tcp=9 tcpconn=25 tcpnet=12 textgrid=7 tlsclient=8 tlshandshake=12 tlsrecord=9 trust=9 schedstorm=5 wm=14 wmstorm=6 usermode=70 vault=14 vinput=10 virtio=25 x25519=7 x509=9 vm=66"
 if ! printf '%s\n' "$OUT" | markers_assert "$RISCV_EXPECTED"; then fail=1; fi
 
 echo "$OUT" | grep "\[e2e\] PASS" >/dev/null                  || { echo "FAIL: e2e PASS marker missing"; fail=1; }

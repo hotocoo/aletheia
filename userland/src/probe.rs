@@ -65,6 +65,13 @@ pub unsafe extern "C" fn _start(args: *const u8, len: usize) -> ! {
             buf[..6].copy_from_slice(b".users");
             sys::write_object_raw(stack_buf, 6, stack_buf, 6)
         }
+        // Walks (ADR-292) the kernel must refuse: a buffer in the code page, one too small for a
+        // name, one past the stack, a name outside every page, and one longer than a name.
+        b"listcode" => sys::list_raw(name, 0, code_page + 0x800, 40),
+        b"listshort" => sys::list_raw(name, 0, stack_buf, 39),
+        b"listpast" => sys::list_raw(name, 0, stack_buf, 0x2000),
+        b"listoutside" => sys::list_raw(0x1000, 4, stack_buf, 64),
+        b"listlong" => sys::list_raw(stack_buf, 41, stack_buf, 64),
         // The served path allocates nothing per read (ADR-086 storm discipline).
         b"loop16" => reads(16, name, stack_buf),
         b"loop256" => reads(256, name, stack_buf),

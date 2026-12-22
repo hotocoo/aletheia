@@ -26,7 +26,9 @@ pub const SYS_FS_READ: u64 = 8;
 /// buf, len)`, at most `progout::MAX_WRITE` bytes; returns `len`, or `u64::MAX` when refused. A
 /// program may write only the objects its operator named on its command line.
 pub const SYS_FS_WRITE: u64 = 9;
-/// List capability-visible filesystem objects. Reserved until user-memory copying lands.
+/// Walk the names of the namespace that started the program (ADR-292): `(after, after_len, buf,
+/// buf_len)`; the next name goes into `buf`. Returns `object length << 32 | name length`, 0 at
+/// the end, or `u64::MAX` when refused.
 pub const SYS_FS_LIST: u64 = 10;
 /// Terminate a task owned by the caller's capability domain. Reserved until task handles are public.
 pub const SYS_PROCESS_KILL: u64 = 11;

@@ -5,6 +5,7 @@
 pub const SYS_EXIT: u64 = 3;
 pub const SYS_FS_READ: u64 = 8;
 pub const SYS_FS_WRITE: u64 = 9;
+pub const SYS_FS_LIST: u64 = 10;
 pub const SYS_WRITE_CONSOLE: u64 = 12;
 pub const SYS_PRESENT: u64 = 13;
 pub const SYS_POLL_INPUT: u64 = 14;
@@ -89,6 +90,26 @@ pub fn write_object(name: &[u8], bytes: &[u8]) -> Result<(), ()> {
     match write_object_raw(n, name.len() as u64, b, bytes.len() as u64) {
         u64::MAX => Err(()),
         _ => Ok(()),
+    }
+}
+
+/// The raw `SYS_FS_LIST` (ADR-292): for programs that probe the kernel's refusals on purpose.
+pub fn list_raw(after: u64, after_len: u64, buf: u64, buf_len: u64) -> u64 {
+    // SAFETY: the kernel validates all four arguments against this program's own pages.
+    unsafe { syscall4(SYS_FS_LIST, after, after_len, buf, buf_len) }
+}
+
+/// Longest object name the namespace holds (`kernel_core::fs::MAX_NAME`).
+pub const MAX_NAME: usize = 40;
+
+/// Step a walk of the namespace (ADR-292). `name[..len]` is the name last seen (`len` 0 starts) and
+/// receives the next: its length and the object's, or `None` at the end.
+pub fn next_object(name: &mut [u8; MAX_NAME], len: usize) -> Result<Option<(usize, u64)>, ()> {
+    let at = name.as_mut_ptr() as u64;
+    match list_raw(at, len as u64, at, MAX_NAME as u64) {
+        u64::MAX => Err(()),
+        0 => Ok(None),
+        r => Ok(Some(((r & 0xFFFF_FFFF) as usize, r >> 32))),
     }
 }
 

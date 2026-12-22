@@ -449,9 +449,10 @@ click()
 chunk, (_pf, _df, _rf, _cf, focusf, _qf) = run_input()
 check(focusf == 'surface 8', 'files: a press on the panel window focuses it (%r)' % (focusf,))
 
-# A new namespace is seeded with the programs `hello`, `show`, `sort`, `counter`, `draw`, `snake`,
-# `trap` and `spin` (ADR-201..286), which list first; the object this gate wrote is the ninth row.
-for _ in range(8):
+# A new namespace is seeded with the programs `hello`, `show`, `sort`, `tally`, `counter`, `draw`,
+# `snake`, `trap` and `spin` (ADR-201..292), which list first; the object this gate wrote is the
+# tenth row.
+for _ in range(9):
     press(['down'])
     run_input()
 mark = len(log_text())

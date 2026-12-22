@@ -40,9 +40,9 @@ use core::ptr::{addr_of, addr_of_mut};
 use kernel_core::frameown::Owner;
 use kernel_core::sched::{RoundRobin, TaskId, TaskState};
 use kernel_core::syscall::{
-    pack_process_info, Syscall, SYS_BRK, SYS_CLOCK, SYS_EMIT, SYS_EXIT, SYS_FS_READ, SYS_FS_WRITE,
-    SYS_POLL_INPUT, SYS_PRESENT, SYS_PROCESS_INFO, SYS_RECV, SYS_REGCHECK, SYS_SEND, SYS_SLEEP,
-    SYS_WRITE_CONSOLE, SYS_YIELD,
+    pack_process_info, Syscall, SYS_BRK, SYS_CLOCK, SYS_EMIT, SYS_EXIT, SYS_FS_LIST, SYS_FS_READ,
+    SYS_FS_WRITE, SYS_POLL_INPUT, SYS_PRESENT, SYS_PROCESS_INFO, SYS_RECV, SYS_REGCHECK, SYS_SEND,
+    SYS_SLEEP, SYS_WRITE_CONSOLE, SYS_YIELD,
 };
 // REQ-IPC-008: the shared grant-table is the arch-independent authority/lifecycle layer over a
 // shared-memory region; THIS target's PML4 `vm.rs` performs the real page mapping into each space.
@@ -668,7 +668,7 @@ pub extern "sysv64" fn x86_syscall(num: u64, arg: u64, arg2: u64, arg3: u64, arg
         return u64::MAX;
     }
     match num {
-        SYS_FS_READ | SYS_FS_WRITE => {
+        SYS_FS_READ | SYS_FS_WRITE | SYS_FS_LIST => {
             // Admitted here, served by the run loop once the program is off the CPU (ADR-207):
             // rdi, rsi, rdx, r10 = name, name length, buffer, buffer length.
             // SAFETY: single-threaded (IF=0 on the kernel side); the grant and the pending slot
@@ -2001,6 +2001,8 @@ pub const USERLAND_HELLO: &[u8] = include_bytes!("../../userland/bin/x86_64/hell
 pub const USERLAND_SHOW: &[u8] = include_bytes!("../../userland/bin/x86_64/show.elf");
 /// `sort`, from `userland/` (ADR-286): rewrites the object its operator names.
 pub const USERLAND_SORT: &[u8] = include_bytes!("../../userland/bin/x86_64/sort.elf");
+/// `tally` (ADR-292): counts the objects of the namespace and their bytes.
+pub const USERLAND_TALLY: &[u8] = include_bytes!("../../userland/bin/x86_64/tally.elf");
 /// `probe`, from `userland/` (ADR-207): the boot suite's probe of `SYS_FS_READ`; never seeded.
 const USERLAND_PROBE: &[u8] = include_bytes!("../../userland/bin/x86_64/probe.elf");
 /// `counter`, from `userland/` (ADR-210): seeded, a program with real mutable globals.
@@ -3920,6 +3922,41 @@ pub fn selftest() -> Result<u32, (u32, &'static str)> {
                         .read(&dev, "note")
                         .is_ok_and(|b| b == b"\napple\nfig\npear\n"),
                 "write: `sort` puts an object's lines in order and writes it back"
+            );
+            // Programs walk the namespace (ADR-292): every name but the machine's own records,
+            // and each pointer a walk takes is checked as a read's is.
+            let records = [kernel_core::login::RECORD, kernel_core::login::OWNERS]
+                .iter()
+                .all(|r| fs.create(&mut dev, r, b"secret").is_ok());
+            let extra = fs.create(&mut dev, "b", b"123").is_ok();
+            let mut svc = FsServices { fs: &fs, dev: &dev };
+            let tallied = run(USERLAND_TALLY, b"", &mut svc);
+            check!(
+                records
+                    && extra
+                    && tallied.is_some_and(|r| r.exited
+                        && r.status == 2
+                        && r.output == b"tally: 2 object(s), 19 byte(s)\n"),
+                "list: a program walks every object but the account and ownership records"
+            );
+            let refused = [
+                &b"listcode"[..],
+                b"listshort",
+                b"listpast",
+                b"listoutside",
+                b"listlong",
+            ]
+            .iter()
+            .all(|case| {
+                run(USERLAND_PROBE, case, &mut svc)
+                    .is_some_and(|r| r.exited && r.status == u64::MAX)
+            });
+            let bare = run(USERLAND_TALLY, b"", &mut NoServices);
+            check!(
+                refused
+                    && bare.is_some_and(|r| r.status == u64::MAX
+                        && r.output == b"tally: refused\n"),
+                "list: a buffer in code, too small or past the stack, a name outside or too long, and no namespace are refused"
             );
         }
         let cv = t.code_va;

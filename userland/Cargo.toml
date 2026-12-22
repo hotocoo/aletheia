@@ -58,6 +58,12 @@ path = "src/sort.rs"
 test = false
 bench = false
 
+[[bin]]
+name = "tally"
+path = "src/tally.rs"
+test = false
+bench = false
+
 [profile.release]
 opt-level = "s"
 panic = "abort"
