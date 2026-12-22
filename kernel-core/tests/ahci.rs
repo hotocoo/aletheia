@@ -79,6 +79,12 @@ struct Faults {
     on_sact_read: bool,
     /// A Set Device Bits FIS arrives with its type byte zero, as VirtualBox writes it.
     untyped_fis: bool,
+    /// The NCQ error log: its bytes do not sum to zero; it names a tag nobody issued; it says the
+    /// error was not a queued command's; the disk fails the command that reads it.
+    log_bad_sum: bool,
+    log_foreign_tag: bool,
+    log_nq: bool,
+    log_refused: bool,
 }
 
 struct Disk {
@@ -98,6 +104,9 @@ struct St {
     queued: Vec<(usize, u8)>,
     /// Ports whose disk saw an NCQ error and awaits a COMRESET.
     aborted: Vec<usize>,
+    failed_tag: u8,
+    /// Times the NCQ error log was asked for.
+    log_reads: usize,
     comresets: usize,
     /// Commands issued: (queued, PxCI bits).
     issues: Vec<(bool, u32)>,
@@ -163,6 +172,8 @@ impl Sim {
             pending: vec![],
             queued: vec![],
             aborted: vec![],
+            failed_tag: 0,
+            log_reads: 0,
             comresets: 0,
             issues: vec![],
         }))
@@ -197,7 +208,7 @@ impl Sim {
         let (clb, fb) = (addr(s, PX_CLB), addr(s, PX_FB));
         let fail = f.fail == Some(tag);
         if !fail {
-            let disk = &s.disks[port / 2];
+            let disk = &mut s.disks[port / 2];
             // SAFETY: the driver's own command list, table and frames.
             unsafe {
                 let h = (clb as *const u32).add(tag as usize * 8);
@@ -206,10 +217,12 @@ impl Sim {
                     h.add(2).read_volatile() as usize | (h.add(3).read_volatile() as usize) << 32;
                 assert_eq!(ctba % 128, 0, "command table alignment");
                 assert_eq!(dw0 & 0x1F, 5);
-                assert_eq!(dw0 & (1 << 6), 0, "a queued read has W clear");
                 let fis = ctba as *const u8;
                 let at = |i: usize| fis.add(i).read_volatile() as u64;
-                assert_eq!((at(0), at(1), at(2)), (0x27, 0x80, 0x60));
+                let write = at(2) == 0x61;
+                assert_eq!((at(0), at(1)), (0x27, 0x80));
+                assert!(write || at(2) == 0x60);
+                assert_eq!(dw0 & (1 << 6) != 0, write, "W matches the direction");
                 assert_eq!(at(12), (tag as u64) << 3, "the tag must be the slot");
                 let lba = (0..3).fold(0, |a, i| {
                     a | at(4 + i) << (8 * i) | at(8 + i) << (8 * (i + 3))
@@ -221,7 +234,20 @@ impl Sim {
                     let prd = ctba + 0x80 + i * 16;
                     let dba = (prd as *const u64).read_volatile() as usize;
                     let n = ((prd + 12) as *const u32).read_volatile() as usize + 1;
-                    std::ptr::copy_nonoverlapping(disk.bytes[off..].as_ptr(), dba as *mut u8, n);
+                    if write {
+                        disk.writes += 1;
+                        std::ptr::copy_nonoverlapping(
+                            dba as *const u8,
+                            disk.bytes[off..].as_mut_ptr(),
+                            n,
+                        );
+                    } else {
+                        std::ptr::copy_nonoverlapping(
+                            disk.bytes[off..].as_ptr(),
+                            dba as *mut u8,
+                            n,
+                        );
+                    }
                     off += n;
                 }
                 assert_eq!(off, end, "PRDs must cover the sector count");
@@ -233,6 +259,9 @@ impl Sim {
             is |= 1 << 30;
             s.r.insert(b + PX_TFD, 0x41);
             s.aborted.push(port);
+            s.failed_tag = tag;
+            // An NCQ error aborts every command the disk holds (ACS-2 §4.16).
+            s.queued.retain(|&(p, _)| p != port);
         } else {
             done = 1 << tag;
             s.queued.retain(|&q| q != (port, tag));
@@ -268,7 +297,22 @@ impl Sim {
         }
     }
 
+    /// The NCQ error log of a disk whose tag `tag` failed.
+    fn ncq_log(tag: u8, f: Faults) -> [u8; 512] {
+        let mut log = [0u8; 512];
+        log[0] = if f.log_foreign_tag { 31 } else { tag } | if f.log_nq { 0x80 } else { 0 };
+        (log[2], log[3]) = (0x41, 0x40);
+        log[4..7].copy_from_slice(&[1, 2, 3]);
+        log[8..11].copy_from_slice(&[4, 5, 6]);
+        log[511] = 0u8.wrapping_sub(log.iter().fold(0u8, |a, &b| a.wrapping_add(b)));
+        if f.log_bad_sum {
+            log[511] ^= 1;
+        }
+        log
+    }
+
     fn run(s: &mut St, port: usize) {
+        let (log_read, pio);
         let b = PORT_BASE + port * PORT_STRIDE;
         let disk = &mut s.disks[port / 2];
         let clb = s.r[&(b + PX_CLB)] as usize | (s.r[&(b + PX_CLBU)] as usize) << 32;
@@ -281,6 +325,8 @@ impl Sim {
             assert_eq!(fis.read_volatile(), 0x27, "H2D register FIS type");
             assert_eq!(dw0 & 0x1F, 5, "CFL must be 5 dwords");
             let op = fis.add(2).read_volatile();
+            log_read = op == 0x2F;
+            pio = log_read || op == 0xEC;
             let mut lba = 0u64;
             for i in 0..3 {
                 lba |= (fis.add(4 + i).read_volatile() as u64) << (8 * i);
@@ -327,6 +373,12 @@ impl Sim {
                     }
                 }
                 0xEA => {}
+                0x2F => {
+                    assert_eq!((lba, count, dbc), (0x10, 1, 512), "one page of log 10h");
+                    s.log_reads += 1;
+                    let log = Sim::ncq_log(s.failed_tag, s.f);
+                    std::ptr::copy_nonoverlapping(log.as_ptr(), dba as *mut u8, 512);
+                }
                 _ => panic!("unexpected ATA command {op:#x}"),
             }
             if s.f.short_transfer && op != 0xEC {
@@ -338,12 +390,15 @@ impl Sim {
         // the HBA's IS bit and the interrupt follow only when PxIE asks, and only on the IS bit's
         // 0 -> 1 edge: a message-signalled HBA says nothing while IS is still set.
         let mut is = s.r.get(&(b + PX_IS)).copied().unwrap_or(0);
-        let error = (s.f.task_file_error && port == 2) || s.aborted.contains(&port);
+        // A disk in the NCQ error state answers the log and nothing else.
+        let error = (s.f.task_file_error && port == 2)
+            || (s.aborted.contains(&port) && (!log_read || s.f.log_refused));
         if error {
             is |= 1 << 30;
             s.r.insert(b + PX_TFD, 0x51);
         } else {
-            is |= 1;
+            // PIO data-in ends with a PIO Setup FIS (PxIS bit 1), DMA with a D2H Register FIS.
+            is |= if pio { 1 << 1 } else { 1 };
             s.r.insert(b + PX_TFD, 0x50);
         }
         s.r.insert(b + PX_IS, is);
@@ -426,7 +481,7 @@ impl Regs for Sim {
                         let h = (clb as *const u32).add(v.trailing_zeros() as usize * 8);
                         let t = h.add(2).read_volatile() as usize
                             | (h.add(3).read_volatile() as usize) << 32;
-                        ((t + 2) as *const u8).read_volatile() == 0x60
+                        matches!(((t + 2) as *const u8).read_volatile(), 0x60 | 0x61)
                     };
                     s.issues.push((queued, v));
                     let sact = s.r.get(&(b + PX_SACT)).copied().unwrap_or(0);
@@ -1074,4 +1129,193 @@ fn a_run_outside_the_disk_or_of_a_part_block_issues_nothing() {
         Err(StorageError::BadBlockSize)
     );
     assert!(sim.0.borrow().issues.is_empty());
+}
+
+// --- Several queued writes in flight (ADR-302) ----------------------------------------------
+
+/// Block `i` of the bytes a run write puts over [`filled`]'s.
+fn fresh(i: usize) -> [u8; BLOCK_SIZE] {
+    core::array::from_fn(|j| (j as u8) ^ (i as u8).wrapping_mul(3) ^ 0xA7)
+}
+
+fn write_of(d: &mut AhciDisk<HostHal, &Sim>) -> Result<(), StorageError> {
+    let blocks: Vec<_> = (0..RUN).map(fresh).collect();
+    d.write_run(3, &blocks.iter().collect::<Vec<_>>())
+}
+
+/// Which blocks of the run hold the new bytes; every other one must hold the old.
+fn landed(d: &AhciDisk<HostHal, &Sim>, old: &[u8]) -> Vec<bool> {
+    let mut b = [0u8; BLOCK_SIZE];
+    (0..RUN)
+        .map(|i| {
+            d.read_block(3 + i, &mut b).unwrap();
+            assert!(b == fresh(i) || b[..] == old[i * BLOCK_SIZE..][..BLOCK_SIZE]);
+            b == fresh(i)
+        })
+        .collect()
+}
+
+#[test]
+fn a_run_write_is_queued_behind_one_issue_and_lands_in_any_order() {
+    for sector in [512, 4096] {
+        for reverse in [false, true] {
+            let f = Faults {
+                reverse,
+                ..Default::default()
+            };
+            let sim = Sim::new(f, sector);
+            let (mut d, old) = filled(&sim);
+            assert_eq!(write_of(&mut d), Ok(()));
+            assert_eq!(sim.0.borrow().issues, [(true, 0b111)]);
+            // The next non-queued command finds nothing outstanding (the sim asserts it).
+            d.flush().unwrap();
+            assert_eq!(landed(&d, &old), [true; RUN]);
+        }
+    }
+}
+
+#[test]
+fn a_run_write_without_ncq_goes_one_command_per_block() {
+    for f in [
+        Faults {
+            hba_no_ncq: true,
+            ..Default::default()
+        },
+        Faults {
+            disk_no_ncq: true,
+            ..Default::default()
+        },
+    ] {
+        let sim = Sim::new(f, 512);
+        let (mut d, old) = filled(&sim);
+        assert_eq!(write_of(&mut d), Ok(()));
+        assert_eq!(sim.0.borrow().issues, vec![(false, 1); RUN]);
+        assert_eq!(landed(&d, &old), [true; RUN]);
+    }
+}
+
+#[test]
+fn a_refused_run_write_issues_nothing() {
+    let sim = Sim::new(Faults::default(), 512);
+    let mut d = disks(&sim);
+    sim.0.borrow_mut().issues.clear();
+    let block = [1u8; BLOCK_SIZE];
+    assert_eq!(d[0].write_run(0, &[&block]), Err(StorageError::Device));
+    let last = d[1].num_blocks() - 1;
+    for start in [last, usize::MAX] {
+        assert_eq!(
+            d[1].write_run(start, &[&block, &block]),
+            Err(StorageError::OutOfRange)
+        );
+    }
+    assert!(sim.0.borrow().issues.is_empty());
+    assert_eq!(sim.0.borrow().disks[0].writes, 0);
+}
+
+#[test]
+fn a_failed_run_write_names_the_command_and_leaves_a_subset() {
+    for armed in [false, true] {
+        failed_run_write(armed);
+    }
+}
+
+/// Armed, the log must still be polled: its PIO transfer raises no completion a wait is woken by.
+fn failed_run_write(armed: bool) {
+    let sim = Sim::new(Faults::default(), 512);
+    let (mut d, old) = filled(&sim);
+    if armed {
+        d.enable_interrupts();
+        d.set_completion_wait(Some(platform_wait)).unwrap();
+    }
+    sim.0.borrow_mut().f.fail = Some(1);
+    assert_eq!(write_of(&mut d), Err(StorageError::Device));
+    assert_eq!(
+        d.last_ncq_error(),
+        Some(NcqError {
+            tag: 1,
+            status: 0x41,
+            error: 0x40,
+            lba: 0x0605_0403_0201,
+        })
+    );
+    assert!(!d.is_wedged());
+    let st = sim.0.borrow();
+    assert_eq!((st.log_reads, st.comresets), (1, 1));
+    // The batch, then the log alone; nothing further.
+    assert_eq!(st.issues, [(true, 0b111), (false, 1)]);
+    drop(st);
+    let new = landed(&d, &old);
+    assert_eq!(
+        new,
+        core::array::from_fn::<bool, RUN, _>(|i| i < 8).to_vec()
+    );
+    sim.0.borrow_mut().f.fail = None;
+    assert_eq!(write_of(&mut d), Ok(()));
+}
+
+#[test]
+fn a_log_that_cannot_be_believed_names_nothing_and_the_port_still_recovers() {
+    let fail = Faults {
+        fail: Some(1),
+        ..Default::default()
+    };
+    for f in [
+        Faults {
+            log_bad_sum: true,
+            ..fail
+        },
+        Faults {
+            log_foreign_tag: true,
+            ..fail
+        },
+        Faults {
+            log_nq: true,
+            ..fail
+        },
+        Faults {
+            log_refused: true,
+            ..fail
+        },
+    ] {
+        for armed in [false, true] {
+            let sim = Sim::new(Faults::default(), 512);
+            let (mut d, old) = filled(&sim);
+            if armed {
+                d.enable_interrupts();
+                d.set_completion_wait(Some(platform_wait)).unwrap();
+            }
+            sim.0.borrow_mut().f = f;
+            assert_eq!(write_of(&mut d), Err(StorageError::Device));
+            assert_eq!(d.last_ncq_error(), None);
+            assert!(!d.is_wedged());
+            assert_eq!(sim.0.borrow().comresets, 1);
+            sim.0.borrow_mut().f = Faults::default();
+            assert_eq!(write_of(&mut d), Ok(()));
+            assert_eq!(landed(&d, &old), [true; RUN]);
+        }
+    }
+}
+
+#[test]
+fn a_lost_write_completion_wedges_the_port_and_posts_no_further_batch() {
+    let sim = Sim::new(Faults::default(), 512);
+    let (mut d, _) = filled(&sim);
+    sim.0.borrow_mut().f.lose = Some(1);
+    assert_eq!(write_of(&mut d), Err(StorageError::Device));
+    assert!(d.is_wedged());
+    let issued = d.issued();
+    assert_eq!(write_of(&mut d), Err(StorageError::Device));
+    assert_eq!(d.issued(), issued);
+    assert_eq!(sim.0.borrow().log_reads, 0, "silence reads no log");
+}
+
+#[test]
+fn write_timing_is_for_the_scratch_disk_and_changes_no_byte() {
+    let sim = Sim::new(Faults::default(), 512);
+    let (d, want) = filled(&sim);
+    let mut out = vec![0u8; RUN * BLOCK_SIZE];
+    assert!(d.time_writes(3, &mut out).is_some());
+    assert_eq!(run_of(&d), (Ok(()), want));
+    let boot = disks(&sim);
+    assert_eq!(boot[0].time_writes(0, &mut out[..BLOCK_SIZE]), None);
 }

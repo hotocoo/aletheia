@@ -1,7 +1,7 @@
 //! AHCI (SATA) driver (REQ-DRV-011, ADR-225): the disk controller class almost every PC and every
 //! mainstream hypervisor ships. One command slot per port, one PRD entry, polled, DMA-gated.
 //! A run of blocks goes as several READ FPDMA QUEUED commands in flight where the HBA and the
-//! disk both have NCQ (ADR-297).
+//! disk both have NCQ (ADR-297), and is written the same way by WRITE FPDMA QUEUED (ADR-302).
 //!
 //! Register offsets and structures are from the Serial ATA AHCI 1.3.1 specification (section
 //! named per constant) and were checked against QEMU's `hw/ide/ahci-internal.h`; ATA commands
@@ -89,6 +89,15 @@ const ATA_READ_DMA_EXT: u8 = 0x25;
 const ATA_WRITE_DMA_EXT: u8 = 0x35;
 const ATA_FLUSH_EXT: u8 = 0xEA;
 const ATA_READ_FPDMA_QUEUED: u8 = 0x60;
+const ATA_WRITE_FPDMA_QUEUED: u8 = 0x61;
+/// READ LOG EXT (ACS-2 §7.22), PIO data-in: the log address goes in LBA bits 7:0.
+const ATA_READ_LOG_EXT: u8 = 0x2F;
+/// The NCQ Command Error log (ACS-2 §A.14): one 512-byte page whose bytes sum to zero.
+const LOG_NCQ_ERROR: u64 = 0x10;
+const LOG_BYTES: usize = 512;
+/// Its byte 0: bit 7 says the error was not a queued command's, bits 4:0 are the failed tag.
+const LOG_NQ: u8 = 1 << 7;
+const LOG_TAG_MASK: u8 = 0x1F;
 
 /// Most queued commands behind one PxCI write (ADR-297); CAP.NCS and IDENTIFY word 75 may
 /// allow fewer.
@@ -179,6 +188,16 @@ fn wait<H: VirtioHal>(mut done: impl FnMut() -> bool) -> bool {
     true
 }
 
+/// The queued command a disk named as failed, from its NCQ error log (ADR-302). `status`, `error`
+/// and `lba` are the disk's own words, for a report only: nothing indexes with them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NcqError {
+    pub tag: u8,
+    pub status: u8,
+    pub error: u8,
+    pub lba: u64,
+}
+
 /// One ATA disk behind one AHCI port.
 pub struct AhciDisk<H: VirtioHal, R: Regs> {
     regs: R,
@@ -215,6 +234,8 @@ pub struct AhciDisk<H: VirtioHal, R: Regs> {
     /// A queued command failed or was left behind: the disk itself may still hold it, so the
     /// next reset must be a COMRESET.
     queued_fault: Cell<bool>,
+    /// What the NCQ error log named after the last failed queued batch.
+    ncq_error: Cell<Option<NcqError>>,
     _hal: PhantomData<H>,
 }
 
@@ -304,6 +325,7 @@ impl<H: VirtioHal, R: Regs> AhciDisk<H, R> {
             depth: 0,
             run: [0; RUN_FRAMES],
             queued_fault: Cell::new(false),
+            ncq_error: Cell::new(None),
             _hal: PhantomData,
         };
         d.command(ATA_IDENTIFY, 0, 0, 512, false)
@@ -398,7 +420,9 @@ impl<H: VirtioHal, R: Regs> AhciDisk<H, R> {
         write_volatile(h.add(3), (t as u64 >> 32) as u32);
         H::barrier();
         let pb = self.port;
-        let waited = self.wait.is_some();
+        // PIO data-in raises no D2H Register FIS, so the error log is always polled.
+        let wait = self.wait.filter(|_| op != ATA_READ_LOG_EXT);
+        let waited = wait.is_some();
         if waited {
             // Interrupt mode: completion status is the interrupt's own, cleared only by the
             // acknowledgement below, so a stale bit is a missed acknowledgement, not something to
@@ -438,7 +462,7 @@ impl<H: VirtioHal, R: Regs> AhciDisk<H, R> {
         // have gone through the platform and a driver that spins instead cannot be credited.
         let mut entered = false;
         let done = loop {
-            if let Some(wait) = self.wait {
+            if let Some(wait) = wait {
                 entered = true;
                 wait(&|| {
                     if self.stale_look.replace(false) {
@@ -458,7 +482,7 @@ impl<H: VirtioHal, R: Regs> AhciDisk<H, R> {
             if H::now_ns().wrapping_sub(started) > budget {
                 break false;
             }
-            if self.wait.is_none() {
+            if !waited {
                 core::hint::spin_loop();
             }
         };
@@ -521,6 +545,12 @@ impl<H: VirtioHal, R: Regs> AhciDisk<H, R> {
     /// allocated. A disk still busy after its engine stopped needs a COMRESET, which this driver
     /// does not issue: that is refused by name and the port stays wedged.
     pub fn reset(&self) -> Result<(), &'static str> {
+        self.restart(self.queued_fault.get())
+    }
+
+    /// [`Self::reset`], with or without the COMRESET: reading the NCQ error log needs the engine
+    /// restarted but the disk not yet reset.
+    fn restart(&self, comreset: bool) -> Result<(), &'static str> {
         let pb = self.port;
         self.wedged.set(true);
         self.regs
@@ -530,7 +560,8 @@ impl<H: VirtioHal, R: Regs> AhciDisk<H, R> {
         }
         // A disk that failed or kept a queued command aborts or still runs it until it is reset
         // (§6.2.2.2; COMRESET rather than reading the NCQ error log, which also covers silence).
-        if self.queued_fault.get() {
+        // A reported error has its log read first, to name the command (ADR-302).
+        if comreset {
             let sctl = self.regs.r32(pb + PX_SCTL) & !SCTL_DET_MASK;
             self.regs.w32(pb + PX_SCTL, sctl | SCTL_DET_COMRESET);
             let held = H::now_ns();
@@ -654,8 +685,15 @@ impl<H: VirtioHal, R: Regs> AhciDisk<H, R> {
     }
 
     /// Write slot `tag`'s command: READ FPDMA QUEUED of `blocks` blocks from `lba` into the
-    /// slot's own frames (§5.5; ACS-2 §7.34: count in Features, tag in Count bits 7:3).
-    unsafe fn queue_read(&self, tag: usize, lba: u64, blocks: usize) -> Result<(), StorageError> {
+    /// slot's own frames (§5.5; ACS-2 §7.34: count in Features, tag in Count bits 7:3), or WRITE
+    /// FPDMA QUEUED (ACS-2 §7.63, the same fields) from them.
+    unsafe fn queue_rw(
+        &self,
+        tag: usize,
+        lba: u64,
+        blocks: usize,
+        write: bool,
+    ) -> Result<(), StorageError> {
         let frames = &self.run[tag * AHCI_RUN_BLOCKS..][..blocks];
         if frames.iter().any(|&f| !self.dma.visible(f, BLOCK_SIZE)) {
             return Err(StorageError::Device);
@@ -666,7 +704,12 @@ impl<H: VirtioHal, R: Regs> AhciDisk<H, R> {
         let count = blocks as u64 * self.per_block();
         write_volatile(fis, FIS_H2D);
         write_volatile(fis.add(1), 0x80);
-        write_volatile(fis.add(2), ATA_READ_FPDMA_QUEUED);
+        let op = if write {
+            ATA_WRITE_FPDMA_QUEUED
+        } else {
+            ATA_READ_FPDMA_QUEUED
+        };
+        write_volatile(fis.add(2), op);
         write_volatile(fis.add(3), count as u8);
         write_volatile(fis.add(11), (count >> 8) as u8);
         for i in 0..3 {
@@ -681,7 +724,7 @@ impl<H: VirtioHal, R: Regs> AhciDisk<H, R> {
             write_volatile((prd + 12) as *mut u32, (BLOCK_SIZE - 1) as u32);
         }
         let h = (self.list as *mut u32).add(tag * HEADER_DWORDS);
-        write_volatile(h, 5 | (blocks as u32) << 16);
+        write_volatile(h, 5 | (write as u32) << 6 | (blocks as u32) << 16);
         write_volatile(h.add(1), 0);
         write_volatile(h.add(2), t as u32);
         write_volatile(h.add(3), (t as u64 >> 32) as u32);
@@ -766,10 +809,48 @@ impl<H: VirtioHal, R: Regs> AhciDisk<H, R> {
         // wedged (ADR-266); a reported error is recovered from at once (§6.2.2.2).
         self.wedged.set(true);
         self.queued_fault.set(true);
+        self.ncq_error.set(None);
         if outcome == Some(true) && error {
+            // The engine restart ends the slots; the log is then the only command outstanding.
+            if self.restart(false).is_ok() {
+                self.ncq_error.set(self.read_ncq_error(issued));
+                self.wedged.set(true);
+                self.queued_fault.set(true);
+            }
             let _ = self.reset(); // a refused reset leaves the port wedged
         }
         Err(StorageError::Device)
+    }
+
+    /// The failed command by the disk's NCQ error log, `None` where the disk will not say or
+    /// says something that cannot be: a bad checksum, a non-queued error, a tag not in `issued`.
+    unsafe fn read_ncq_error(&self, issued: u32) -> Option<NcqError> {
+        self.command(ATA_READ_LOG_EXT, LOG_NCQ_ERROR, 1, LOG_BYTES, false)
+            .ok()?;
+        let log = core::slice::from_raw_parts(self.data as *const u8, LOG_BYTES);
+        let tag = log[0] & LOG_TAG_MASK;
+        if log.iter().fold(0u8, |a, &b| a.wrapping_add(b)) != 0
+            || log[0] & LOG_NQ != 0
+            || issued & (1 << tag) == 0
+        {
+            return None;
+        }
+        // LBA bytes 0..3 at offset 4, 3..6 at offset 8.
+        let lba = [4, 5, 6, 8, 9, 10]
+            .iter()
+            .rev()
+            .fold(0, |a, &i| a << 8 | log[i] as u64);
+        Some(NcqError {
+            tag,
+            status: log[2],
+            error: log[3],
+            lba,
+        })
+    }
+
+    /// What the NCQ error log named after the last failed queued batch, if it was readable.
+    pub fn last_ncq_error(&self) -> Option<NcqError> {
+        self.ncq_error.get()
     }
 
     /// Read `out` from block `start` with `depth` queued commands in flight (ADR-297), or one
@@ -803,7 +884,7 @@ impl<H: VirtioHal, R: Regs> AhciDisk<H, R> {
             for (tag, run) in batch.chunks(per * BLOCK_SIZE).enumerate() {
                 let lba = (first + tag * per) as u64 * self.per_block();
                 // SAFETY: our frames and tables, and no command is outstanding.
-                unsafe { self.queue_read(tag, lba, run.len() / BLOCK_SIZE)? };
+                unsafe { self.queue_rw(tag, lba, run.len() / BLOCK_SIZE, false)? };
                 n += 1;
             }
             // SAFETY: slots `0..n` were just written.
@@ -816,6 +897,100 @@ impl<H: VirtioHal, R: Regs> AhciDisk<H, R> {
             }
         }
         Ok(())
+    }
+
+    /// One block by WRITE DMA EXT, on the scratch disk only.
+    fn write_one(&self, idx: usize, buf: &[u8]) -> Result<(), StorageError> {
+        if !self.scratch {
+            return Err(StorageError::Device); // never write a disk not marked scratch
+        }
+        let lba = self.check(idx, buf.len())?;
+        // SAFETY: our data frame, one command in flight.
+        unsafe {
+            core::slice::from_raw_parts_mut(self.data as *mut u8, BLOCK_SIZE).copy_from_slice(buf);
+            self.command(
+                ATA_WRITE_DMA_EXT,
+                lba,
+                self.per_block() as u16,
+                BLOCK_SIZE,
+                true,
+            )
+        }
+    }
+
+    /// Write `blocks` from block `start` with `depth` queued commands in flight (ADR-302), or one
+    /// command per block where `depth` is 0 or there is no NCQ. No order inside the run; after
+    /// an error any subset may have landed, and no further batch is posted.
+    fn write_runs(
+        &self,
+        start: usize,
+        blocks: &[&[u8; BLOCK_SIZE]],
+        depth: usize,
+    ) -> Result<(), StorageError> {
+        if !self.scratch {
+            return Err(StorageError::Device);
+        }
+        if start
+            .checked_add(blocks.len())
+            .is_none_or(|end| end > self.num_blocks())
+        {
+            return Err(StorageError::OutOfRange);
+        }
+        if depth == 0 || self.depth == 0 {
+            for (i, blk) in blocks.iter().enumerate() {
+                self.write_one(start + i, &blk[..])?;
+            }
+            return Ok(());
+        }
+        // Before any frame or table is written: a wedged port's may still be the HBA's.
+        if self.wedged.get() {
+            return Err(StorageError::Device);
+        }
+        let per = AHCI_RUN_BLOCKS;
+        let depth = depth.min(self.depth);
+        for (c, batch) in blocks.chunks(depth * per).enumerate() {
+            let first = start + c * depth * per;
+            for (&frame, blk) in self.run.iter().zip(batch) {
+                // SAFETY: our identity-mapped frame, and no command is outstanding.
+                unsafe {
+                    core::slice::from_raw_parts_mut(frame as *mut u8, BLOCK_SIZE)
+                        .copy_from_slice(&blk[..]);
+                }
+            }
+            let mut n = 0;
+            for (tag, run) in batch.chunks(per).enumerate() {
+                let lba = (first + tag * per) as u64 * self.per_block();
+                // SAFETY: our frames and tables, and no command is outstanding.
+                unsafe { self.queue_rw(tag, lba, run.len(), true)? };
+                n += 1;
+            }
+            // SAFETY: slots `0..n` were just written.
+            unsafe { self.run_queued(n)? };
+        }
+        Ok(())
+    }
+
+    /// Time `out.len() / BLOCK_SIZE` blocks from `start` as [`Self::time_reads`] does, for writes.
+    /// Scratch disk only, and it writes back the bytes it first read, so no content changes.
+    pub fn time_writes(&self, start: usize, out: &mut [u8]) -> Option<(u64, u64, u64)> {
+        if self.depth == 0 || !self.scratch {
+            return None;
+        }
+        self.read_runs(start, out, self.depth).ok()?;
+        let blocks: alloc::vec::Vec<&[u8; BLOCK_SIZE]> =
+            out.as_chunks::<BLOCK_SIZE>().0.iter().collect();
+        let t0 = H::now_ns();
+        self.write_runs(start, &blocks, 0).ok()?;
+        let t1 = H::now_ns();
+        self.write_runs(start, &blocks, 1).ok()?;
+        let t2 = H::now_ns();
+        self.write_runs(start, &blocks, self.depth).ok()?;
+        let t3 = H::now_ns();
+        Some((
+            t1.wrapping_sub(t0),
+            t2.wrapping_sub(t1),
+            t3.wrapping_sub(t2),
+        ))
     }
 
     /// Time `out.len() / BLOCK_SIZE` blocks from `start` one command per block, then queued with
@@ -895,21 +1070,14 @@ impl<H: VirtioHal, R: Regs> BlockDevice for AhciDisk<H, R> {
         self.read_runs(start, out, self.depth)
     }
     fn write_block(&mut self, idx: usize, buf: &[u8]) -> Result<(), StorageError> {
-        if !self.scratch {
-            return Err(StorageError::Device); // never write a disk not marked scratch
-        }
-        let lba = self.check(idx, buf.len())?;
-        // SAFETY: as above.
-        unsafe {
-            core::slice::from_raw_parts_mut(self.data as *mut u8, BLOCK_SIZE).copy_from_slice(buf);
-            self.command(
-                ATA_WRITE_DMA_EXT,
-                lba,
-                self.per_block() as u16,
-                BLOCK_SIZE,
-                true,
-            )
-        }
+        self.write_one(idx, buf)
+    }
+    fn write_run(
+        &mut self,
+        start: usize,
+        blocks: &[&[u8; BLOCK_SIZE]],
+    ) -> Result<(), StorageError> {
+        self.write_runs(start, blocks, self.depth)
     }
     fn flush(&mut self) -> Result<(), StorageError> {
         if !self.scratch {
@@ -964,7 +1132,9 @@ pub fn device_suite<H: VirtioHal, R: Regs, F: FnMut(usize, bool, &str)>(
     let mut refused = true;
     for d in disks.iter_mut().filter(|d| !d.is_scratch()) {
         let before = d.issued();
-        refused &= d.write_block(0, &[0u8; BLOCK_SIZE]).is_err() && d.issued() == before;
+        refused &= d.write_block(0, &[0u8; BLOCK_SIZE]).is_err()
+            && d.write_run(0, &[&[0u8; BLOCK_SIZE]]).is_err()
+            && d.issued() == before;
     }
     check!(
         "ahci: a write to any disk not marked scratch is refused without a command",
@@ -1049,8 +1219,19 @@ pub fn device_suite<H: VirtioHal, R: Regs, F: FnMut(usize, bool, &str)>(
             .enumerate()
             .all(|(k, &v)| v == pattern(k / BLOCK_SIZE, k % BLOCK_SIZE));
     }
+    // ADR-302: other bytes written as one run, each block then read back alone.
+    let fresh: alloc::vec::Vec<[u8; BLOCK_SIZE]> = (0..RUN_PROOF_BLOCKS)
+        .map(|i| core::array::from_fn(|j| !pattern(i, j)))
+        .collect();
+    let refs: alloc::vec::Vec<&[u8; BLOCK_SIZE]> = fresh.iter().collect();
+    ok &= dev.write_run(start, &refs).is_ok() && dev.flush().is_ok();
+    for (i, p) in fresh.iter().enumerate() {
+        let mut b = [0u8; BLOCK_SIZE];
+        ok &= dev.read_block(start + i, &mut b).is_ok() && b == *p;
+    }
+    ok &= dev.write_run(last, &refs[..2]) == Err(StorageError::OutOfRange);
     check!(
-        "ahci: a run of blocks reads back each block's own bytes (queued where HBA and disk have NCQ)",
+        "ahci: a run of blocks reads and writes each block's own bytes (queued where HBA and disk have NCQ)",
         ok
     );
     let base = n;
@@ -1064,13 +1245,25 @@ pub fn device_suite<H: VirtioHal, R: Regs, F: FnMut(usize, bool, &str)>(
 /// Blocks of the run invariants and of the boot's read timing.
 pub const RUN_PROOF_BLOCKS: usize = 48;
 
-/// Print one line of read timing per disk that queues (ADR-297). Reads only; never gated.
+/// Print one line of read timing per disk that queues (ADR-297), and one of write timing for the
+/// scratch disk (ADR-302), which gets back the bytes it held. No time is gated.
 pub fn log_read_times<H: VirtioHal, R: Regs>(disks: &[AhciDisk<H, R>], line: &mut dyn FnMut(&str)) {
     let mut out = alloc::vec![0u8; RUN_PROOF_BLOCKS * BLOCK_SIZE];
     for d in disks.iter().filter(|d| d.num_blocks() >= RUN_PROOF_BLOCKS) {
         if let Some((one, single, many)) = d.time_reads(0, &mut out) {
             line(&alloc::format!(
                 "[ahci] port {} read {} blocks: {} us one command per block, {} us queued 1 in flight, {} us queued {} in flight",
+                d.port_index(),
+                RUN_PROOF_BLOCKS,
+                one / 1000,
+                single / 1000,
+                many / 1000,
+                d.depth
+            ));
+        }
+        if let Some((one, single, many)) = d.time_writes(0, &mut out) {
+            line(&alloc::format!(
+                "[ahci] port {} wrote {} blocks: {} us one command per block, {} us queued 1 in flight, {} us queued {} in flight",
                 d.port_index(),
                 RUN_PROOF_BLOCKS,
                 one / 1000,

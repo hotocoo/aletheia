@@ -190,6 +190,7 @@ if [ "$RC" -eq 33 ] \
 && grep -q 'advised drain is a permutation of the model-free one' "$LOG" \
    && grep -q 'PERSISTENT MEDIUM: boot #1, 0 entities verified' "$LOG" \
    && grep -Eq '\[ahci\] port [0-9]+ read .* us queued 4 in flight' "$LOG" \
+   && grep -Eq '\[ahci\] port [0-9]+ wrote .* us queued 4 in flight' "$LOG" \
    && grep -q 'e2e\] PASS' "$LOG"; then
   # ---- STRUCTURED MARKER MAP (ALET-P2-007, REQ-QUAL-004, ADR-061): the whole family/count ----
   # surface held against an expected map declared HERE — measured on this target. The per-family
