@@ -17,6 +17,7 @@ use kernel_core::tcpnet::{dialer, ServerLink};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Counts every byte this thread ever asks the allocator for. Gross, not net: a buffer that is
 /// allocated and freed inside one token still counts, because on a kernel heap it still costs.
@@ -311,7 +312,8 @@ fn generating_on_the_real_model_allocates_nothing() {
 #[test]
 fn the_boot_suite_passes_on_the_host_too() {
     let mut names = Vec::new();
-    let n = infer_suite(crew(3), &mut allocated, |_, passed, name| {
+    let hired = hire(3);
+    let n = infer_suite(hired.crew, &mut allocated, |_, passed, name| {
         assert!(passed, "inference invariant failed on the host: {name}");
         names.push(name);
     })
@@ -902,22 +904,33 @@ fn a_model_computed_on_its_blocks_is_the_model_decoded() {
     }
 }
 
-/// `members` host threads standing in for a machine's other processors, for as long as the test
-/// binary runs.
-fn crew(members: usize) -> &'static Crew {
+/// Host threads standing in for a machine's other processors, until this is dropped.
+struct Hired {
+    crew: &'static Crew,
+    stay: &'static AtomicBool,
+}
+
+impl Drop for Hired {
+    fn drop(&mut self) {
+        self.stay.store(false, Ordering::SeqCst);
+    }
+}
+
+fn hire(members: usize) -> Hired {
     let crew: &'static Crew = Box::leak(Box::new(Crew::new(Hooks {
         wake: || {},
         sleep: |_| std::thread::sleep(std::time::Duration::from_micros(50)),
         now_ns: || 0,
         stuck: || {},
     })));
+    let stay: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(true)));
     for _ in 0..members {
-        std::thread::spawn(|| crew.serve(|| true));
+        std::thread::spawn(|| crew.serve(|| stay.load(Ordering::SeqCst)));
     }
     while crew.processors() < members + 1 {
         std::thread::yield_now();
     }
-    crew
+    Hired { crew, stay }
 }
 
 /// Who computes a row changes nothing (ADR-283): the real models give the tokens and clamps of one
@@ -932,7 +945,8 @@ fn a_model_computed_by_several_processors_is_the_model_computed_by_one() {
         let want = e.generate(PROMPT, tokens, |_| {}).unwrap();
         let clamps = e.saturations;
         for (members, min_part) in [(1, MIN_PART_WEIGHTS), (3, MIN_PART_WEIGHTS), (6, 1)] {
-            let crew = crew(members);
+            let hired = hire(members);
+            let crew = hired.crew;
             e.employ(crew, min_part);
             let before = allocated();
             let got = e.generate(PROMPT, tokens, |_| {}).unwrap();
@@ -951,7 +965,8 @@ fn a_model_computed_by_several_processors_is_the_model_computed_by_one() {
 #[test]
 fn a_tie_across_processors_goes_to_the_first_row() {
     let mut e = Engine::load(build_model(SEED), N_CTX).unwrap();
-    e.employ(crew(2), 1);
+    let hired = hire(2);
+    e.employ(hired.crew, 1);
     // Nothing placed: the state is zero, so every row's value is zero and all of them tie.
     assert_eq!(e.argmax(), 0);
 }

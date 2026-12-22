@@ -6,7 +6,7 @@
 
 ## Context
 
-Since ADR-274 at the latest, an x86-64 boot in a gate has now and then printed only the firmware's
+Since the ADR-274 wave at the latest, an x86-64 boot in a gate has now and then printed only the firmware's
 screen clears and died at the watchdog, 240 seconds later, with not one byte from the kernel. It was
 recorded as a flake, reproduced on trees the wave had not touched, and rerun by hand.
 
@@ -22,7 +22,8 @@ opened. Why the device's answer sometimes does not arrive, in QEMU 11.1 or in OV
 
 ## Decision
 
-Every x86-64 gate gives its boot disk `bootindex=0`. OVMF then connects that disk and boots it; the
+Every x86-64 gate gives its boot disk `bootindex=0`, and so do the boots `release-vmware.sh` checks
+a package with. OVMF then connects that disk and boots it; the
 network-boot client is never started. The devices stay on the machine for the kernel to drive.
 
 ## Evidence
@@ -37,4 +38,6 @@ network-boot client is never started. The devices stay on the machine for the ke
 * **Not a fix in the kernel**, which never ran, nor in QEMU or OVMF.
 * **Not the benchmark's machines.** `comparative-bench.sh` and `boot-profile.sh` attach no entropy
   device and keep the boot path their recorded figures were taken on.
-* **Not other flakes.** The VMware gate's and the AHCI interrupt's are separate.
+* **Not every flake.** The package's boots have a network card and no entropy device, so this cause
+  was not shown for them. Six failed runs' logs were read back and none of them was this: each
+  machine had booted, or the failure was a host test.

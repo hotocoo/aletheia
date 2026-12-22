@@ -67,5 +67,10 @@ those ran before the SMP suite.
 * **Nothing for a small model.** The 260K model's products are mostly below the size worth
   handing over: 107 us a token on one host thread, 88 to 105 on more.
 * **Not a claim about hardware**, llama.cpp or Linux: the kernels' figures are an emulator's.
+* **Not the released package.** Its machines are given one processor (`numvcpus = "1"`), and this
+  wave does not change that.
+* **No guard under a secondary's stack**, as before. Every one of the 29 encodings' row product was
+  run on every secondary of the aarch64 and RISC-V debug kernels: at most 4,168 of its 16,384 bytes
+  were used. x86-64 was not measured.
 * **Not SIMD**, and loading a model is still one processor's work.
 * **Not general.** One job at a time; nothing but the engine uses the crew.

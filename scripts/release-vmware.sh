@@ -230,7 +230,7 @@ else
     qemu-system-x86_64 -machine q35 -m 256 -smp 4 -cpu qemu64,+smep \
       -drive if=pflash,format=raw,unit=0,file="$OVMF_CODE_PATH",readonly=on \
       -drive if=pflash,format=raw,unit=1,file="$VARS" \
-      -drive format=vmdk,file="$disk" \
+      -drive if=none,id=boot,format=vmdk,file="$disk" -device ide-hd,drive=boot,bus=ide.0,bootindex=0 \
       -nic "$NIC" \
       -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
       -serial file:"$log" -display none -no-reboot "$@" &
