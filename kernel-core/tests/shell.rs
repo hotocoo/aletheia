@@ -103,6 +103,8 @@ impl ShellHost for BrowserFactsHost {
             browser_page_len: self.page.len(),
             browser_first,
             browser_first_len: fl as u8,
+            display_down: false,
+            display_recoveries: 0,
         })
     }
 }

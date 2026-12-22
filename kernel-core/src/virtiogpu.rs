@@ -79,6 +79,19 @@ pub const EDID_MAX: usize = 1024;
 /// Five seconds, because one command may move a whole frame under an emulator on a loaded host.
 const TIMEOUT_NS: u64 = 5_000_000_000;
 
+/// The budget of each command of a recovery attempt, and of every command until a recovered device
+/// has stayed up for [`RECOVERY_SETTLE_NS`] (ADR-299). The attempt runs with interrupts off: a
+/// silent device costs one budget, and the worst case is five (create, attach, scanout, transfer,
+/// flush), 500 ms.
+pub const RECOVERY_BUDGET_NS: u64 = 100_000_000;
+/// The wait before the first recovery attempt; it doubles with each failure (ADR-299).
+pub const RECOVERY_BACKOFF_FIRST_NS: u64 = 1_000_000_000;
+/// The longest wait between recovery attempts (ADR-299).
+pub const RECOVERY_BACKOFF_MAX_NS: u64 = 30_000_000_000;
+/// How long a recovered device must stay up before the back-off and the command budget return to
+/// normal (ADR-299): a device that wedges again sooner keeps the longer wait and the short budget.
+pub const RECOVERY_SETTLE_NS: u64 = 30_000_000_000;
+
 /// Feature bit for VIRTIO_F_VERSION_1 (bit 32 ⇒ bit 0 of the high word). Every GPU-specific
 /// feature (VIRGL, EDID, blobs) is DECLINED — see the scope note above.
 const F_VERSION_1_BIT: u32 = 0;
@@ -410,6 +423,8 @@ struct Resource {
     /// One DMA-registry handle per backing page, held so DETACH can REVOKE. A registration that
     /// outlives its buffer is a gate vouching for memory that may already be reused (REQ-GFX-002).
     backing: alloc::vec::Vec<crate::dma::Handle>,
+    /// The runs the attach named, kept so a recovery can name them again without allocating.
+    runs: alloc::vec::Vec<(u64, u32)>,
 }
 
 /// A live virtio-gpu device: one control queue, two DMA-gated buffers, and the local table of
@@ -433,6 +448,14 @@ pub struct VirtioGpu<H: VirtioHal, T: Transport> {
     /// write the response buffer the next command uses, and its late used entry would read as the
     /// next command's answer.
     wedged: Cell<bool>,
+    /// The time budget of one command.
+    budget_ns: u64,
+    /// The recovery schedule (ADR-299): the present back-off (0 = none), when the next attempt is
+    /// due (0 = not scheduled), when the last recovery succeeded, and how many have.
+    backoff_ns: u64,
+    retry_at_ns: u64,
+    recovered_at_ns: u64,
+    recoveries: u64,
     _hal: PhantomData<H>,
 }
 
@@ -546,6 +569,11 @@ impl<H: VirtioHal, T: Transport> VirtioGpu<H, T> {
             cmds_sent: Cell::new(0),
             local_refusals: Cell::new(0),
             wedged: Cell::new(false),
+            budget_ns: TIMEOUT_NS,
+            backoff_ns: 0,
+            retry_at_ns: 0,
+            recovered_at_ns: 0,
+            recoveries: 0,
             _hal: PhantomData,
         })
     }
@@ -646,7 +674,7 @@ impl<H: VirtioHal, T: Transport> VirtioGpu<H, T> {
         // across refusal batteries, and a refused chain never became a descriptor.
         self.cmds_sent.set(self.cmds_sent.get() + 1);
         self.ctrl.kick::<H, T>(&self.transport);
-        match self.ctrl.poll_used_within::<H>(TIMEOUT_NS) {
+        match self.ctrl.poll_used_within::<H>(self.budget_ns) {
             Some((_head, written)) => {
                 H::barrier(); // the response bytes precede the used-ring advance just observed
                 let n = core::cmp::min(written as usize, RESP_CAP);
@@ -673,6 +701,18 @@ impl<H: VirtioHal, T: Transport> VirtioGpu<H, T> {
     /// # Safety
     /// The device must be live (it is, from `init` on).
     pub unsafe fn reset(&mut self) -> Result<(), GpuError> {
+        self.restart()?;
+        for r in core::mem::take(&mut self.resources) {
+            for h in r.backing {
+                self.ctrl.revoke_buffer(h);
+            }
+        }
+        Ok(())
+    }
+
+    /// Reset and renegotiate the device and re-publish the control queue; the local table is the
+    /// caller's to settle. Nothing is allocated. A failure leaves the device wedged.
+    unsafe fn restart(&mut self) -> Result<(), GpuError> {
         self.wedged.set(true);
         let (status, edid) = negotiate(&self.transport)?;
         if edid != self.edid {
@@ -683,15 +723,88 @@ impl<H: VirtioHal, T: Transport> VirtioGpu<H, T> {
         self.ctrl
             .reset::<H, T>(&mut self.transport)
             .map_err(GpuError::Queue)?;
-        for r in core::mem::take(&mut self.resources) {
-            for h in r.backing {
-                self.ctrl.revoke_buffer(h);
-            }
-        }
         self.transport.set_status(status | S_DRIVER_OK);
         self.status_at_ok = status | S_DRIVER_OK;
         self.wedged.set(false);
         Ok(())
+    }
+
+    /// One look at a device that may have stopped answering (ADR-299), for whoever draws on it to
+    /// call on every tick. A healthy device costs nothing. A wedged one is left alone until the
+    /// back-off has passed, then reset and given back what it forgot: every resource and backing
+    /// in the table, `rid` on `scanout`, and the whole of `rid`'s pixels. The backing pages and
+    /// their DMA registrations are the ones already held, so an attempt allocates nothing.
+    ///
+    /// # Safety
+    /// The device must be live, and every attached backing page still the caller's.
+    pub unsafe fn recover_tick(&mut self, scanout: u32, rid: u32) {
+        let now = H::now_ns();
+        if !self.wedged.get() {
+            if self.backoff_ns != 0
+                && now.saturating_sub(self.recovered_at_ns) >= RECOVERY_SETTLE_NS
+            {
+                self.backoff_ns = 0;
+                self.budget_ns = TIMEOUT_NS;
+            }
+            return;
+        }
+        if self.retry_at_ns == 0 {
+            self.schedule_retry(now);
+        } else if now >= self.retry_at_ns {
+            self.budget_ns = RECOVERY_BUDGET_NS;
+            if self.rebuild(scanout, rid).is_ok() {
+                self.retry_at_ns = 0;
+                self.recovered_at_ns = H::now_ns();
+                self.recoveries += 1;
+            } else {
+                self.wedged.set(true);
+                self.schedule_retry(H::now_ns());
+            }
+        }
+    }
+
+    fn schedule_retry(&mut self, now: u64) {
+        self.backoff_ns = self
+            .backoff_ns
+            .saturating_mul(2)
+            .clamp(RECOVERY_BACKOFF_FIRST_NS, RECOVERY_BACKOFF_MAX_NS);
+        self.retry_at_ns = now.saturating_add(self.backoff_ns);
+    }
+
+    unsafe fn rebuild(&mut self, scanout: u32, rid: u32) -> Result<(), GpuError> {
+        self.restart()?;
+        for i in 0..self.resources.len() {
+            let buf = core::slice::from_raw_parts_mut(self.cmd_buf as *mut u8, PAGE);
+            let r = &self.resources[i];
+            let (id, attached) = (r.id, r.attached);
+            let len = encode_create_2d(buf, id, FORMAT_B8G8R8A8_UNORM, r.width, r.height);
+            self.accepted(len)?;
+            if attached {
+                let len = encode_attach_backing(buf, id, &self.resources[i].runs).ok_or(
+                    GpuError::Queue("backing entries do not fit the command buffer"),
+                )?;
+                self.accepted(len)?;
+            }
+        }
+        let (w, h) = self
+            .resource_extents(rid)
+            .ok_or_else(|| self.refused("recovery of an unknown resource"))?;
+        self.set_scanout(scanout, rid)?;
+        self.transfer_to_host_2d(rid, Rect::covering(w, h))?;
+        self.resource_flush(rid, Rect::covering(w, h))
+    }
+
+    /// Send the encoded request and require OK_NODATA.
+    unsafe fn accepted(&mut self, len: usize) -> Result<(), GpuError> {
+        match self.command(len)? {
+            (RESP_OK_NODATA, _) => Ok(()),
+            (ty, _) => Err(GpuError::Device(ty)),
+        }
+    }
+
+    /// Recoveries completed since `init` (ADR-299).
+    pub fn recoveries(&self) -> u64 {
+        self.recoveries
     }
 
     /// Whether every command is refused until [`Self::reset`].
@@ -829,6 +942,7 @@ impl<H: VirtioHal, T: Transport> VirtioGpu<H, T> {
             height,
             attached: false,
             backing: alloc::vec::Vec::new(),
+            runs: alloc::vec::Vec::new(),
         });
         Ok(())
     }
@@ -909,16 +1023,17 @@ impl<H: VirtioHal, T: Transport> VirtioGpu<H, T> {
                 return Err(self.refused("backing entries do not fit the command buffer"));
             }
         };
-        let (ty, _) = self.command(len)?;
-        if ty != RESP_OK_NODATA {
+        // An unanswered attach revokes too: the table never learns of it, so no reset would.
+        if let Err(e) = self.accepted(len) {
             for h in handles.drain(..) {
                 self.ctrl.revoke_buffer(h);
             }
-            return Err(GpuError::Device(ty));
+            return Err(e);
         }
         if let Some(r) = self.slot_mut(rid) {
             r.attached = true;
             r.backing = handles;
+            r.runs = entries;
         }
         Ok(())
     }
@@ -1318,9 +1433,25 @@ pub fn gpu_suite<H: VirtioHal, T: Transport, F: FnMut(usize, bool, &str)>(
     let back = unsafe { dev.reset() }.is_ok() && !dev.is_wedged();
     // SAFETY: the device is live.
     let again = unsafe { dev.get_display_info() };
+    // ADR-299: a resource with backing on the scanout, wedged the same way, is rebuilt on the real
+    // device from the table alone, and the lifecycle then ends as any other.
+    let frame = H::alloc_frame();
+    // SAFETY: the device is live; the frame is this kernel's, identity-mapped.
+    let rebuilt = frame.is_some_and(|f| unsafe {
+        let side = 16;
+        let made = dev
+            .create_resource_2d(RESOURCE_UNDER_TEST, side, side)
+            .is_ok()
+            && dev.attach_backing(RESOURCE_UNDER_TEST, &[f]).is_ok();
+        dev.wedged.set(true);
+        made && dev.rebuild(0, RESOURCE_UNDER_TEST).is_ok()
+            && dev.disable_scanout(0).is_ok()
+            && dev.detach_backing(RESOURCE_UNDER_TEST).is_ok()
+            && dev.unref_resource(RESOURCE_UNDER_TEST).is_ok()
+    });
     check!(
         "gpu: a wedged device is told nothing until a reset on the same frames, and it answers again after it",
-        refused && back && matches!((&again, &scans), (Ok(a), Ok(b)) if a == b)
+        refused && back && rebuilt && matches!((&again, &scans), (Ok(a), Ok(b)) if a == b)
     );
 
     Ok(n)

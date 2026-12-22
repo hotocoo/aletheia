@@ -1,0 +1,59 @@
+# ADR-299: The live desktop recovers a display that stops answering
+
+**Status:** Accepted (2026-12-22)
+**Requirements:** REQ-GFX-019 (new)
+**Builds on:** ADR-269 (the GPU driver wedges on an unanswered command), ADR-197 (the desktop sends
+only what changed), ADR-196 (mode switch).
+
+## Context
+
+ADR-269 made the virtio-gpu driver refuse every command after one is never answered, and left the
+live desktop out: nothing outside the boot suite reset the device, and the desktop ignored the
+refusal, so one silent command left the screen dark until reboot.
+
+## Decision
+
+* **The pump asks on every tick.** `VirtioGpu::recover_tick(scanout, rid)` runs last in
+  `Desktop::pump`, after input and drawing. A healthy device costs one clock read.
+* **What an attempt does.** Reset and renegotiate as `VirtioGpu::reset` does, but keep the resource
+  table: create each resource again, attach the same backing runs (kept in the table; their DMA
+  registrations stay as they are), bind the scanout, then transfer and flush the whole resource.
+  Nothing is allocated.
+* **The desktop keeps composing while the display is down.** Only the device commands are skipped, so
+  the backing holds the present picture and the recovery's full transfer is the repaint.
+* **Bounded cost.** The pump runs with interrupts off on all three CPUs. Every command of an attempt
+  has a budget of `RECOVERY_BUDGET_NS` (100 ms). A silent device costs one budget, because the first
+  unanswered command ends the attempt; a device that answers each command just inside the budget
+  costs five, 500 ms, plus the reset's register writes. The first attempt waits
+  `RECOVERY_BACKOFF_FIRST_NS` (1 s), and the wait doubles to `RECOVERY_BACKOFF_MAX_NS` (30 s).
+* **Probation.** A recovered device keeps the short budget for every command, and the back-off keeps
+  its value, until it has stayed up for `RECOVERY_SETTLE_NS` (30 s). A device that answers the
+  recovery and stalls on the next frame therefore costs 100 ms per cycle, not 5 s.
+* **Read-out.** `input` prints `display: up|down, N recoveries`.
+* **Mode switch.** `resolution` is refused while the display is down. If the device goes silent during
+  the switch's own teardown, `into_devices` resets it so that no DMA registration outlives the pages.
+* **An unanswered attach revokes its registrations.** Before, the handles were dropped and stayed live.
+
+## Evidence
+
+* `kernel-core/tests/virtiogpu_recover.rs`, against a simulated device that forgets its resources,
+  backing and scanout on reset: silence at each frame command and then at each of the five recovery
+  commands; ten minutes and then fifty more attempts against a dead device with zero bytes allocated,
+  DMA regions unchanged and the back-off spacing measured; probation; the attach revocation. Each of
+  these six defects was put in on purpose and failed a test: no re-attach, an allocation per attempt,
+  no revocation, no doubling, no probation budget, no transfer.
+* Boot invariant 14 of the GPU suite now also rebuilds a resource with backing on the real device. Its
+  name and the count are unchanged.
+
+## What this is not
+
+* **The first silence still costs 5 s** with interrupts off: the normal command budget is unchanged.
+  Input arriving in that time waits in the device queues.
+* **Silence is noticed only when something is drawn.** An idle desktop learns of it at its next frame.
+* **The desktop's own wiring has no test**: the skip in `show_frame`, the call in `pump`, the mode
+  switch refusal. No host test builds a `Desktop`, and no gate can make QEMU's device stop answering.
+  That keyboard, windows and console keep working while down follows from the code, and is not shown.
+* **The boot check forces the wedge** by setting the flag; QEMU always answers.
+* **A device that answers with errors, without going silent, is not recovered** outside a recovery
+  attempt.
+* Only the desktop's scanout is restored, and the cursor is part of the composed frame.

@@ -211,6 +211,9 @@ pub fn set_mode(w: u32, h: u32) -> Result<(u32, u32), &'static str> {
     if !ENABLED.load(Ordering::Relaxed) {
         return Err("this machine has no desktop to switch");
     }
+    if with_desktop(|d| d.display_down()) == Some(true) {
+        return Err(kernel_core::desktop::DISPLAY_DOWN);
+    }
     if crate::heap::free_bytes()
         < kernel_core::desktop::MODE_SWITCH_HEAP_FLOOR + kernel_core::desktop::MODE_SWITCH_HEAP_COST
     {

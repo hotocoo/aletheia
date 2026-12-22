@@ -842,6 +842,10 @@ pub struct InputFacts {
     pub browser_page_len: usize,
     pub browser_first: [u8; 48],
     pub browser_first_len: u8,
+    /// Whether the display device has stopped answering, and how many times it has been
+    /// recovered since boot (ADR-299).
+    pub display_down: bool,
+    pub display_recoveries: u64,
 }
 
 /// One console-started run of user-mode tasks (ADR-199), as the target reports it.
@@ -2805,6 +2809,12 @@ pub fn execute_as<H: ShellHost, D: BlockDevice>(
                         "doorbells: keyboard {}, pointer {}",
                         f.kb_doorbells,
                         f.pt_doorbells
+                    );
+                    outf!(
+                        out,
+                        "display: {}, {} recoveries",
+                        if f.display_down { "down" } else { "up" },
+                        f.display_recoveries
                     );
                     if let Some((
                         (hits, samples, total_cycles, max_cycles),

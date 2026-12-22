@@ -151,6 +151,10 @@ pub const MODE_SWITCH_HEAP_FLOOR: usize = 4 << 20;
 /// The most one switch has been measured to cost, with margin.
 pub const MODE_SWITCH_HEAP_COST: usize = 3 << 19;
 
+/// Why a mode switch is refused while the display device is not answering (ADR-299): the switch
+/// frees the backing pages and builds on a device that would refuse every command.
+pub const DISPLAY_DOWN: &str = "the display is not answering; try again once it has recovered";
+
 /// May the desktop switch to `req` now (ADR-196)? Only a mode the display lists (or the fixed
 /// 640x240 desktop), and only one `choose_geometry` would pick with `free_frames` available — the
 /// same bounds the boot applies.
@@ -1171,12 +1175,22 @@ impl<H: VirtioHal + Hal, T: Transport + ConfigWrite> Desktop<H, T> {
         let _ = self.gpu.disable_scanout(0);
         let _ = self.gpu.detach_backing(DESKTOP_RID);
         let _ = self.gpu.unref_resource(DESKTOP_RID);
+        // A device that stopped answering meanwhile still vouches for the pages the caller is
+        // about to free: a reset revokes them (ADR-299).
+        if self.gpu.is_wedged() {
+            let _ = self.gpu.reset();
+        }
         (self.gpu, self.kb, self.tab, self.pages)
     }
 
     /// The desktop's device size.
     pub fn framebuffer_size(&self) -> (u32, u32) {
         (self.fb_w, self.fb_h)
+    }
+
+    /// Whether the display device has stopped answering and is awaiting recovery (ADR-299).
+    pub fn display_down(&self) -> bool {
+        self.gpu.is_wedged()
     }
 
     /// Windows the manager holds open right now.
@@ -1203,6 +1217,11 @@ impl<H: VirtioHal + Hal, T: Transport + ConfigWrite> Desktop<H, T> {
         }
         if st.pixels_blitted == 0 {
             return Ok(0); // a quiet frame moves nothing — no device traffic at all
+        }
+        // A wedged device is told nothing (ADR-299). The frame is composed into the backing all
+        // the same, so the recovery's full transfer shows the desktop as it is by then.
+        if self.gpu.is_wedged() {
+            return Ok(st.pixels_blitted);
         }
         // Only what changed crosses to the device (ADR-197): the frame's damaged bounding box, not
         // the whole framebuffer - a cursor move is a few hundred bytes, not 8 MB at 1080p.
@@ -2318,6 +2337,8 @@ impl<H: VirtioHal + Hal, T: Transport + ConfigWrite> Desktop<H, T> {
         self.drain_window();
         self.refresh_monitor(frames_free, frames_total);
         self.repaint();
+        // Last, so this tick's input and drawing are done before an attempt spends its budget.
+        self.gpu.recover_tick(0, DESKTOP_RID);
     }
 
     /// One key event from a keyboard: the virtio one the pump drains, or a USB one the platform
@@ -2921,6 +2942,8 @@ impl<H: VirtioHal + Hal, T: Transport + ConfigWrite> Desktop<H, T> {
             browser_page_len: self.page_len,
             browser_first,
             browser_first_len: fl as u8,
+            display_down: self.gpu.is_wedged(),
+            display_recoveries: self.gpu.recoveries(),
         }
     }
 }
