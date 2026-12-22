@@ -64,6 +64,8 @@ host posts several commands and the disk completes them in any order.
 ## What this is not
 
 * Reads only; one caller; a batch is waited for whole.
+* The two boot invariants hold without NCQ too. What fails a boot whose disks do not queue is the
+  timing line, which `vm-e2e.sh` and the x86-64 smoke test require (`queued 4 in flight`).
 * The NCQ error log is never read, so the failing tag and the sense data are not reported.
 * The foreign-tag check sees the last Set Device Bits FIS only (the HBA overwrites it), and
   `PxSACT` cannot show a bit the host did not set.

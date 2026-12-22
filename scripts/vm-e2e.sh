@@ -138,6 +138,8 @@ echo "$OUT" | grep "ALL 14 POWER-PERFORMANCE INVARIANTS HOLD" >/dev/null || { ec
 # Pixels are authority, the scanout is a hard bound (ALET-P2-021, ADR-077): owner tokens,
 # exact clipping, painter's z-order, size-honest buffers, and a zero-write quiet frame.
 echo "$OUT" | grep "ALL 14 COMPOSITION-CONTRACT INVARIANTS HOLD" >/dev/null || { echo "FAIL: composition-contract invariants marker missing (ALET-P2-021, ADR-077)"; fail=1; }
+# The run invariants also hold one command at a time; this line exists only if the disk queued.
+echo "$OUT" | grep -E '\[ahci\] port [0-9]+ read .* us queued 4 in flight' >/dev/null || { echo "FAIL: no SATA disk queued its reads (REQ-DRV-028, ADR-297)"; fail=1; }
 # The composed frame reaches the display device: real backing pages, one flush per changed
 # frame, NOTHING on a quiet one (ALET-P2-021, ADR-078).
 echo "$OUT" | grep "ALL 8 REAL-PIXEL COMPOSITION INVARIANTS HOLD" >/dev/null || { echo "FAIL: real-pixel composition invariants marker missing (ALET-P2-021, ADR-078)"; fail=1; }
