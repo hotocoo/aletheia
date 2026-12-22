@@ -43,6 +43,10 @@ pub const TX_BUF_MIN: usize = IPV4_HDR_MIN + TCP_HDR_MIN + MSS;
 /// The first octet from which an IPv4 address is no single host's: 224.0.0.0 and above are
 /// multicast, reserved and the broadcast address.
 const FIRST_GROUP_OCTET: u8 = 224;
+/// Whether no single host can have `src` as its address, seen from a machine at `local`.
+pub fn no_such_peer(src: [u8; 4], local: [u8; 4]) -> bool {
+    src == [0; 4] || src[0] >= FIRST_GROUP_OCTET || src == local
+}
 /// How many times one segment is retransmitted before the connection declares the peer gone.
 pub const MAX_RETRIES: u8 = 5;
 /// The estimated timeout never exceeds this many initial timeouts (60 s at the console's 200 ms).
@@ -274,7 +278,8 @@ impl Connection {
     /// Take a peer's SYN while listening, with the initial sequence number the caller chose for
     /// THIS peer (RFC 6528 keys it on the 4-tuple, which is only known now). Only a bare SYN to
     /// this port is taken; everything else is refused by name and nothing is sent back, so a
-    /// listener gives a scanner no reset to count.
+    /// listener gives a scanner no reset to count. (A [`crate::tcpnet::Listener`] does send a
+    /// rate-bounded reset to an acknowledgement of nothing it holds, ADR-295.)
     pub fn accept(&mut self, seg: &TcpView<'_>, iss: u32, now: u64) -> TcpEvent {
         if self.state != TcpState::Listen || seg.dport != self.lport {
             self.refusals += 1;
@@ -288,8 +293,7 @@ impl Connection {
             self.refusals += 1;
             return TcpEvent::Refused(TcpRefusal::SynWithData);
         }
-        let group = seg.src[0] >= FIRST_GROUP_OCTET;
-        if seg.src == [0; 4] || group || seg.src == self.local {
+        if no_such_peer(seg.src, self.local) {
             self.refusals += 1;
             return TcpEvent::Refused(TcpRefusal::NoSuchPeer);
         }

@@ -289,6 +289,10 @@ pub trait Door {
     fn iss(&mut self, local: [u8; 4], port: u16, peer: [u8; 4], peer_port: u16) -> u32;
     /// Where that secret came from, in words.
     fn seed(&mut self) -> &'static str;
+    /// The key of the listener's SYN cookies (ADR-295); `None` without an entropy source.
+    fn cookie_key(&mut self) -> Option<[u8; crate::netguard::SECRET_LEN]> {
+        None
+    }
 }
 
 /// A machine with no network.
@@ -456,13 +460,15 @@ fn open_door(
             .try_reserve_exact(NET_REPLY_CAP)
             .map_err(|_| "no memory for a network answer")?;
         reply.resize(NET_REPLY_CAP, 0);
+        let mut listener = Listener::new(
+            link.local_ip(),
+            port,
+            NS_PER_S / crate::tcpnet::LISTEN_RTO_PER_SECOND,
+        );
+        listener.set_cookie_key(door.cookie_key());
         Ok(alloc::boxed::Box::new(NetServer {
             link,
-            listener: Listener::new(
-                link.local_ip(),
-                port,
-                NS_PER_S / crate::tcpnet::LISTEN_RTO_PER_SECOND,
-            ),
+            listener,
             request: [0; NET_REQUEST_CAP],
             reply,
         }))

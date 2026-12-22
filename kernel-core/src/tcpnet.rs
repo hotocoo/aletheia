@@ -18,8 +18,10 @@
 //! turns and returns a named refusal when it is spent. A caller that wants to wait longer asks for
 //! more turns; nobody gets to wait indefinitely by accident.
 
-use crate::tcp::{parse_tcp, TcpView, ACK, FIN, RST, SYN};
-use crate::tcpconn::{Connection, TcpEvent, TcpState, RECV_CAP, TX_BUF_MIN};
+use crate::crypto::hmac_sha256;
+use crate::netguard::SECRET_LEN;
+use crate::tcp::{build_segment, parse_tcp, Segment, TcpView, ACK, FIN, RST, SYN};
+use crate::tcpconn::{no_such_peer, Connection, TcpEvent, TcpState, RECV_CAP, TX_BUF_MIN};
 use crate::udpv4::parse_ipv4;
 
 /// What a TCP client needs from a network device. Implemented by the virtio-net driver on a live
@@ -287,6 +289,27 @@ pub enum Answer<'a> {
 /// Fixed, so what peers can make this machine hold is fixed too (about 3.3 KB a slot).
 pub const LISTEN_BACKLOG: usize = 4;
 
+/// A SYN cookie's time counter advances once in this many initial retransmission timeouts (16 s at
+/// the console's 200 ms). The current and the previous count are accepted, so a cookie lives one to
+/// two periods.
+pub const COOKIE_PERIOD_RTOS: u64 = 80;
+/// Resets to acknowledgements of nothing this listener holds: at most this many per window.
+pub const RESET_BURST: u32 = 4;
+/// That window, in initial retransmission timeouts (1 s at the console's 200 ms).
+pub const RESET_WINDOW_RTOS: u64 = 5;
+
+/// What [`Listener::deliver`] did with a segment.
+enum Delivery {
+    /// A slot's connection saw it.
+    Slot(usize, TcpEvent),
+    /// No slot holds anything for it, and `tx[..n]` is owed to the station it came from.
+    Reply(usize),
+    /// The segment was refused, and `tx[..n]` is the reset that says so.
+    Reset(usize),
+    /// Dropped.
+    Dropped,
+}
+
 struct Slot {
     conn: Connection,
     /// The hardware address this peer's frames come from.
@@ -320,6 +343,9 @@ impl Slot {
 /// A port with a fixed backlog (ADR-289). It outlives a [`serve`] call, so a peer that called while
 /// another was being answered is answered by the next one.
 ///
+/// With a cookie key (ADR-295) a SYN replaces nothing: see [`Listener::set_cookie_key`]. Without
+/// one:
+///
 /// Admission: a free slot, else the OLDEST half-open one is replaced; an established peer is never
 /// replaced. Dropping the new SYN instead would let a flood that never stops retake every slot as
 /// it expires, so a real peer would have to win a race. Replacing means a real peer is in as long
@@ -333,6 +359,16 @@ pub struct Listener {
     pub overstayed: u64,
     /// Segments put on the wire.
     pub segments_out: u64,
+    /// Keys the SYN cookies; `None` on a machine with no entropy.
+    cookie_key: Option<[u8; SECRET_LEN]>,
+    /// SYNs answered without keeping anything, because no slot was free.
+    pub cookies_sent: u64,
+    /// Acknowledgements of no held connection that carried no valid cookie.
+    pub cookies_refused: u64,
+    /// Resets sent to those, and the window they are counted in.
+    pub resets_sent: u64,
+    reset_since: u64,
+    reset_count: u32,
 }
 
 impl Listener {
@@ -349,6 +385,103 @@ impl Listener {
             half_open_dropped: 0,
             overstayed: 0,
             segments_out: 0,
+            cookie_key: None,
+            cookies_sent: 0,
+            cookies_refused: 0,
+            resets_sent: 0,
+            reset_since: 0,
+            reset_count: 0,
+        }
+    }
+
+    /// Turn SYN cookies on (ADR-295). The key must come from an entropy source: whoever can guess
+    /// it can open connections from addresses that are not theirs, so a machine without one passes
+    /// `None` and keeps ADR-289's replacement.
+    ///
+    /// With a key, the initial sequence number of every SYN+ACK is the cookie, a SYN never
+    /// replaces a half-open connection, a SYN that finds no free slot is answered statelessly, and
+    /// the acknowledgement that returns the cookie takes a free slot or the oldest half-open one.
+    pub fn set_cookie_key(&mut self, key: Option<[u8; SECRET_LEN]>) {
+        self.cookie_key = key;
+    }
+
+    /// The keyed hash of everything a handshake fixes, and the coarse time `count`.
+    fn cookie(&self, key: &[u8; SECRET_LEN], view: &TcpView<'_>, peer_isn: u32, count: u64) -> u32 {
+        let mut m = [0u8; 24];
+        m[0..4].copy_from_slice(&view.src);
+        m[4..8].copy_from_slice(&self.slots[0].conn.local());
+        m[8..10].copy_from_slice(&view.sport.to_be_bytes());
+        m[10..12].copy_from_slice(&view.dport.to_be_bytes());
+        m[12..16].copy_from_slice(&peer_isn.to_be_bytes());
+        m[16..24].copy_from_slice(&count.to_be_bytes());
+        let d = hmac_sha256(key, &m);
+        u32::from_be_bytes([d[0], d[1], d[2], d[3]])
+    }
+
+    fn cookie_count(&self, now: u64) -> u64 {
+        now / self.slots[0]
+            .conn
+            .rto_floor()
+            .saturating_mul(COOKIE_PERIOD_RTOS)
+    }
+
+    /// A fresh connection that has taken `view` as its peer's SYN.
+    fn fresh(&self, view: &TcpView<'_>, iss: u32, now: u64) -> Option<Connection> {
+        let like = &self.slots[0].conn;
+        let mut fresh = Connection::listener(like.local(), like.local_port(), like.rto_floor());
+        fresh.listen().ok()?;
+        (fresh.accept(view, iss, now) == TcpEvent::Incoming).then_some(fresh)
+    }
+
+    fn oldest_half_open(&self) -> Option<usize> {
+        (0..LISTEN_BACKLOG)
+            .filter(|&i| self.slots[i].half_open())
+            .min_by_key(|&i| self.slots[i].order)
+    }
+
+    fn place(&mut self, i: usize, conn: Connection, station: [u8; 6], now: u64) {
+        if self.slots[i].half_open() {
+            self.half_open_dropped += 1;
+        }
+        self.admitted += 1;
+        self.slots[i] = Slot {
+            conn,
+            station,
+            order: self.admitted,
+            called: now,
+            since: None,
+        };
+    }
+
+    /// Tell a peer that believes in a connection this listener does not hold (RFC 793: the reset
+    /// takes its sequence number from the acknowledgement), at a bounded rate.
+    fn reset_unknown(&mut self, view: &TcpView<'_>, now: u64, tx: &mut [u8]) -> Delivery {
+        let window = self.slots[0]
+            .conn
+            .rto_floor()
+            .saturating_mul(RESET_WINDOW_RTOS);
+        if now.saturating_sub(self.reset_since) >= window {
+            self.reset_since = now;
+            self.reset_count = 0;
+        }
+        if self.reset_count >= RESET_BURST {
+            return Delivery::Dropped;
+        }
+        let reset = Segment {
+            seq: view.ack,
+            ack: 0,
+            flags: RST,
+            window: 0,
+            payload: &[],
+        };
+        let local = self.slots[0].conn.local();
+        match build_segment(tx, 0, local, view.src, view.dport, view.sport, &reset) {
+            Some(wire) => {
+                self.reset_count += 1;
+                self.resets_sent += 1;
+                Delivery::Reset(wire.len())
+            }
+            None => Delivery::Dropped,
         }
     }
 
@@ -374,15 +507,16 @@ impl Listener {
     }
 
     /// Give one segment to the connection it belongs to, by remote address and port. A segment of
-    /// no known peer may only open a connection; anything else from it touches no slot. Returns the
-    /// slot and what the segment meant to it.
+    /// no known peer may open a connection (a bare SYN, or an acknowledgement returning a cookie)
+    /// or be reset; anything else from it touches no slot.
     fn deliver(
         &mut self,
         view: &TcpView<'_>,
         station: [u8; 6],
         iss: &mut dyn FnMut([u8; 4], u16) -> u32,
         now: u64,
-    ) -> Option<(usize, TcpEvent)> {
+        tx: &mut [u8],
+    ) -> Delivery {
         let bare_syn = view.flags & (SYN | ACK | RST | FIN) == SYN;
         let known = self.slots.iter().position(|s| {
             !matches!(s.conn.state(), TcpState::Closed | TcpState::Listen)
@@ -396,40 +530,91 @@ impl Listener {
                 if half_open && self.slots[i].conn.state() == TcpState::Listen {
                     self.half_open_dropped += 1;
                 }
-                return Some((i, event));
+                return Delivery::Slot(i, event);
             }
         }
-        let i = known
-            .or_else(|| self.slots.iter().position(Slot::free))
-            .or_else(|| {
-                (0..LISTEN_BACKLOG)
-                    .filter(|&i| self.slots[i].half_open())
-                    .min_by_key(|&i| self.slots[i].order)
-            })?;
+        if view.dport != self.local_port() || no_such_peer(view.src, self.slots[0].conn.local()) {
+            return Delivery::Dropped;
+        }
+        if !bare_syn {
+            if view.flags & (SYN | ACK | RST) != ACK {
+                return Delivery::Dropped;
+            }
+            let Some(key) = self.cookie_key else {
+                return self.reset_unknown(view, now, tx);
+            };
+            let (isn, offered) = (view.seq.wrapping_sub(1), view.ack.wrapping_sub(1));
+            let count = self.cookie_count(now);
+            if offered != self.cookie(&key, view, isn, count)
+                && offered != self.cookie(&key, view, isn, count.saturating_sub(1))
+            {
+                self.cookies_refused += 1;
+                return self.reset_unknown(view, now, tx);
+            }
+            // Every slot established: dropped without a word, so the peer sends its bytes again
+            // and gets in if a slot is free before the cookie is too old.
+            let Some(i) = self
+                .slots
+                .iter()
+                .position(Slot::free)
+                .or_else(|| self.oldest_half_open())
+            else {
+                return Delivery::Dropped;
+            };
+            // The SYN this acknowledgement proves was sent, replayed into the state machine.
+            let syn = TcpView {
+                seq: isn,
+                flags: SYN,
+                payload: &[],
+                ..*view
+            };
+            let Some(mut conn) = self.fresh(&syn, offered, now) else {
+                return Delivery::Dropped;
+            };
+            let event = conn.on_segment(view, now);
+            self.place(i, conn, station, now);
+            return Delivery::Slot(i, event);
+        }
         // Judge the SYN on a fresh listener first, so a segment that opens nothing evicts nothing
         // and the sequence number is chosen only for a peer that could be admitted.
-        if !bare_syn || view.dport != self.local_port() || !view.payload.is_empty() {
-            return None;
+        if !view.payload.is_empty() {
+            return Delivery::Dropped;
         }
-        let slot = &mut self.slots[i];
-        let mut fresh = Connection::listener(slot.conn.local(), view.dport, slot.conn.rto_floor());
-        fresh.listen().ok()?;
-        let event = fresh.accept(view, iss(view.src, view.sport), now);
-        if event != TcpEvent::Incoming {
-            return None;
+        let free = known.or_else(|| self.slots.iter().position(Slot::free));
+        match self.cookie_key {
+            None => {
+                let Some(i) = free.or_else(|| self.oldest_half_open()) else {
+                    return Delivery::Dropped;
+                };
+                let Some(conn) = self.fresh(view, iss(view.src, view.sport), now) else {
+                    return Delivery::Dropped;
+                };
+                self.place(i, conn, station, now);
+                Delivery::Slot(i, TcpEvent::Incoming)
+            }
+            Some(key) => {
+                // With nothing but established peers, a cookie would promise a slot there is not.
+                if free.is_none() && self.oldest_half_open().is_none() {
+                    return Delivery::Dropped;
+                }
+                let cookie = self.cookie(&key, view, view.seq, self.cookie_count(now));
+                let Some(mut conn) = self.fresh(view, cookie, now) else {
+                    return Delivery::Dropped;
+                };
+                if let Some(i) = free {
+                    self.place(i, conn, station, now);
+                    return Delivery::Slot(i, TcpEvent::Incoming);
+                }
+                // The SYN+ACK goes out once and the connection is forgotten with this scope.
+                match conn.poll_transmit(now, tx) {
+                    Some(n) => {
+                        self.cookies_sent += 1;
+                        Delivery::Reply(n)
+                    }
+                    None => Delivery::Dropped,
+                }
+            }
         }
-        if slot.half_open() {
-            self.half_open_dropped += 1;
-        }
-        self.admitted += 1;
-        *slot = Slot {
-            conn: fresh,
-            station,
-            order: self.admitted,
-            called: now,
-            since: None,
-        };
-        Some((i, event))
     }
 }
 
@@ -493,9 +678,18 @@ pub fn serve<L: ServerLink + ?Sized>(
             if let Ok(ip) = parse_ipv4(&rx[..n]) {
                 if ip.dst == link.local_ip() {
                     if let Ok(view) = parse_tcp(&ip) {
-                        match listener.deliver(&view, from, iss, now()) {
-                            None | Some((_, TcpEvent::Refused(_))) => out.refused += 1,
-                            Some(_) => out.recv_segments += 1,
+                        let delivery = listener.deliver(&view, from, iss, now(), &mut tx);
+                        match delivery {
+                            Delivery::Dropped | Delivery::Slot(_, TcpEvent::Refused(_)) => {
+                                out.refused += 1
+                            }
+                            Delivery::Slot(..) => out.recv_segments += 1,
+                            Delivery::Reply(n) | Delivery::Reset(n) => {
+                                out.refused += u64::from(matches!(delivery, Delivery::Reset(_)));
+                                link.send_to(from, &tx[..n])?;
+                                out.sent_segments += 1;
+                                listener.segments_out += 1;
+                            }
                         }
                     }
                 }
@@ -649,11 +843,13 @@ pub fn listen_on<L: ServerLink + ?Sized>(
     iss: &mut dyn FnMut([u8; 4], u16) -> u32,
     request: &mut [u8],
     reply: &[u8],
+    cookie_key: Option<[u8; SECRET_LEN]>,
     now: &mut dyn FnMut() -> u64,
     each: &mut dyn FnMut(&Served, &[u8]),
 ) -> Result<(), &'static str> {
     let hz = hz.max(1);
     let mut listener = Listener::new(link.local_ip(), port, (hz / LISTEN_RTO_PER_SECOND).max(1));
+    listener.set_cookie_key(cookie_key);
     let plan = ServePlan {
         budget: u64::MAX,
         spins_per_turn: LISTEN_SPINS_PER_TURN,
@@ -934,6 +1130,8 @@ pub mod dialer {
     const FIRST_PART: usize = 2;
     /// Strangers' SYNs between two segments of the real caller: the most the backlog rides out.
     const FLOOD_PER_TURN: u64 = super::LISTEN_BACKLOG as u64 - 1;
+    /// Turns from one segment of the real caller to its next: enough for more SYNs than slots.
+    const STORM_PERIOD: u64 = super::LISTEN_BACKLOG as u64 + 2;
     /// Forged segments the first caller waits through before it finishes its line.
     pub const STRAYS: u64 = 6;
 
@@ -948,6 +1146,9 @@ pub mod dialer {
         Flood,
         /// One caller, and strangers sending resets and acknowledgements that fit its numbers.
         Strays,
+        /// One caller with more strangers' SYNs than the backlog holds between any two of its
+        /// segments, without end.
+        Storm,
     }
 
     struct Member {
@@ -1023,6 +1224,14 @@ pub mod dialer {
             st.tick += 1;
             let now = st.tick;
             match self.kind {
+                Crowding::Storm
+                    if now <= super::LISTEN_BACKLOG as u64 || !now.is_multiple_of(STORM_PERIOD) =>
+                {
+                    st.forged += 1;
+                    let [_, _, hi, lo] = (st.forged as u32).to_be_bytes();
+                    let src = [10, 9, hi, lo];
+                    return Ok(stray(out, src, STRANGER_ISS, SYN).map(|n| (n, STRANGER_STATION)));
+                }
                 Crowding::Flood
                     if now <= super::LISTEN_BACKLOG as u64 || now % (FLOOD_PER_TURN + 1) != 1 =>
                 {
@@ -1065,7 +1274,7 @@ pub mod dialer {
                     && match self.kind {
                         Crowding::Interleaved => !second_done,
                         Crowding::Strays => forged < STRAYS,
-                        Crowding::Flood => false,
+                        Crowding::Flood | Crowding::Storm => false,
                     };
                 let upto = if held { FIRST_PART } else { m.line.len() };
                 if m.sent < upto {
@@ -1502,7 +1711,164 @@ pub fn tcpnet_suite(
             "tcpnet: a stranger's RST and ACK leave another peer's connection alone"
         );
     }
+
+    // 10..12 — SYN cookies (ADR-295). The key here is a proof's, never a machine's.
+    const KEY: [u8; SECRET_LEN] = [0x5A; SECRET_LEN];
+    let keyed = |key| {
+        let mut l = fresh();
+        l.set_cookie_key(key);
+        l
+    };
+    // The same storm with and without the key: the second half is what shows the first half's
+    // peer got in through the cookie and not through luck.
+    {
+        let mut run = |key| {
+            let crowd = dialer::Crowd::new(dialer::Crowding::Storm);
+            let mut listener = keyed(key);
+            let mut tick = 0u64;
+            let got = serve_crowd(&crowd, &mut listener, &mut tick);
+            (
+                got.map(|s| s.peer),
+                crowd.echoed(0),
+                crowd.retransmits(0),
+                listener.cookies_sent,
+            )
+        };
+        let with = run(Some(KEY));
+        let without = run(None);
+        check!(
+            matches!(with, (Ok(dialer::CALLER), true, 0, sent) if sent > 0)
+                && without.0.is_err()
+                && !without.1,
+            "tcpnet: more SYNs than slots between every segment do not displace a real peer"
+        );
+    }
+    {
+        let mut tx = [0u8; TX_BUF_MIN];
+        let mut listener = keyed(Some(KEY));
+        let period = dialer::RTO * COOKIE_PERIOD_RTOS;
+        let cookie = take_cookie(&mut listener, &mut tx);
+        let good = cookie.map(cookie_ack);
+        let ok = good.is_some_and(|good| {
+            let forged = [
+                TcpView {
+                    ack: good.ack.wrapping_add(1),
+                    ..good
+                },
+                TcpView {
+                    seq: good.seq.wrapping_add(1),
+                    ..good
+                },
+                TcpView {
+                    sport: good.sport + 1,
+                    ..good
+                },
+                TcpView {
+                    src: dialer::SECOND_CALLER,
+                    ..good
+                },
+            ];
+            let mut refused = forged
+                .iter()
+                .all(|v| !opens(&mut listener, v, COOKIE_NOW, &mut tx));
+            // Expired: two counts on. Another listener's port: the same bytes, sent there.
+            refused &= !opens(&mut listener, &good, COOKIE_NOW + 2 * period, &mut tx);
+            let mut other = Listener::new(dialer::LISTENER, dialer::LISTEN_PORT + 1, dialer::RTO);
+            other.set_cookie_key(Some(KEY));
+            let elsewhere = TcpView {
+                dport: dialer::LISTEN_PORT + 1,
+                ..good
+            };
+            refused &= !opens(&mut other, &elsewhere, COOKIE_NOW, &mut tx);
+            let counted =
+                listener.cookies_refused == forged.len() as u64 + 1 && other.cookies_refused == 1;
+            // One count on it is still good.
+            refused && counted && opens(&mut listener, &good, COOKIE_NOW + period, &mut tx)
+        });
+        check!(
+            ok,
+            "tcpnet: a forged, expired or misdirected cookie opens nothing and is counted"
+        );
+    }
+    {
+        let mut tx = [0u8; TX_BUF_MIN];
+        let mut listener = keyed(Some(KEY));
+        let stray = cookie_ack(0x1234_5678);
+        let mut resets = 0;
+        let mut exact = true;
+        for _ in 0..RESET_BURST * 2 {
+            if let Delivery::Reset(n) =
+                listener.deliver(&stray, dialer::STATION, &mut |_, _| 0, COOKIE_NOW, &mut tx)
+            {
+                resets += 1;
+                exact &= parse_ipv4(&tx[..n])
+                    .ok()
+                    .and_then(|ip| parse_tcp(&ip).ok().map(|v| (v.flags, v.seq)))
+                    == Some((RST, stray.ack));
+            }
+        }
+        let later = COOKIE_NOW + dialer::RTO * RESET_WINDOW_RTOS;
+        let again = matches!(
+            listener.deliver(&stray, dialer::STATION, &mut |_, _| 0, later, &mut tx),
+            Delivery::Reset(_)
+        );
+        check!(
+            resets == RESET_BURST && exact && again && listener.idle(),
+            "tcpnet: an acknowledgement of nothing held is reset, at a bounded rate"
+        );
+    }
     Ok(n)
+}
+
+/// The cookie proofs' clock, peer sequence number and the handshake segments they hand-build.
+const COOKIE_NOW: u64 = 1000;
+const COOKIE_PEER_ISN: u32 = 0x6000;
+
+fn from_caller(src: [u8; 4], seq: u32, ack: u32, flags: u8) -> TcpView<'static> {
+    TcpView {
+        src,
+        sport: dialer::CALLER_PORT,
+        dport: dialer::LISTEN_PORT,
+        seq,
+        ack,
+        flags,
+        window: RECV_CAP as u16,
+        payload: &[],
+    }
+}
+
+/// The acknowledgement that returns `cookie`.
+fn cookie_ack(cookie: u32) -> TcpView<'static> {
+    from_caller(
+        dialer::CALLER,
+        COOKIE_PEER_ISN + 1,
+        cookie.wrapping_add(1),
+        ACK,
+    )
+}
+
+/// Fill the backlog with strangers' SYNs, then call: the cookie in the stateless answer.
+fn take_cookie(listener: &mut Listener, tx: &mut [u8]) -> Option<u32> {
+    for host in 0..LISTEN_BACKLOG as u8 {
+        let syn = from_caller([10, 9, 0, host + 1], 1, 0, SYN);
+        listener.deliver(&syn, dialer::STATION, &mut |_, _| 0, COOKIE_NOW, tx);
+    }
+    let syn = from_caller(dialer::CALLER, COOKIE_PEER_ISN, 0, SYN);
+    match listener.deliver(&syn, dialer::STATION, &mut |_, _| 0, COOKIE_NOW, tx) {
+        Delivery::Reply(n) => {
+            let ip = parse_ipv4(&tx[..n]).ok()?;
+            parse_tcp(&ip).ok().map(|v| v.seq)
+        }
+        _ => None,
+    }
+}
+
+/// Whether `view` left an established connection in some slot.
+fn opens(listener: &mut Listener, view: &TcpView<'_>, now: u64, tx: &mut [u8]) -> bool {
+    matches!(
+        listener.deliver(view, dialer::STATION, &mut |_, _| 0, now, tx),
+        Delivery::Slot(i, _) if listener.slots[i].conn.state() == TcpState::Established
+    )
 }
 
 /// One UDP question and its answer over any link (ADR-235): the question goes from this machine's
@@ -1567,8 +1933,8 @@ mod tests {
             seen += 1;
         })
         .expect("the tcp pump suite should hold");
-        assert_eq!(n, 9);
-        assert_eq!(seen, 9);
+        assert_eq!(n, 12);
+        assert_eq!(seen, 12);
     }
 
     /// Serve one [`dialer::Peer`] with a request buffer of `cap` bytes.
@@ -1803,6 +2169,38 @@ mod tests {
         }
         assert!(crowd.echoed(0) && crowd.echoed(1));
         assert_eq!(conn.overstayed, 0);
+    }
+
+    /// With every slot established a SYN gets no cookie, since no slot could back it, and a
+    /// valid acknowledgement is dropped without a reset, so the peer's retransmission gets in.
+    #[test]
+    fn established_peers_are_never_replaced_by_a_cookie() {
+        let mut tx = [0u8; TX_BUF_MIN];
+        let mut listener = Listener::new(dialer::LISTENER, dialer::LISTEN_PORT, dialer::RTO);
+        listener.set_cookie_key(Some([7; SECRET_LEN]));
+        let cookie = take_cookie(&mut listener, &mut tx).unwrap();
+        // Four other peers complete their handshakes through cookies of their own.
+        for host in 1..=LISTEN_BACKLOG as u8 {
+            let src = [10, 8, 0, host];
+            let syn = from_caller(src, 9, 0, SYN);
+            let Delivery::Reply(n) =
+                listener.deliver(&syn, dialer::STATION, &mut |_, _| 0, COOKIE_NOW, &mut tx)
+            else {
+                panic!("a half-open backlog answers statelessly");
+            };
+            let theirs = parse_tcp(&parse_ipv4(&tx[..n]).unwrap()).unwrap().seq;
+            let ack = from_caller(src, 10, theirs.wrapping_add(1), ACK);
+            assert!(opens(&mut listener, &ack, COOKIE_NOW, &mut tx));
+        }
+        assert_eq!(listener.half_open_dropped, LISTEN_BACKLOG as u64);
+        let syn = from_caller([10, 8, 1, 1], 9, 0, SYN);
+        for view in [syn, cookie_ack(cookie)] {
+            assert!(matches!(
+                listener.deliver(&view, dialer::STATION, &mut |_, _| 0, COOKIE_NOW, &mut tx),
+                Delivery::Dropped
+            ));
+        }
+        assert_eq!((listener.cookies_refused, listener.resets_sent), (0, 0));
     }
 
     /// A link records what was sent and plays back a list of arrivals.

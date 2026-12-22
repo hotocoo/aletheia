@@ -187,6 +187,7 @@ pub fn serve(
     };
     let local = dev.ip();
     let hz = ActiveHal::timer_freq_hz().max(1);
+    let cookie_key = secret().cookie_key();
     let mut iss = |peer: [u8; 4], peer_port: u16| {
         let clock = netguard::iss_clock(ActiveHal::timer_ticks(), hz);
         secret().iss(local, port, peer, peer_port, clock)
@@ -200,6 +201,7 @@ pub fn serve(
         &mut iss,
         request,
         reply,
+        cookie_key,
         &mut || ActiveHal::timer_ticks(),
         each,
     )
@@ -403,6 +405,10 @@ impl kernel_core::appliance::Door for ModelDoor {
         let hz = ActiveHal::timer_freq_hz().max(1);
         let clock = netguard::iss_clock(ActiveHal::timer_ticks(), hz);
         secret().iss(local, port, peer, peer_port, clock)
+    }
+
+    fn cookie_key(&mut self) -> Option<[u8; netguard::SECRET_LEN]> {
+        secret().cookie_key()
     }
 
     fn seed(&mut self) -> &'static str {

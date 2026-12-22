@@ -32,6 +32,7 @@ const DOMAIN_ISS: u8 = 1;
 const DOMAIN_PORT: u8 = 2;
 const DOMAIN_DRAW: u8 = 3;
 const DOMAIN_CLOCK_SEED: u8 = 4;
+const DOMAIN_COOKIE: u8 = 5;
 
 /// Where the secret came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,6 +87,12 @@ impl NetSecret {
 
     pub fn source(&self) -> SecretSource {
         self.source
+    }
+
+    /// The key of the listener's SYN cookies (ADR-295), or `None` when the secret came from the
+    /// clock: a key that can be guessed would open connections for addresses that never called.
+    pub fn cookie_key(&self) -> Option<[u8; SECRET_LEN]> {
+        matches!(self.source, SecretSource::Entropy).then(|| self.f(DOMAIN_COOKIE, &[]))
     }
 
     /// `SHA-256(key || domain || parts...)`: the keyed function `F` of RFC 6528 and RFC 6056.
