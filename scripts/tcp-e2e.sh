@@ -102,19 +102,22 @@ held = [socket.create_connection(("127.0.0.1", port), timeout=10) for _ in range
 # Past the guest's grace for a silent peer (tcpnet::REQUEST_GRACE_RTOS, 3 s), so the fifth's first
 # SYN already finds one that gives way instead of waiting on the forward's retransmission.
 time.sleep(5)
-data = b""
-try:
-    c = socket.create_connection(("127.0.0.1", port), timeout=10)
-    c.settimeout(25)               # under the guest's own 30 s wait
-    c.sendall(knock + b"\n")
-    while True:
-        chunk = c.recv(1024)
-        if not chunk:
-            break
-        data += chunk
-except Exception as exc:
-    print("crowd error:", exc, flush=True)
-print("crowded dialer got:", data, flush=True)
+# Twice, for the two answers the guest was told to give: a workstation's own port monitor may dial in
+# and use one up, and then the second of these finds nobody listening.
+for attempt in range(2):
+    data = b""
+    try:
+        c = socket.create_connection(("127.0.0.1", port), timeout=10)
+        c.settimeout(25)           # under the guest's own 30 s wait
+        c.sendall(knock + b"\n")
+        while True:
+            chunk = c.recv(1024)
+            if not chunk:
+                break
+            data += chunk
+    except Exception as exc:
+        print("crowd error:", exc, flush=True)
+    print("crowded dialer got:", data, flush=True)
 PYSRC
 free_port() { python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])'; }
 HOST_PORT=0
@@ -231,9 +234,9 @@ drive_session() {
     local want cur spun=0
     want=$(( $(prompt_count "$log") + 1 ))
     # The host client dials in once the guest has had a moment to start listening.
-    case "$line" in "listen ${LISTEN_PORT}x2 "*)
+    case "$line" in "listen ${LISTEN_PORT}x2 $LISTEN_ANSWER")
       ( sleep 3; python3 "$DIAL_PY" "$HOST_PORT" "$KNOCK" "$SECOND_KNOCK" >> "$DIAL_LOG" 2>&1 ) & ;;
-      "listen ${LISTEN_PORT}x1 "*)
+      "listen ${LISTEN_PORT}x2 $CROWD_ANSWER")
       ( sleep 3; python3 "$CROWD_PY" "$HOST_PORT" "$SILENT_CALLERS" "$CROWD_KNOCK" >> "$DIAL_LOG" 2>&1 ) & ;;
     esac
     local silent_before
@@ -262,7 +265,7 @@ drive_session() {
     # If another program dialled it first (seen 2026-12-08: a local model-server prober's
     # `GET /api/version`), the guest served that one correctly and a client this gate started
     # is still waiting: listen once more, for both.
-    case "$line" in "listen ${LISTEN_PORT}x2 "*)
+    case "$line" in "listen ${LISTEN_PORT}x2 $LISTEN_ANSWER")
       if [ "$retyped" -eq 0 ] && { ! grep -q "^$KNOCK" "$log" || ! grep -q "^$SECOND_KNOCK" "$log"; }; then
         echo "  note: another host process took the forwarded port first; listening once more" >&2
         retyped=1
@@ -291,7 +294,7 @@ SESSION_CMDS=("tcp 10.0.2.2 1 nobody-listens-here" "tcp 10.0.2.2 $PEER_PORT $REQ
   "start dial 10.0.2.2:$PEER_PORT $PROGRAM_REQUEST"
   "run dial 10.0.2.2:$PEER_PORT $SILENT_REQUEST"
   "run dial 10.0.2.2:$PEER_PORT $PROGRAM_REQUEST"
-  "listen 0 nothing" "listen ${LISTEN_PORT}x2 $LISTEN_ANSWER" "listen ${LISTEN_PORT}x1 $CROWD_ANSWER" "halt")
+  "listen 0 nothing" "listen ${LISTEN_PORT}x2 $LISTEN_ANSWER" "listen ${LISTEN_PORT}x2 $CROWD_ANSWER" "halt")
 
 check_transcript() {
   local label="$1" log="$2" bad=0
