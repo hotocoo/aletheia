@@ -2304,434 +2304,7 @@ impl<H: VirtioHal + Hal, T: Transport + ConfigWrite> Desktop<H, T> {
 
         for _ in 0..EVENTS_PER_TICK {
             match self.kb.next_event() {
-                Some(ev) => {
-                    let (shift, ctrl, _) = self.kb_dec.modifiers();
-                    let focus_cycle = ev.ty == vinput::EV_KEY
-                        && ev.code == KEY_TAB
-                        && (ev.value == 1 || ev.value == 2)
-                        && ctrl;
-                    let (_, _, alt) = self.kb_dec.modifiers();
-                    let alt_focus_cycle = ev.ty == vinput::EV_KEY
-                        && ev.code == KEY_TAB
-                        && (ev.value == 1 || ev.value == 2)
-                        && alt;
-                    let alt_close =
-                        ev.ty == vinput::EV_KEY && ev.code == KEY_F4 && ev.value == 1 && alt;
-                    let alt_minimize = is_minimize_shortcut(ev.ty, ev.code, ev.value, alt);
-                    let alt_maximize = is_maximize_shortcut(ev.ty, ev.code, ev.value, alt);
-                    let context_menu = is_context_menu_shortcut(ev.ty, ev.code, ev.value, shift);
-                    let persona_cycle = is_persona_shortcut(ev.ty, ev.code, ev.value, alt, ctrl);
-                    let alt_launcher = if ev.ty == vinput::EV_KEY {
-                        alt_window_launcher(ev.code, ev.value, alt)
-                    } else {
-                        None
-                    };
-                    // The browser window's own keys (ADR-164), only while it holds focus.
-                    let browser_key =
-                        if ev.ty == vinput::EV_KEY && self.comp.focus() == Some(BROWSER) {
-                            browser_shortcut(ev.code, ev.value, ctrl, alt)
-                        } else {
-                            None
-                        };
-                    let workspace_key = if ev.ty == vinput::EV_KEY {
-                        workspace_shortcut(ev.code, ev.value, ctrl, alt, shift)
-                    } else {
-                        None
-                    };
-                    let resize_toggle =
-                        ev.ty == vinput::EV_KEY && ev.code == KEY_R && ev.value == 1 && ctrl && alt;
-                    let resize_direction =
-                        if self.keyboard_resize && ev.ty == vinput::EV_KEY && ev.value == 1 {
-                            match ev.code {
-                                KEY_LEFT => Some(ResizeDirection::Left),
-                                KEY_RIGHT => Some(ResizeDirection::Right),
-                                KEY_UP => Some(ResizeDirection::Up),
-                                KEY_DOWN => Some(ResizeDirection::Down),
-                                _ => None,
-                            }
-                        } else {
-                            None
-                        };
-                    let resize_exit = self.keyboard_resize
-                        && ev.ty == vinput::EV_KEY
-                        && ev.value == 1
-                        && (ev.code == KEY_ESC || ev.code == KEY_ENTER);
-                    let cancel_pointer_drag = ev.ty == vinput::EV_KEY
-                        && ev.code == KEY_ESC
-                        && ev.value == 1
-                        && self.wm.dragging().is_some();
-                    let help_toggle = ev.ty == vinput::EV_KEY && ev.code == KEY_F1 && ev.value == 1;
-                    let taskbar_enter = ev.ty == vinput::EV_KEY
-                        && ev.code == KEY_F6
-                        && ev.value == 1
-                        && !ctrl
-                        && !alt;
-                    let taskbar_home = self.taskbar_keyboard_target.is_some()
-                        && is_key_press_or_repeat(ev.ty, ev.value)
-                        && ev.code == KEY_HOME
-                        && !shift
-                        && !ctrl
-                        && !alt;
-                    let taskbar_end = self.taskbar_keyboard_target.is_some()
-                        && is_key_press_or_repeat(ev.ty, ev.value)
-                        && ev.code == KEY_END
-                        && !shift
-                        && !ctrl
-                        && !alt;
-                    let taskbar_left = self.taskbar_keyboard_target.is_some()
-                        && is_key_press_or_repeat(ev.ty, ev.value)
-                        && ev.code == KEY_LEFT
-                        && !ctrl
-                        && !alt;
-                    let taskbar_right = self.taskbar_keyboard_target.is_some()
-                        && is_key_press_or_repeat(ev.ty, ev.value)
-                        && ev.code == KEY_RIGHT
-                        && !ctrl
-                        && !alt;
-                    let taskbar_escape = self.taskbar_keyboard_target.is_some()
-                        && ev.ty == vinput::EV_KEY
-                        && ev.code == KEY_ESC
-                        && ev.value == 1;
-                    let taskbar_activate = self.taskbar_keyboard_target.is_some()
-                        && ev.ty == vinput::EV_KEY
-                        && ev.code == KEY_ENTER
-                        && ev.value == 1
-                        && !ctrl
-                        && !alt;
-                    let taskbar_space_activate = self.taskbar_keyboard_target.is_some()
-                        && ev.ty == vinput::EV_KEY
-                        && ev.code == KEY_SPACE
-                        && ev.value == 1
-                        && !ctrl
-                        && !alt;
-                    let taskbar_tab = self.taskbar_keyboard_target.is_some()
-                        && ev.ty == vinput::EV_KEY
-                        && ev.code == KEY_TAB
-                        && (ev.value == 1 || ev.value == 2)
-                        && !ctrl
-                        && !alt;
-                    let menu_escape = self.comp.is_visible(MENU) == Some(true)
-                        && ev.ty == vinput::EV_KEY
-                        && ev.code == KEY_ESC
-                        && ev.value == 1;
-                    let menu_up = self.comp.is_visible(MENU) == Some(true)
-                        && is_key_press_or_repeat(ev.ty, ev.value)
-                        && ev.code == KEY_UP
-                        && !ctrl
-                        && !alt;
-                    let menu_down = self.comp.is_visible(MENU) == Some(true)
-                        && is_key_press_or_repeat(ev.ty, ev.value)
-                        && ev.code == KEY_DOWN
-                        && !ctrl
-                        && !alt;
-                    let menu_home = self.comp.is_visible(MENU) == Some(true)
-                        && is_key_press_or_repeat(ev.ty, ev.value)
-                        && ev.code == KEY_HOME
-                        && !shift
-                        && !ctrl
-                        && !alt;
-                    let menu_end = self.comp.is_visible(MENU) == Some(true)
-                        && is_key_press_or_repeat(ev.ty, ev.value)
-                        && ev.code == KEY_END
-                        && !shift
-                        && !ctrl
-                        && !alt;
-                    let menu_number = if self.comp.is_visible(MENU) == Some(true)
-                        && is_key_press_or_repeat(ev.ty, ev.value)
-                        && !ctrl
-                        && !alt
-                    {
-                        menu_number_selection(ev.code)
-                    } else {
-                        None
-                    };
-                    let menu_activate = self.comp.is_visible(MENU) == Some(true)
-                        && ev.ty == vinput::EV_KEY
-                        && ev.code == KEY_ENTER
-                        && ev.value == 1
-                        && !ctrl
-                        && !alt;
-                    let switcher_escape = self.comp.is_visible(SWITCHER) == Some(true)
-                        && ev.ty == vinput::EV_KEY
-                        && ev.code == KEY_ESC
-                        && ev.value == 1;
-                    let switcher_accept = self.comp.is_visible(SWITCHER) == Some(true)
-                        && ev.ty == vinput::EV_KEY
-                        && ev.code == KEY_ENTER
-                        && ev.value == 1
-                        && !ctrl
-                        && !alt;
-                    let keyboard_nudge =
-                        if ev.ty == vinput::EV_KEY && ev.value == 1 && ctrl && alt && shift {
-                            match ev.code {
-                                KEY_LEFT => Some(NudgeDirection::Left),
-                                KEY_RIGHT => Some(NudgeDirection::Right),
-                                KEY_UP => Some(NudgeDirection::Up),
-                                KEY_DOWN => Some(NudgeDirection::Down),
-                                _ => None,
-                            }
-                        } else {
-                            None
-                        };
-                    let maximize = ev.ty == vinput::EV_KEY
-                        && ev.code == KEY_ENTER
-                        && ev.value == 1
-                        && ctrl
-                        && alt;
-                    let close = is_close_shortcut(ev.ty, ev.code, ev.value, ctrl, alt)
-                        || (ev.ty == vinput::EV_KEY
-                            && ev.code == KEY_BACKSPACE
-                            && ev.value == 1
-                            && ctrl
-                            && alt);
-                    let minimize =
-                        ev.ty == vinput::EV_KEY && ev.code == KEY_M && ev.value == 1 && ctrl && alt;
-                    let tile =
-                        ev.ty == vinput::EV_KEY && ev.code == KEY_T && ev.value == 1 && ctrl && alt;
-                    let cascade =
-                        ev.ty == vinput::EV_KEY && ev.code == KEY_C && ev.value == 1 && ctrl && alt;
-                    let show_desktop =
-                        ev.ty == vinput::EV_KEY && ev.code == KEY_D && ev.value == 1 && ctrl && alt;
-                    let snap = if ev.ty == vinput::EV_KEY && ev.value == 1 && ctrl && alt {
-                        match ev.code {
-                            KEY_LEFT => Some(SnapDirection::Left),
-                            KEY_RIGHT => Some(SnapDirection::Right),
-                            KEY_UP => Some(SnapDirection::Up),
-                            KEY_DOWN => Some(SnapDirection::Down),
-                            _ => None,
-                        }
-                    } else {
-                        None
-                    };
-                    if taskbar_enter {
-                        if self.taskbar_keyboard_target.is_some() {
-                            let current = self.taskbar_keyboard_target.unwrap_or(1);
-                            self.taskbar_keyboard_target = Some(if shift {
-                                taskbar_keyboard_previous(current)
-                            } else {
-                                taskbar_keyboard_next(current)
-                            });
-                        } else {
-                            self.enter_taskbar_keyboard_mode();
-                        }
-                        self.refresh_cursor_shape();
-                        let _ = self.kb_dec.feed(ev);
-                    } else if taskbar_home || taskbar_end {
-                        self.taskbar_keyboard_target = Some(taskbar_keyboard_jump(taskbar_home));
-                        let _ = self.kb_dec.feed(ev);
-                    } else if taskbar_escape {
-                        self.taskbar_keyboard_target = None;
-                        self.refresh_cursor_shape();
-                        let _ = self.kb_dec.feed(ev);
-                    } else if taskbar_left || taskbar_right {
-                        self.move_taskbar_keyboard_target(taskbar_right);
-                        let _ = self.kb_dec.feed(ev);
-                    } else if taskbar_tab {
-                        self.move_taskbar_keyboard_target(!shift);
-                        let _ = self.kb_dec.feed(ev);
-                    } else if taskbar_activate || taskbar_space_activate {
-                        if let Some(target) = self.taskbar_keyboard_target {
-                            let _ = self.activate_taskbar_target(target);
-                        }
-                        self.taskbar_keyboard_target = None;
-                        let _ = self.kb_dec.feed(ev);
-                    } else if persona_cycle {
-                        // Changing the convention closes transient chrome first: a menu anchored
-                        // to the old launcher position would otherwise be left floating beside a
-                        // launcher that has moved.
-                        self.close_menu();
-                        self.close_switcher();
-                        self.cycle_persona();
-                        let _ = self.kb_dec.feed(ev);
-                    } else if help_toggle {
-                        self.close_menu();
-                        self.close_switcher();
-                        self.toggle_help();
-                        let _ = self.kb_dec.feed(ev);
-                    } else if context_menu {
-                        self.close_switcher();
-                        if self.comp.is_visible(MENU) == Some(true) {
-                            self.close_menu();
-                        } else {
-                            self.open_menu(self.pointer.0, self.pointer.1);
-                        }
-                        let _ = self.kb_dec.feed(ev);
-                    } else if switcher_escape || switcher_accept {
-                        self.close_switcher();
-                        let _ = self.kb_dec.feed(ev);
-                    } else if menu_escape {
-                        self.close_menu();
-                        let _ = self.kb_dec.feed(ev);
-                    } else if menu_up || menu_down {
-                        self.menu_selected = next_menu_selection(self.menu_selected, menu_down);
-                        self.repaint_menu();
-                        let _ = self.kb_dec.feed(ev);
-                    } else if menu_home || menu_end {
-                        self.menu_selected = menu_keyboard_jump(menu_home);
-                        self.repaint_menu();
-                        let _ = self.kb_dec.feed(ev);
-                    } else if let Some(selected) = menu_number {
-                        self.menu_selected = selected;
-                        self.repaint_menu();
-                        let _ = self.kb_dec.feed(ev);
-                    } else if menu_activate {
-                        self.activate_menu_selection();
-                        let _ = self.kb_dec.feed(ev);
-                    } else if ev.ty == vinput::EV_KEY
-                        && ev.value == 1
-                        && self.file_panel_key(ev.code)
-                    {
-                        // The file panel owns the arrows, Home/End and Enter WHILE IT HOLDS
-                        // FOCUS, and nowhere else — these are the terminal's keys the rest of
-                        // the time, so the test is focus, not the keycode.
-                        let _ = self.kb_dec.feed(ev);
-                    } else if let Some((workspace, move_focused)) = workspace_key {
-                        if move_focused {
-                            let _ = self.wm.move_focused_to_workspace(
-                                &mut self.comp,
-                                self.sess,
-                                workspace,
-                            );
-                        } else {
-                            self.switch_workspace(workspace);
-                        }
-                        self.sync_terminal_geometry();
-                        self.refresh_cursor_shape();
-                        // Workspace shortcuts are desktop commands, never application input.
-                        let _ = self.kb_dec.feed(ev);
-                    } else if let Some(req) = browser_key {
-                        self.request_browser(req);
-                        // A browser key is a desktop command, never a byte in the URL line.
-                        let _ = self.kb_dec.feed(ev);
-                    } else if let Some(id) = alt_launcher {
-                        if !self.wm.is_open(id) {
-                            self.reopen_taskbar_window(id);
-                        } else {
-                            if let Some(workspace) = self.wm.workspace_of(id) {
-                                if workspace != self.wm.current_workspace() {
-                                    self.switch_workspace(workspace);
-                                }
-                            }
-                            match self.wm.is_minimized(&self.comp, id) {
-                                Some(true) => {
-                                    let _ = self.wm.toggle_minimize(&mut self.comp, self.sess, id);
-                                }
-                                Some(false) => {
-                                    if let Some(tok) = self.wm.token(id) {
-                                        let _ = self.comp.raise(id, tok);
-                                        let _ = self.comp.set_focus(self.sess, id);
-                                    }
-                                }
-                                None => {}
-                            }
-                        }
-                        if id == WINDOW {
-                            self.sync_terminal_geometry();
-                        }
-                        // Preserve modifier state, but the launcher must never become application input.
-                        let _ = self.kb_dec.feed(ev);
-                    } else if alt_close {
-                        if let Some(id) = self.comp.focus() {
-                            let _ = self.wm.close(&mut self.comp, self.sess, id);
-                            if id == WINDOW {
-                                self.term_input.clear();
-                            }
-                        }
-                        let _ = self.kb_dec.feed(ev);
-                    } else if alt_minimize {
-                        if let Some(id) = self.comp.focus() {
-                            let _ = self.wm.toggle_minimize(&mut self.comp, self.sess, id);
-                            if id == WINDOW {
-                                self.sync_terminal_geometry();
-                            }
-                        }
-                        let _ = self.kb_dec.feed(ev);
-                    } else if resize_toggle {
-                        self.keyboard_resize = !self.keyboard_resize;
-                        self.refresh_cursor_shape();
-                        let _ = self.kb_dec.feed(ev);
-                    } else if cancel_pointer_drag {
-                        let cancelled = self.wm.cancel_drag(&mut self.comp);
-                        if cancelled == Some(WINDOW) {
-                            self.sync_terminal_geometry();
-                        }
-                        self.refresh_cursor_shape();
-                        let _ = self.kb_dec.feed(ev);
-                    } else if let Some(direction) = resize_direction {
-                        let _ = self.wm.resize_focused(&mut self.comp, direction);
-                        self.sync_terminal_geometry();
-                        let _ = self.kb_dec.feed(ev);
-                    } else if resize_exit {
-                        self.keyboard_resize = false;
-                        self.refresh_cursor_shape();
-                        let _ = self.kb_dec.feed(ev);
-                    } else if let Some(direction) = keyboard_nudge {
-                        let _ = self.wm.nudge_focused(&mut self.comp, direction);
-                        let _ = self.kb_dec.feed(ev);
-                    } else if maximize || alt_maximize {
-                        if let Some(id) = self.comp.focus() {
-                            if self.wm.is_maximized(id).is_some() {
-                                let _ = self.wm.toggle_maximize(&mut self.comp, self.sess, id);
-                                if id == WINDOW {
-                                    self.sync_terminal_geometry();
-                                }
-                            }
-                        }
-                        // Feed the event so Ctrl/Alt state remains faithful, but never route
-                        // the desktop shortcut into the focused application's queue.
-                        let _ = self.kb_dec.feed(ev);
-                    } else if close {
-                        if let Some(id) = self.comp.focus() {
-                            let _ = self.wm.close(&mut self.comp, self.sess, id);
-                            if id == WINDOW {
-                                self.term_input.clear();
-                            }
-                        }
-                        let _ = self.kb_dec.feed(ev);
-                    } else if minimize {
-                        if let Some(id) = self.comp.focus() {
-                            let _ = self.wm.toggle_minimize(&mut self.comp, self.sess, id);
-                            if id == WINDOW {
-                                self.sync_terminal_geometry();
-                            }
-                        }
-                        // Keep modifier state faithful but consume the desktop shortcut.
-                        let _ = self.kb_dec.feed(ev);
-                    } else if tile {
-                        let _ = self.wm.tile_visible(&mut self.comp, self.sess);
-                        self.sync_terminal_geometry();
-                        let _ = self.kb_dec.feed(ev);
-                    } else if cascade {
-                        let _ = self.wm.cascade_visible(&mut self.comp, self.sess);
-                        self.sync_terminal_geometry();
-                        let _ = self.kb_dec.feed(ev);
-                    } else if show_desktop {
-                        let _ = self.wm.toggle_show_desktop(&mut self.comp, self.sess);
-                        self.sync_terminal_geometry();
-                        self.refresh_cursor_shape();
-                        let _ = self.kb_dec.feed(ev);
-                    } else if let Some(direction) = snap {
-                        let _ = self.wm.snap_focused(&mut self.comp, self.sess, direction);
-                        self.sync_terminal_geometry();
-                        let _ = self.kb_dec.feed(ev);
-                    } else if focus_cycle {
-                        let _ = self.wm.cycle_focus(&mut self.comp, self.sess, !shift);
-                        // Feed the event to the decoder too so its held modifier state remains
-                        // faithful. The Tab itself is deliberately not routed to the shell.
-                        let _ = self.kb_dec.feed(ev);
-                    } else if alt_focus_cycle {
-                        self.close_menu();
-                        let _ = self.wm.cycle_focus(&mut self.comp, self.sess, !shift);
-                        self.show_switcher();
-                        // Alt+Tab is a desktop-level focus gesture; never leak the Tab byte into
-                        // the focused application's input queue.
-                        let _ = self.kb_dec.feed(ev);
-                    } else if let Ok(nb) =
-                        vinput::route_key(&mut self.kb_dec, &mut self.comp, self.sess, ev)
-                    {
-                        self.posted += nb as u64;
-                    }
-                }
+                Some(ev) => self.key_event(ev),
                 None => break,
             }
         }
@@ -2745,6 +2318,417 @@ impl<H: VirtioHal + Hal, T: Transport + ConfigWrite> Desktop<H, T> {
         self.drain_window();
         self.refresh_monitor(frames_free, frames_total);
         self.repaint();
+    }
+
+    /// One key event from a keyboard: the virtio one the pump drains, or a USB one the platform
+    /// hands in (ADR-290). Desktop shortcuts first, then the focused window.
+    pub fn key_event(&mut self, ev: vinput::RawEvent) {
+        let (shift, ctrl, _) = self.kb_dec.modifiers();
+        let focus_cycle = ev.ty == vinput::EV_KEY
+            && ev.code == KEY_TAB
+            && (ev.value == 1 || ev.value == 2)
+            && ctrl;
+        let (_, _, alt) = self.kb_dec.modifiers();
+        let alt_focus_cycle = ev.ty == vinput::EV_KEY
+            && ev.code == KEY_TAB
+            && (ev.value == 1 || ev.value == 2)
+            && alt;
+        let alt_close = ev.ty == vinput::EV_KEY && ev.code == KEY_F4 && ev.value == 1 && alt;
+        let alt_minimize = is_minimize_shortcut(ev.ty, ev.code, ev.value, alt);
+        let alt_maximize = is_maximize_shortcut(ev.ty, ev.code, ev.value, alt);
+        let context_menu = is_context_menu_shortcut(ev.ty, ev.code, ev.value, shift);
+        let persona_cycle = is_persona_shortcut(ev.ty, ev.code, ev.value, alt, ctrl);
+        let alt_launcher = if ev.ty == vinput::EV_KEY {
+            alt_window_launcher(ev.code, ev.value, alt)
+        } else {
+            None
+        };
+        // The browser window's own keys (ADR-164), only while it holds focus.
+        let browser_key = if ev.ty == vinput::EV_KEY && self.comp.focus() == Some(BROWSER) {
+            browser_shortcut(ev.code, ev.value, ctrl, alt)
+        } else {
+            None
+        };
+        let workspace_key = if ev.ty == vinput::EV_KEY {
+            workspace_shortcut(ev.code, ev.value, ctrl, alt, shift)
+        } else {
+            None
+        };
+        let resize_toggle =
+            ev.ty == vinput::EV_KEY && ev.code == KEY_R && ev.value == 1 && ctrl && alt;
+        let resize_direction = if self.keyboard_resize && ev.ty == vinput::EV_KEY && ev.value == 1 {
+            match ev.code {
+                KEY_LEFT => Some(ResizeDirection::Left),
+                KEY_RIGHT => Some(ResizeDirection::Right),
+                KEY_UP => Some(ResizeDirection::Up),
+                KEY_DOWN => Some(ResizeDirection::Down),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let resize_exit = self.keyboard_resize
+            && ev.ty == vinput::EV_KEY
+            && ev.value == 1
+            && (ev.code == KEY_ESC || ev.code == KEY_ENTER);
+        let cancel_pointer_drag = ev.ty == vinput::EV_KEY
+            && ev.code == KEY_ESC
+            && ev.value == 1
+            && self.wm.dragging().is_some();
+        let help_toggle = ev.ty == vinput::EV_KEY && ev.code == KEY_F1 && ev.value == 1;
+        let taskbar_enter =
+            ev.ty == vinput::EV_KEY && ev.code == KEY_F6 && ev.value == 1 && !ctrl && !alt;
+        let taskbar_home = self.taskbar_keyboard_target.is_some()
+            && is_key_press_or_repeat(ev.ty, ev.value)
+            && ev.code == KEY_HOME
+            && !shift
+            && !ctrl
+            && !alt;
+        let taskbar_end = self.taskbar_keyboard_target.is_some()
+            && is_key_press_or_repeat(ev.ty, ev.value)
+            && ev.code == KEY_END
+            && !shift
+            && !ctrl
+            && !alt;
+        let taskbar_left = self.taskbar_keyboard_target.is_some()
+            && is_key_press_or_repeat(ev.ty, ev.value)
+            && ev.code == KEY_LEFT
+            && !ctrl
+            && !alt;
+        let taskbar_right = self.taskbar_keyboard_target.is_some()
+            && is_key_press_or_repeat(ev.ty, ev.value)
+            && ev.code == KEY_RIGHT
+            && !ctrl
+            && !alt;
+        let taskbar_escape = self.taskbar_keyboard_target.is_some()
+            && ev.ty == vinput::EV_KEY
+            && ev.code == KEY_ESC
+            && ev.value == 1;
+        let taskbar_activate = self.taskbar_keyboard_target.is_some()
+            && ev.ty == vinput::EV_KEY
+            && ev.code == KEY_ENTER
+            && ev.value == 1
+            && !ctrl
+            && !alt;
+        let taskbar_space_activate = self.taskbar_keyboard_target.is_some()
+            && ev.ty == vinput::EV_KEY
+            && ev.code == KEY_SPACE
+            && ev.value == 1
+            && !ctrl
+            && !alt;
+        let taskbar_tab = self.taskbar_keyboard_target.is_some()
+            && ev.ty == vinput::EV_KEY
+            && ev.code == KEY_TAB
+            && (ev.value == 1 || ev.value == 2)
+            && !ctrl
+            && !alt;
+        let menu_escape = self.comp.is_visible(MENU) == Some(true)
+            && ev.ty == vinput::EV_KEY
+            && ev.code == KEY_ESC
+            && ev.value == 1;
+        let menu_up = self.comp.is_visible(MENU) == Some(true)
+            && is_key_press_or_repeat(ev.ty, ev.value)
+            && ev.code == KEY_UP
+            && !ctrl
+            && !alt;
+        let menu_down = self.comp.is_visible(MENU) == Some(true)
+            && is_key_press_or_repeat(ev.ty, ev.value)
+            && ev.code == KEY_DOWN
+            && !ctrl
+            && !alt;
+        let menu_home = self.comp.is_visible(MENU) == Some(true)
+            && is_key_press_or_repeat(ev.ty, ev.value)
+            && ev.code == KEY_HOME
+            && !shift
+            && !ctrl
+            && !alt;
+        let menu_end = self.comp.is_visible(MENU) == Some(true)
+            && is_key_press_or_repeat(ev.ty, ev.value)
+            && ev.code == KEY_END
+            && !shift
+            && !ctrl
+            && !alt;
+        let menu_number = if self.comp.is_visible(MENU) == Some(true)
+            && is_key_press_or_repeat(ev.ty, ev.value)
+            && !ctrl
+            && !alt
+        {
+            menu_number_selection(ev.code)
+        } else {
+            None
+        };
+        let menu_activate = self.comp.is_visible(MENU) == Some(true)
+            && ev.ty == vinput::EV_KEY
+            && ev.code == KEY_ENTER
+            && ev.value == 1
+            && !ctrl
+            && !alt;
+        let switcher_escape = self.comp.is_visible(SWITCHER) == Some(true)
+            && ev.ty == vinput::EV_KEY
+            && ev.code == KEY_ESC
+            && ev.value == 1;
+        let switcher_accept = self.comp.is_visible(SWITCHER) == Some(true)
+            && ev.ty == vinput::EV_KEY
+            && ev.code == KEY_ENTER
+            && ev.value == 1
+            && !ctrl
+            && !alt;
+        let keyboard_nudge = if ev.ty == vinput::EV_KEY && ev.value == 1 && ctrl && alt && shift {
+            match ev.code {
+                KEY_LEFT => Some(NudgeDirection::Left),
+                KEY_RIGHT => Some(NudgeDirection::Right),
+                KEY_UP => Some(NudgeDirection::Up),
+                KEY_DOWN => Some(NudgeDirection::Down),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let maximize =
+            ev.ty == vinput::EV_KEY && ev.code == KEY_ENTER && ev.value == 1 && ctrl && alt;
+        let close = is_close_shortcut(ev.ty, ev.code, ev.value, ctrl, alt)
+            || (ev.ty == vinput::EV_KEY
+                && ev.code == KEY_BACKSPACE
+                && ev.value == 1
+                && ctrl
+                && alt);
+        let minimize = ev.ty == vinput::EV_KEY && ev.code == KEY_M && ev.value == 1 && ctrl && alt;
+        let tile = ev.ty == vinput::EV_KEY && ev.code == KEY_T && ev.value == 1 && ctrl && alt;
+        let cascade = ev.ty == vinput::EV_KEY && ev.code == KEY_C && ev.value == 1 && ctrl && alt;
+        let show_desktop =
+            ev.ty == vinput::EV_KEY && ev.code == KEY_D && ev.value == 1 && ctrl && alt;
+        let snap = if ev.ty == vinput::EV_KEY && ev.value == 1 && ctrl && alt {
+            match ev.code {
+                KEY_LEFT => Some(SnapDirection::Left),
+                KEY_RIGHT => Some(SnapDirection::Right),
+                KEY_UP => Some(SnapDirection::Up),
+                KEY_DOWN => Some(SnapDirection::Down),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if taskbar_enter {
+            if self.taskbar_keyboard_target.is_some() {
+                let current = self.taskbar_keyboard_target.unwrap_or(1);
+                self.taskbar_keyboard_target = Some(if shift {
+                    taskbar_keyboard_previous(current)
+                } else {
+                    taskbar_keyboard_next(current)
+                });
+            } else {
+                self.enter_taskbar_keyboard_mode();
+            }
+            self.refresh_cursor_shape();
+            let _ = self.kb_dec.feed(ev);
+        } else if taskbar_home || taskbar_end {
+            self.taskbar_keyboard_target = Some(taskbar_keyboard_jump(taskbar_home));
+            let _ = self.kb_dec.feed(ev);
+        } else if taskbar_escape {
+            self.taskbar_keyboard_target = None;
+            self.refresh_cursor_shape();
+            let _ = self.kb_dec.feed(ev);
+        } else if taskbar_left || taskbar_right {
+            self.move_taskbar_keyboard_target(taskbar_right);
+            let _ = self.kb_dec.feed(ev);
+        } else if taskbar_tab {
+            self.move_taskbar_keyboard_target(!shift);
+            let _ = self.kb_dec.feed(ev);
+        } else if taskbar_activate || taskbar_space_activate {
+            if let Some(target) = self.taskbar_keyboard_target {
+                let _ = self.activate_taskbar_target(target);
+            }
+            self.taskbar_keyboard_target = None;
+            let _ = self.kb_dec.feed(ev);
+        } else if persona_cycle {
+            // Changing the convention closes transient chrome first: a menu anchored
+            // to the old launcher position would otherwise be left floating beside a
+            // launcher that has moved.
+            self.close_menu();
+            self.close_switcher();
+            self.cycle_persona();
+            let _ = self.kb_dec.feed(ev);
+        } else if help_toggle {
+            self.close_menu();
+            self.close_switcher();
+            self.toggle_help();
+            let _ = self.kb_dec.feed(ev);
+        } else if context_menu {
+            self.close_switcher();
+            if self.comp.is_visible(MENU) == Some(true) {
+                self.close_menu();
+            } else {
+                self.open_menu(self.pointer.0, self.pointer.1);
+            }
+            let _ = self.kb_dec.feed(ev);
+        } else if switcher_escape || switcher_accept {
+            self.close_switcher();
+            let _ = self.kb_dec.feed(ev);
+        } else if menu_escape {
+            self.close_menu();
+            let _ = self.kb_dec.feed(ev);
+        } else if menu_up || menu_down {
+            self.menu_selected = next_menu_selection(self.menu_selected, menu_down);
+            self.repaint_menu();
+            let _ = self.kb_dec.feed(ev);
+        } else if menu_home || menu_end {
+            self.menu_selected = menu_keyboard_jump(menu_home);
+            self.repaint_menu();
+            let _ = self.kb_dec.feed(ev);
+        } else if let Some(selected) = menu_number {
+            self.menu_selected = selected;
+            self.repaint_menu();
+            let _ = self.kb_dec.feed(ev);
+        } else if menu_activate {
+            self.activate_menu_selection();
+            let _ = self.kb_dec.feed(ev);
+        } else if ev.ty == vinput::EV_KEY && ev.value == 1 && self.file_panel_key(ev.code) {
+            // The file panel owns the arrows, Home/End and Enter WHILE IT HOLDS
+            // FOCUS, and nowhere else — these are the terminal's keys the rest of
+            // the time, so the test is focus, not the keycode.
+            let _ = self.kb_dec.feed(ev);
+        } else if let Some((workspace, move_focused)) = workspace_key {
+            if move_focused {
+                let _ = self
+                    .wm
+                    .move_focused_to_workspace(&mut self.comp, self.sess, workspace);
+            } else {
+                self.switch_workspace(workspace);
+            }
+            self.sync_terminal_geometry();
+            self.refresh_cursor_shape();
+            // Workspace shortcuts are desktop commands, never application input.
+            let _ = self.kb_dec.feed(ev);
+        } else if let Some(req) = browser_key {
+            self.request_browser(req);
+            // A browser key is a desktop command, never a byte in the URL line.
+            let _ = self.kb_dec.feed(ev);
+        } else if let Some(id) = alt_launcher {
+            if !self.wm.is_open(id) {
+                self.reopen_taskbar_window(id);
+            } else {
+                if let Some(workspace) = self.wm.workspace_of(id) {
+                    if workspace != self.wm.current_workspace() {
+                        self.switch_workspace(workspace);
+                    }
+                }
+                match self.wm.is_minimized(&self.comp, id) {
+                    Some(true) => {
+                        let _ = self.wm.toggle_minimize(&mut self.comp, self.sess, id);
+                    }
+                    Some(false) => {
+                        if let Some(tok) = self.wm.token(id) {
+                            let _ = self.comp.raise(id, tok);
+                            let _ = self.comp.set_focus(self.sess, id);
+                        }
+                    }
+                    None => {}
+                }
+            }
+            if id == WINDOW {
+                self.sync_terminal_geometry();
+            }
+            // Preserve modifier state, but the launcher must never become application input.
+            let _ = self.kb_dec.feed(ev);
+        } else if alt_close {
+            if let Some(id) = self.comp.focus() {
+                let _ = self.wm.close(&mut self.comp, self.sess, id);
+                if id == WINDOW {
+                    self.term_input.clear();
+                }
+            }
+            let _ = self.kb_dec.feed(ev);
+        } else if alt_minimize {
+            if let Some(id) = self.comp.focus() {
+                let _ = self.wm.toggle_minimize(&mut self.comp, self.sess, id);
+                if id == WINDOW {
+                    self.sync_terminal_geometry();
+                }
+            }
+            let _ = self.kb_dec.feed(ev);
+        } else if resize_toggle {
+            self.keyboard_resize = !self.keyboard_resize;
+            self.refresh_cursor_shape();
+            let _ = self.kb_dec.feed(ev);
+        } else if cancel_pointer_drag {
+            let cancelled = self.wm.cancel_drag(&mut self.comp);
+            if cancelled == Some(WINDOW) {
+                self.sync_terminal_geometry();
+            }
+            self.refresh_cursor_shape();
+            let _ = self.kb_dec.feed(ev);
+        } else if let Some(direction) = resize_direction {
+            let _ = self.wm.resize_focused(&mut self.comp, direction);
+            self.sync_terminal_geometry();
+            let _ = self.kb_dec.feed(ev);
+        } else if resize_exit {
+            self.keyboard_resize = false;
+            self.refresh_cursor_shape();
+            let _ = self.kb_dec.feed(ev);
+        } else if let Some(direction) = keyboard_nudge {
+            let _ = self.wm.nudge_focused(&mut self.comp, direction);
+            let _ = self.kb_dec.feed(ev);
+        } else if maximize || alt_maximize {
+            if let Some(id) = self.comp.focus() {
+                if self.wm.is_maximized(id).is_some() {
+                    let _ = self.wm.toggle_maximize(&mut self.comp, self.sess, id);
+                    if id == WINDOW {
+                        self.sync_terminal_geometry();
+                    }
+                }
+            }
+            // Feed the event so Ctrl/Alt state remains faithful, but never route
+            // the desktop shortcut into the focused application's queue.
+            let _ = self.kb_dec.feed(ev);
+        } else if close {
+            if let Some(id) = self.comp.focus() {
+                let _ = self.wm.close(&mut self.comp, self.sess, id);
+                if id == WINDOW {
+                    self.term_input.clear();
+                }
+            }
+            let _ = self.kb_dec.feed(ev);
+        } else if minimize {
+            if let Some(id) = self.comp.focus() {
+                let _ = self.wm.toggle_minimize(&mut self.comp, self.sess, id);
+                if id == WINDOW {
+                    self.sync_terminal_geometry();
+                }
+            }
+            // Keep modifier state faithful but consume the desktop shortcut.
+            let _ = self.kb_dec.feed(ev);
+        } else if tile {
+            let _ = self.wm.tile_visible(&mut self.comp, self.sess);
+            self.sync_terminal_geometry();
+            let _ = self.kb_dec.feed(ev);
+        } else if cascade {
+            let _ = self.wm.cascade_visible(&mut self.comp, self.sess);
+            self.sync_terminal_geometry();
+            let _ = self.kb_dec.feed(ev);
+        } else if show_desktop {
+            let _ = self.wm.toggle_show_desktop(&mut self.comp, self.sess);
+            self.sync_terminal_geometry();
+            self.refresh_cursor_shape();
+            let _ = self.kb_dec.feed(ev);
+        } else if let Some(direction) = snap {
+            let _ = self.wm.snap_focused(&mut self.comp, self.sess, direction);
+            self.sync_terminal_geometry();
+            let _ = self.kb_dec.feed(ev);
+        } else if focus_cycle {
+            let _ = self.wm.cycle_focus(&mut self.comp, self.sess, !shift);
+            // Feed the event to the decoder too so its held modifier state remains
+            // faithful. The Tab itself is deliberately not routed to the shell.
+            let _ = self.kb_dec.feed(ev);
+        } else if alt_focus_cycle {
+            self.close_menu();
+            let _ = self.wm.cycle_focus(&mut self.comp, self.sess, !shift);
+            self.show_switcher();
+            // Alt+Tab is a desktop-level focus gesture; never leak the Tab byte into
+            // the focused application's input queue.
+            let _ = self.kb_dec.feed(ev);
+        } else if let Ok(nb) = vinput::route_key(&mut self.kb_dec, &mut self.comp, self.sess, ev) {
+            self.posted += nb as u64;
+        }
     }
 
     /// Route one pointer event through the same decoder/session path used by the bounded pump.

@@ -10,7 +10,13 @@
 #   delivers it to the bound USB keyboard and to no other input handler.
 # * aarch64: QEMU virt has no other keyboard, so the USB keyboard is the only place a key can go.
 #
-# In both legs the serial line is a FILE with no writer. A keystroke that reaches the
+# Each then loses the keyboard and gets a new one, twice (ADR-290): `device_del`, then `device_add`
+# on another root port, and the new one types. A second leg per machine boots with the controller
+# and NO keyboard and picks one up once the console is up; on x86-64 that leg also removes the
+# PS/2 controller, so nothing else could carry a key. A third leg boots with a live desktop: the
+# USB keys are routed by it, as the virtio keyboard's are (Alt+Tab takes focus off the terminal).
+#
+# In every leg the serial line is a FILE with no writer. A keystroke that reaches the
 # console can only have come through the xHCI controller, its interrupt-IN endpoint, the boot
 # report decoder and the console's USB poll.
 #
@@ -65,7 +71,10 @@ cp "$OVMF_VARS_PATH" "$VARS"
 cat > "$BUILD/usbkbd-drive.py" <<'PYEOF'
 import json, socket, sys, time
 
-qmp_path, log_path, routed = sys.argv[1], sys.argv[2], sys.argv[3] == 'routed'
+qmp_path, log_path = sys.argv[1], sys.argv[2]
+display = None if sys.argv[3] == 'plain' else sys.argv[3]   # the display the keyboard is bound to
+empty = sys.argv[4] == 'empty'   # booted with the controller only
+desktop = sys.argv[4] == 'desktop'
 
 def log_text():
     try:
@@ -110,8 +119,8 @@ cmd({'execute': 'qmp_capabilities'})
 
 def key(name, down):
     args = {'events': [{'type': 'key', 'data': {'down': down, 'key': {'type': 'qcode', 'data': name}}}]}
-    if routed:
-        args['device'] = 'vga0'
+    if display:
+        args['device'] = display
     r = cmd({'execute': 'input-send-event', 'arguments': args})
     if 'error' in r:
         raise RuntimeError('input-send-event refused: %r' % r['error'])
@@ -146,33 +155,103 @@ if not wait_for('Aletheia interactive console', timeout=240):
 wait_for('aletheia>', timeout=60)
 time.sleep(0.5)
 
+def qmp(execute, **arguments):
+    r = cmd({'execute': execute, 'arguments': arguments})
+    if 'error' in r:
+        raise RuntimeError('%s refused: %r' % (execute, r['error']))
+
+keyboards = [] if empty else ['usbkbd0']
+
+def plug(port):
+    ident = 'hot%s' % port
+    mark = len(log_text())
+    bound = {'display': display} if display else {}
+    qmp('device_add', driver='usb-kbd', bus='xhci.0', id=ident, port=port, **bound)
+    keyboards.append(ident)
+    end = time.time() + 60
+    while time.time() < end and 'keyboard attached on port' not in log_text()[mark:]:
+        time.sleep(0.25)
+    check('keyboard attached on port' in log_text()[mark:], 'usb: a keyboard added on root port %s is bound' % port)
+
+def unplug():
+    mark = len(log_text())
+    qmp('device_del', id=keyboards.pop())
+    end = time.time() + 60
+    while time.time() < end and 'keyboard detached from port' not in log_text()[mark:]:
+        time.sleep(0.25)
+    check('keyboard detached from port' in log_text()[mark:], 'usb: a removed keyboard is let go')
+
+def echoes(word, name):
+    mark = len(log_text())
+    typed('echo ' + word)
+    enter()
+    check('\n' + word in log_text()[mark:].replace('\r', ''), name)
+
 text = log_text()
-check('ALL 7 XHCI INVARIANTS HOLD' in text, 'xhci: the boot suite proved the controller and keyboard')
-check('USB keyboard kept as console input' in text, 'xhci: the interactive machine kept the keyboard')
-if not routed:
+if empty:
+    check('nothing connected (skipped)' in text and 'USB controller kept: no keyboard yet' in text,
+          'xhci: a controller with no keyboard is kept')
+else:
+    check('ALL 7 XHCI INVARIANTS HOLD' in text, 'xhci: the boot suite proved the controller and keyboard')
+    check('USB keyboard kept as console input' in text, 'xhci: the interactive machine kept the keyboard')
+if display != 'vga0':   # aarch64, whose machine has an SMMU
     # ADR-270: the kept controller types through its OWN SMMU window, not the shared domain.
     check('the kept USB keyboard' in text and 'vmid 3' in text,
           'smmu: the kept keyboard controller has its own window (its grants only)')
 
-mark = len(log_text())
-typed('echo Usb')
-enter()
-after = log_text()[mark:]
-check('echo Usb' in after, 'usb: keys reach the line editor (shift held gives an uppercase byte)')
-check('\nUsb' in after.replace('\r', ''), 'usb: Enter runs the line')
+if desktop:
+    check('[desktop] LIVE' in text, 'desktop: the live desktop is up beside the USB keyboard')
+    mark = len(log_text())
+    typed('echo Desk')
+    enter()
+    check('\nDesk' in log_text()[mark:].replace('\r', ''), 'desktop: USB keys reach the terminal window')
+    press('alt', 'tab')
+    time.sleep(0.5)
+    mark = len(log_text())
+    typed('zzz')
+    time.sleep(1.5)
+    check('zzz' not in log_text()[mark:], 'desktop: Alt+Tab from the USB keyboard takes focus off the terminal')
+    # The cycle order is the desktop's own (it raises what it picks), so press until a key shows
+    # on the console; nothing is entered into the other windows on the way.
+    for _ in range(8):
+        press('alt', 'tab')
+        time.sleep(0.5)
+        mark = len(log_text())
+        typed('q')
+        time.sleep(1)
+        if 'q' in log_text()[mark:]:
+            press('backspace')
+            break
+    echoes('Home', 'desktop: Alt+Tab comes round to the terminal again')
+    unplug()
+elif not empty:
+    mark = len(log_text())
+    typed('echo Usb')
+    enter()
+    after = log_text()[mark:]
+    check('echo Usb' in after, 'usb: keys reach the line editor (shift held gives an uppercase byte)')
+    check('\nUsb' in after.replace('\r', ''), 'usb: Enter runs the line')
 
-mark = len(log_text())
-typed('write usbtest hello')
-enter()
-typed('cat usbtst')
-press('left')
-press('left')
-typed('e')
-press('end')
-enter()
-after = log_text()[mark:]
-check('hello' in after and '[D' not in after,
-      'usb: an arrow key edits the line, and a later command reads back what an earlier one wrote')
+    mark = len(log_text())
+    typed('write usbtest hello')
+    enter()
+    typed('cat usbtst')
+    press('left')
+    press('left')
+    typed('e')
+    press('end')
+    enter()
+    after = log_text()[mark:]
+    check('hello' in after and '[D' not in after,
+          'usb: an arrow key edits the line, and a later command reads back what an earlier one wrote')
+
+    unplug()
+
+plug('3')
+echoes('Again', 'usb: the added keyboard types')
+unplug()
+plug('2')
+echoes('Third', 'usb: and so does the one added after it, on another port')
 
 typed('halt')
 try:
@@ -189,23 +268,37 @@ print('every keystroke travelled usb-kbd -> xHCI interrupt-IN -> boot report -> 
 sys.exit(0)
 PYEOF
 
-hr; echo "==> booting; the operator types on a USB keyboard behind qemu-xhci"; hr
-qemu-system-x86_64 -machine q35 -m 256 -cpu qemu64,+smep -display none \
-  -drive if=pflash,format=raw,unit=0,readonly=on,file="$OVMF_CODE_PATH" \
-  -drive if=pflash,format=raw,unit=1,file="$VARS" \
-  -drive if=none,id=boot,format=raw,file="$IMG" -device ide-hd,drive=boot,bus=ide.0,bootindex=0 \
-  -vga none -device VGA,id=vga0 \
-  -device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0,id=usbkbd0,display=vga0 \
-  -serial "file:$LOG" \
-  -qmp "unix:$QMP,server,nowait" &
-QEMU_PID=$!
-trap 'kill -9 "$QEMU_PID" 2>/dev/null; rm -f "$QMP"' EXIT
+x86_leg() {  # kept | empty | desktop
+  local kbd=(-device usb-kbd,bus=xhci.0,id=usbkbd0,display=vga0) machine=q35
+  if [ "$1" = empty ]; then kbd=(); machine=q35,i8042=off; fi
+  # The display comes first: a keyboard naming it before it exists is bound to nothing.
+  local gui=()
+  [ "$1" = desktop ] && gui=(-device virtio-gpu-pci -device virtio-keyboard-pci -device virtio-tablet-pci)
+  hr; echo "==> x86-64 ($1): booting; the operator types on a USB keyboard behind qemu-xhci"; hr
+  rm -f "$LOG" "$QMP"
+  cp "$OVMF_VARS_PATH" "$VARS"
+  qemu-system-x86_64 -machine "$machine" -m 256 -cpu qemu64,+smep -display none \
+    -drive if=pflash,format=raw,unit=0,readonly=on,file="$OVMF_CODE_PATH" \
+    -drive if=pflash,format=raw,unit=1,file="$VARS" \
+    -drive if=none,id=boot,format=raw,file="$IMG" -device ide-hd,drive=boot,bus=ide.0,bootindex=0 \
+    -vga none -device VGA,id=vga0 \
+    ${gui[@]+"${gui[@]}"} -device qemu-xhci,id=xhci ${kbd[@]+"${kbd[@]}"} \
+    -serial "file:$LOG" \
+    -qmp "unix:$QMP,server,nowait" &
+  QEMU_PID=$!
+  "$PY" "$BUILD/usbkbd-drive.py" "$QMP" "$LOG" vga0 "$1"
+  local r=$?
+  kill -9 "$QEMU_PID" 2>/dev/null
+  wait "$QEMU_PID" 2>/dev/null
+  return "$r"
+}
+QEMU_PID=""
+trap '[ -n "$QEMU_PID" ] && kill -9 "$QEMU_PID" 2>/dev/null; rm -f "$QMP"' EXIT
 
-"$PY" "$BUILD/usbkbd-drive.py" "$QMP" "$LOG" routed
-rc=$?
-
-kill -9 "$QEMU_PID" 2>/dev/null
-wait "$QEMU_PID" 2>/dev/null
+rc=0
+x86_leg kept || rc=1
+x86_leg empty || rc=1
+x86_leg desktop || rc=1
 echo "  x86-64 : $([ "$rc" -eq 0 ] && echo PASS || echo FAIL)"
 
 a_rc=0
@@ -213,8 +306,6 @@ if command -v qemu-system-aarch64 >/dev/null 2>&1; then
   hr; echo "==> aarch64: building WITH the interactive console, booting with a USB keyboard"; hr
   ( cd "$A64" && cargo build --features interactive ) || { echo "FAIL: aarch64 build"; a_rc=1; }
   if [ "$a_rc" -eq 0 ]; then
-    rm -f "$A64LOG" "$QMP"
-    for d in scratch persist pci; do dd if=/dev/zero of="$A64/target/usbkbd-$d.img" bs=1048576 count=1 2>/dev/null; done
     # A direct -kernel ELF boot gets no DTB pointer; the machine declares itself over fw_cfg, as
     # in vm-e2e.sh (ADR-074), or the kernel finds no PCIe and no xHCI.
     DTBRAW="$A64/target/usbkbd-dtb-raw.bin"; DTBT="$A64/target/usbkbd-dtb.bin"
@@ -223,24 +314,35 @@ if command -v qemu-system-aarch64 >/dev/null 2>&1; then
       -machine dumpdtb="$DTBRAW" >/dev/null 2>&1
     set -- $(od -An -tu1 -j4 -N4 "$DTBRAW")
     head -c $(( $1 << 24 | $2 << 16 | $3 << 8 | $4 )) "$DTBRAW" > "$DTBT"
-    qemu-system-aarch64 -machine virt,iommu=smmuv3,highmem-ecam=off,gic-version=2 \
-      -global arm-smmuv3.stage=2 -cpu cortex-a72 -smp 4 -m 128M -display none \
-      -semihosting-config enable=on,target=native \
-      -kernel "$A64/target/aarch64-unknown-none-softfloat/debug/aletheia-kernel" \
-      -global virtio-mmio.force-legacy=false \
-      -drive "if=none,format=raw,file=$A64/target/usbkbd-scratch.img,id=blk0" -device virtio-blk-device,drive=blk0 \
-      -drive "if=none,format=raw,file=$A64/target/usbkbd-persist.img,id=blk1" -device virtio-blk-device,drive=blk1 \
-      -drive "if=none,format=raw,file=$A64/target/usbkbd-pci.img,id=pciblk0" \
-      -device virtio-blk-pci,disable-legacy=on,iommu_platform=on,drive=pciblk0 \
-      -device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0 \
-      -fw_cfg name=opt/org.aletheia/dtb,file="$DTBT" \
-      -serial "file:$A64LOG" \
-      -qmp "unix:$QMP,server,nowait" &
-    QEMU_PID=$!
-    "$PY" "$BUILD/usbkbd-drive.py" "$QMP" "$A64LOG" plain
-    a_rc=$?
-    kill -9 "$QEMU_PID" 2>/dev/null
-    wait "$QEMU_PID" 2>/dev/null
+    for mode in kept empty desktop; do
+      kbd=(-device usb-kbd,bus=xhci.0,id=usbkbd0)
+      [ "$mode" = empty ] && kbd=()
+      gui=(); route=plain
+      if [ "$mode" = desktop ]; then
+        kbd=(-device usb-kbd,bus=xhci.0,id=usbkbd0,display=gpu0); route=gpu0
+        gui=(-device virtio-gpu-device,id=gpu0 -device virtio-keyboard-device -device virtio-tablet-device)
+      fi
+      hr; echo "==> aarch64 ($mode)"; hr
+      rm -f "$A64LOG" "$QMP"
+      for d in scratch persist pci; do dd if=/dev/zero of="$A64/target/usbkbd-$d.img" bs=1048576 count=1 2>/dev/null; done
+      qemu-system-aarch64 -machine virt,iommu=smmuv3,highmem-ecam=off,gic-version=2 \
+        -global arm-smmuv3.stage=2 -cpu cortex-a72 -smp 4 -m 128M -display none \
+        -semihosting-config enable=on,target=native \
+        -kernel "$A64/target/aarch64-unknown-none-softfloat/debug/aletheia-kernel" \
+        -global virtio-mmio.force-legacy=false \
+        -drive "if=none,format=raw,file=$A64/target/usbkbd-scratch.img,id=blk0" -device virtio-blk-device,drive=blk0 \
+        -drive "if=none,format=raw,file=$A64/target/usbkbd-persist.img,id=blk1" -device virtio-blk-device,drive=blk1 \
+        -drive "if=none,format=raw,file=$A64/target/usbkbd-pci.img,id=pciblk0" \
+        -device virtio-blk-pci,disable-legacy=on,iommu_platform=on,drive=pciblk0 \
+        ${gui[@]+"${gui[@]}"} -device qemu-xhci,id=xhci ${kbd[@]+"${kbd[@]}"} \
+        -fw_cfg name=opt/org.aletheia/dtb,file="$DTBT" \
+        -serial "file:$A64LOG" \
+        -qmp "unix:$QMP,server,nowait" &
+      QEMU_PID=$!
+      "$PY" "$BUILD/usbkbd-drive.py" "$QMP" "$A64LOG" "$route" "$mode" || a_rc=1
+      kill -9 "$QEMU_PID" 2>/dev/null
+      wait "$QEMU_PID" 2>/dev/null
+    done
   fi
 else
   echo "SKIP: no qemu-system-aarch64 (the aarch64 leg did NOT run)"

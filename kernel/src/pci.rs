@@ -545,8 +545,9 @@ pub fn xhci_selftest() -> Result<u32, (u32, &'static str)> {
     }
 }
 
-/// Re-open the first xHCI controller after its suite halted it and keep its first boot keyboard
-/// as console input (ADR-256). `None` = no controller, no keyboard, or a refusal (printed).
+/// Re-open the first xHCI controller after its suite halted it and keep it as console input, with
+/// its first boot keyboard if one is there (ADR-256, ADR-290). `None` = no controller, or one that
+/// did not come up (printed).
 #[cfg(feature = "interactive")]
 pub fn xhci_keep() -> Option<
     kernel_core::xhci::KeyboardInput<crate::virtio::Aarch64Virtio, kernel_core::nvme::MmioRegs>,
@@ -560,22 +561,26 @@ pub fn xhci_keep() -> Option<
     let base = unsafe { open_bar(&env, bdf, XHCI_BAR_BASE, 0, xhci::MAP_LEN) }.ok()?;
     // SAFETY: `base` is the mapped BAR0; frames come from this kernel's allocator and are never
     // freed while the controller holds them.
-    let bound = unsafe {
+    let up = unsafe {
         xhci::Xhci::<crate::virtio::Aarch64Virtio, _>::init(
             kernel_core::nvme::MmioRegs::new(base),
             xhci::MAP_LEN,
         )
-        .map_err(|e| (xhci::BindStage::Address, e))
-        .and_then(|(mut x, _)| x.bind_keyboard().map(|kb| kb.map(|kb| (x, kb))))
     };
-    match bound {
-        Ok(Some((x, kb))) => Some(xhci::KeyboardInput::new(x, kb)),
-        Ok(None) => None,
-        Err((stage, e)) => {
-            kprintln!("[xhci] keyboard not kept: {:?} refused ({:?})", stage, e);
-            None
+    let mut x = match up {
+        Ok((x, _)) => x,
+        Err(e) => {
+            kprintln!("[xhci] controller not kept: {:?}", e);
+            return None;
         }
-    }
+    };
+    // No keyboard, or one that refused, still keeps the controller: one may be plugged in later.
+    // SAFETY: the controller is running.
+    let kb = unsafe { x.bind_keyboard() }.unwrap_or_else(|(stage, e)| {
+        kprintln!("[xhci] keyboard not kept: {:?} refused ({:?})", stage, e);
+        None
+    });
+    Some(xhci::KeyboardInput::new(x, kb))
 }
 
 /// HDA BARs 96 MiB above the virtio-blk-pci window, clear of every other driver's (ADR-258).

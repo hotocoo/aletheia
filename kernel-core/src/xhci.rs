@@ -30,6 +30,7 @@ use crate::keymap::Keys;
 use crate::nvme::NvmeRegs;
 use crate::vinput::{KeyDecoder, RawEvent, EV_KEY};
 use crate::virtioblk::VirtioHal;
+use alloc::collections::VecDeque;
 
 /// PCI class code of an xHCI controller: serial bus (0Ch), USB (03h), xHCI programming interface
 /// (30h).
@@ -75,6 +76,8 @@ pub const PORTSC_PED: u32 = 1 << 1;
 pub const PORTSC_PR: u32 = 1 << 4;
 pub const PORTSC_PP: u32 = 1 << 9;
 pub const PORTSC_PRC: u32 = 1 << 21;
+/// Connect Status Change: something was plugged in or pulled out since the bit was last cleared.
+pub const PORTSC_CSC: u32 = 1 << 17;
 /// The RW1C change bits CSC..CEC (17..23): written back as ones to clear them.
 pub const PORTSC_CHANGES: u32 = 0x7F << 17;
 const PORTSC_SPEED_SHIFT: u32 = 10;
@@ -108,6 +111,7 @@ pub const TRB_DATA: u32 = 3;
 pub const TRB_STATUS: u32 = 4;
 pub const TRB_LINK: u32 = 6;
 pub const TRB_ENABLE_SLOT: u32 = 9;
+pub const TRB_DISABLE_SLOT: u32 = 10;
 pub const TRB_ADDRESS_DEVICE: u32 = 11;
 pub const TRB_CONFIGURE_EP: u32 = 12;
 pub const TRB_EVALUATE_CTX: u32 = 13;
@@ -138,6 +142,9 @@ pub const REPORT_BYTES: usize = 8;
 
 /// Time budget for one command or control transfer, and for each reset/run wait.
 pub const BUDGET_NS: u64 = 2_000_000_000;
+/// How long a port must be quiet before the device on it is enumerated: the connect debounce
+/// interval of USB 2.0 §7.1.7.3 (TATTDB). A port that never settles is never enumerated.
+pub const DEBOUNCE_NS: u64 = 100_000_000;
 
 /// Why the controller or a device was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -314,6 +321,15 @@ pub struct Xhci<H: VirtioHal, R: NvmeRegs> {
     dma: DmaRegistry,
     budget_ns: u64,
     port_events: u64,
+    /// A Port Status Change event was seen and the ports have not been read since.
+    rescan: bool,
+    /// The one device's input context, output context, EP0 ring, interrupt ring and buffer,
+    /// allocated at bring-up so a later attach needs no new frame and no wider IOMMU grant.
+    frames: [usize; 5],
+    /// The device slot that is enabled, or 0.
+    slot: u8,
+    /// The root port last addressed, so a wait on its transfers ends when it is unplugged.
+    enum_port: u8,
     _hal: PhantomData<H>,
 }
 
@@ -382,6 +398,10 @@ impl<H: VirtioHal, R: NvmeRegs> Xhci<H, R> {
             dma: DmaRegistry::new(),
             budget_ns: BUDGET_NS,
             port_events: 0,
+            rescan: false,
+            frames: [0; 5],
+            slot: 0,
+            enum_port: 0,
             _hal: PhantomData,
         };
 
@@ -409,7 +429,17 @@ impl<H: VirtioHal, R: NvmeRegs> Xhci<H, R> {
         }
         x.cmd = Ring::new(frame::<H>(&mut x.dma, "xhci.cmd")?);
         x.evt = frame::<H>(&mut x.dma, "xhci.event")?;
-        for a in [x.dcbaa, x.cmd.base, x.evt] {
+        let owners = [
+            "xhci.input",
+            "xhci.device",
+            "xhci.ep0",
+            "xhci.intr",
+            "xhci.buf",
+        ];
+        for (i, owner) in owners.into_iter().enumerate() {
+            x.frames[i] = frame::<H>(&mut x.dma, owner)?;
+        }
+        for a in [x.dcbaa, x.cmd.base, x.evt].into_iter().chain(x.frames) {
             x.check_addr(a)?;
         }
 
@@ -536,23 +566,63 @@ impl<H: VirtioHal, R: NvmeRegs> Xhci<H, R> {
         }
     }
 
-    /// The next event of `kind`, consuming Port Status Change events on the way. Any other event
-    /// is refused: nothing else should be in flight.
+    /// The next event of `kind`, noting Port Status Change events on the way. While a command is
+    /// awaited, a transfer event is a dying device's last word and is dropped; any other event is
+    /// refused. The budget is checked on every turn, so a flood of events cannot extend it.
     fn wait_event(&mut self, kind: u32) -> Result<Trb, XhciError> {
         let started = H::now_ns();
         loop {
             match self.poll_event() {
-                Some(ev) if ev.kind() == TRB_PORT_STATUS_CHANGE => self.port_events += 1,
+                Some(ev) if ev.kind() == TRB_PORT_STATUS_CHANGE => self.note_port_change(),
                 Some(ev) if ev.kind() == kind => return Ok(ev),
+                Some(ev) if kind == TRB_COMMAND_COMPLETION && ev.kind() == TRB_TRANSFER_EVENT => {}
                 Some(_) => return Err(XhciError::Unexpected),
                 None => {
-                    if H::now_ns().wrapping_sub(started) > self.budget_ns {
-                        return Err(XhciError::Timeout);
+                    // A transfer on a device that has been pulled out never completes.
+                    if kind == TRB_TRANSFER_EVENT
+                        && self.enum_port != 0
+                        && self.portsc(self.enum_port) & PORTSC_CCS == 0
+                    {
+                        return Err(XhciError::Port);
                     }
                     core::hint::spin_loop();
                 }
             }
+            if H::now_ns().wrapping_sub(started) > self.budget_ns {
+                return Err(XhciError::Timeout);
+            }
         }
+    }
+
+    /// The event only says "look": what happened is read from the ports themselves, so the port
+    /// number in the event is never trusted.
+    fn note_port_change(&mut self) {
+        self.port_events += 1;
+        self.rescan = true;
+    }
+
+    /// Clear the change bits `sc` showed set on `port`. PED is RW1C and is never written.
+    fn ack_port(&self, port: u8, sc: u32) {
+        self.opw(
+            OP_PORTSC + 0x10 * (port as usize - 1),
+            PORTSC_PP | (sc & PORTSC_CHANGES),
+        );
+    }
+
+    /// Disable the enabled slot, if any, and forget its context. On success the controller no
+    /// longer touches the device frames; on failure it may, and the caller halts it.
+    pub fn release(&mut self) -> Result<(), XhciError> {
+        if self.slot == 0 {
+            return Ok(());
+        }
+        let slot = self.slot;
+        // SAFETY: a slot is enabled, so the controller is running; `slot` was range-checked.
+        unsafe {
+            self.command(0, TRB_DISABLE_SLOT << 10 | (slot as u32) << 24)?;
+            write_volatile((self.dcbaa + 8 * slot as usize) as *mut u64, 0);
+        }
+        self.slot = 0;
+        Ok(())
     }
 
     /// Issue one command and wait for the completion that names it.
@@ -574,7 +644,9 @@ impl<H: VirtioHal, R: NvmeRegs> Xhci<H, R> {
         (base + i * self.csz) as *mut u32
     }
 
-    /// Reset root port `port`, enable a slot and address the device on it (§4.3).
+    /// Reset root port `port`, enable a slot and address the device on it (§4.3). Any device
+    /// addressed before is released first: there is one set of device frames. After an error the
+    /// slot may still be enabled; [`Self::release`] ends it.
     ///
     /// # Safety
     /// The controller must be running (after [`Self::init`]).
@@ -582,6 +654,8 @@ impl<H: VirtioHal, R: NvmeRegs> Xhci<H, R> {
         if port == 0 || port > self.max_ports {
             return Err(XhciError::Port);
         }
+        self.release()?;
+        self.enum_port = port;
         let reg = OP_PORTSC + 0x10 * (port as usize - 1);
         if self.opr(reg) & PORTSC_CCS == 0 {
             return Err(XhciError::Port);
@@ -608,20 +682,24 @@ impl<H: VirtioHal, R: NvmeRegs> Xhci<H, R> {
         if slot == 0 || slot > self.slots_en {
             return Err(XhciError::Unexpected);
         }
+        self.slot = slot;
+        // No slot was enabled, so nothing reads the frames: a new ring must not show the
+        // controller the last device's TRBs.
+        for f in self.frames {
+            write_bytes(f as *mut u8, 0, crate::dma::PAGE);
+        }
+        let [ictx, octx, ep0, intr, buf] = self.frames;
         let mut dev = UsbDevice {
             slot,
             port,
             speed,
             max_packet0,
-            ictx: frame::<H>(&mut self.dma, "xhci.input")?,
-            octx: frame::<H>(&mut self.dma, "xhci.device")?,
-            ep0: Ring::new(frame::<H>(&mut self.dma, "xhci.ep0")?),
-            intr: Ring::new(frame::<H>(&mut self.dma, "xhci.intr")?),
-            buf: frame::<H>(&mut self.dma, "xhci.buf")?,
+            ictx,
+            octx,
+            ep0: Ring::new(ep0),
+            intr: Ring::new(intr),
+            buf,
         };
-        for a in [dev.ictx, dev.octx, dev.ep0.base, dev.intr.base, dev.buf] {
-            self.check_addr(a)?;
-        }
         write_volatile(
             (self.dcbaa + 8 * slot as usize) as *mut u64,
             dev.octx as u64,
@@ -862,11 +940,19 @@ impl<H: VirtioHal, R: NvmeRegs> Xhci<H, R> {
         let ev = loop {
             match self.poll_event() {
                 None => return Ok(None),
-                Some(ev) if ev.kind() == TRB_PORT_STATUS_CHANGE => self.port_events += 1,
+                Some(ev) if ev.kind() == TRB_PORT_STATUS_CHANGE => self.note_port_change(),
                 Some(ev) => break ev,
             }
         };
-        if ev.kind() != TRB_TRANSFER_EVENT || ev.slot() != kb.dev.slot || ev.param != kb.pending {
+        if ev.kind() != TRB_TRANSFER_EVENT || ev.slot() != kb.dev.slot {
+            return Err(XhciError::Unexpected);
+        }
+        self.report(kb, ev).map(Some)
+    }
+
+    /// The report a transfer event for `kb` finished, with the next transfer posted.
+    fn report(&mut self, kb: &mut Keyboard, ev: Trb) -> Result<[u8; REPORT_BYTES], XhciError> {
+        if ev.param != kb.pending {
             return Err(XhciError::Unexpected);
         }
         match ev.code() {
@@ -884,34 +970,49 @@ impl<H: VirtioHal, R: NvmeRegs> Xhci<H, R> {
             }
             self.post_report(kb);
         }
-        Ok(Some(r))
+        Ok(r)
+    }
+
+    /// Address the device on `port` and configure it as a boot keyboard. After an error the slot
+    /// may still be enabled; [`Self::release`] ends it.
+    ///
+    /// # Safety
+    /// The controller must be running (after [`Self::init`]).
+    pub unsafe fn try_port(&mut self, port: u8) -> Result<Keyboard, (BindStage, XhciError)> {
+        let mut dev = self.address(port).map_err(|e| (BindStage::Address, e))?;
+        let desc = self
+            .find_boot_keyboard(&mut dev)
+            .map_err(|e| (BindStage::Describe, e))?;
+        self.configure_keyboard(dev, desc)
+            .map_err(|e| (BindStage::Configure, e))
     }
 
     /// Try each connected root port in turn and configure the first HID boot keyboard found. A
     /// device that is not a boot keyboard (a mouse, a hub, a disk) is passed over, not failed:
-    /// this runs on machines that are not gates (ADR-228). `Ok(None)` = no keyboard connected; an
-    /// error names the stage that refused.
+    /// this runs on machines that are not gates (ADR-228). One that refuses is released and does
+    /// not stop the search. `Ok(None)` = no keyboard connected; an error names the first stage
+    /// that refused, when no later port held a keyboard.
     ///
     /// # Safety
     /// The controller must be running (after [`Self::init`]).
     pub unsafe fn bind_keyboard(&mut self) -> Result<Option<Keyboard>, (BindStage, XhciError)> {
-        let connected: Vec<u8> = (1..=self.max_ports())
-            .filter(|&p| self.portsc(p) & PORTSC_CCS != 0)
-            .collect();
-        for port in connected {
-            let mut dev = self.address(port).map_err(|e| (BindStage::Address, e))?;
-            match self.find_boot_keyboard(&mut dev) {
-                Ok(desc) => {
-                    return self
-                        .configure_keyboard(dev, desc)
-                        .map(Some)
-                        .map_err(|e| (BindStage::Configure, e))
+        let mut refused = None;
+        for port in 1..=self.max_ports() {
+            if self.portsc(port) & PORTSC_CCS == 0 {
+                continue;
+            }
+            let found = self.try_port(port);
+            match found {
+                Ok(kb) => return Ok(Some(kb)),
+                Err((stage, e)) => {
+                    self.release().map_err(|e| (BindStage::Address, e))?;
+                    if e != XhciError::NotKeyboard {
+                        refused.get_or_insert((stage, e));
+                    }
                 }
-                Err(XhciError::NotKeyboard) => {}
-                Err(e) => return Err((BindStage::Describe, e)),
             }
         }
-        Ok(None)
+        refused.map_or(Ok(None), Err)
     }
 
     /// Stop the controller and reset it, so nothing it was told about is touched after this
@@ -1042,19 +1143,24 @@ impl BootKeyboard {
         self.rollover
     }
 
-    fn key(&mut self, code: u16, down: bool, out: &mut Vec<u8>) {
-        let k: Keys = self.dec.feed(RawEvent {
-            ty: EV_KEY,
-            code,
-            value: down as u32,
-        });
-        out.extend_from_slice(k.as_slice());
+    /// Decode one report, appending the bytes it types to `out`.
+    pub fn feed(&mut self, report: &[u8; REPORT_BYTES], out: &mut Vec<u8>) {
+        let mut dec = core::mem::take(&mut self.dec);
+        self.events(report, |ev| out.extend_from_slice(dec.feed(ev).as_slice()));
+        self.dec = dec;
     }
 
-    /// Decode one report, appending the bytes it types to `out`. Order within a report: modifier
-    /// presses, key releases, modifier releases, key presses, so a shift that went down with a
-    /// letter shifts it and one that came up with a letter does not.
-    pub fn feed(&mut self, report: &[u8; REPORT_BYTES], out: &mut Vec<u8>) {
+    /// The key events one report means, as the virtio keyboard would have sent them. Order within
+    /// a report: modifier presses, key releases, modifier releases, key presses, so a shift that
+    /// went down with a letter shifts it and one that came up with a letter does not.
+    pub fn events(&mut self, report: &[u8; REPORT_BYTES], mut emit: impl FnMut(RawEvent)) {
+        let mut key = |code: u16, down: bool| {
+            emit(RawEvent {
+                ty: EV_KEY,
+                code,
+                value: down as u32,
+            })
+        };
         if report[2..].iter().any(|&u| (1..=3).contains(&u)) {
             self.rollover += 1;
             return;
@@ -1063,25 +1169,25 @@ impl BootKeyboard {
         let (was, now) = (prev[0], report[0]);
         for (bit, &code) in MODIFIER_EVDEV.iter().enumerate() {
             if now & !was & (1 << bit) != 0 {
-                self.key(code, true, out);
+                key(code, true);
             }
         }
         for &u in prev[2..].iter().filter(|&&u| u >= 4) {
             if !report[2..].contains(&u) {
                 if let Some(code) = usage_to_evdev(u) {
-                    self.key(code, false, out);
+                    key(code, false);
                 }
             }
         }
         for (bit, &code) in MODIFIER_EVDEV.iter().enumerate() {
             if was & !now & (1 << bit) != 0 {
-                self.key(code, false, out);
+                key(code, false);
             }
         }
         for &u in report[2..].iter().filter(|&&u| u >= 4) {
             if !prev[2..].contains(&u) {
                 if let Some(code) = usage_to_evdev(u) {
-                    self.key(code, true, out);
+                    key(code, true);
                 }
             }
         }
@@ -1167,52 +1273,238 @@ pub unsafe fn device_suite<H: VirtioHal, R: NvmeRegs, F: FnMut(usize, bool, &str
     Ok(n)
 }
 
-/// A configured USB keyboard as console input (ADR-255): reports are polled from the controller
-/// when the console asks for a byte, decoded, and queued, so a key sequence (an arrow) is handed
-/// out whole and in order. Polled from the console's foreground loop, never from an interrupt
-/// handler (ADR-080: device draining stays out of hard-IRQ time). A controller that answers
-/// wrongly once is halted and the input reports nothing from then on; the error is kept for the
-/// operator to read.
+/// What happened to the USB keyboard since it was last asked, for the caller's log line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UsbNotice {
+    Attached {
+        port: u8,
+    },
+    Detached {
+        port: u8,
+    },
+    /// The device on `port` was released at `stage`; the next change on the port tries again.
+    GaveUp {
+        port: u8,
+        stage: BindStage,
+        error: XhciError,
+    },
+    /// The controller itself answered wrongly and was halted.
+    Halted {
+        error: XhciError,
+    },
+}
+
+impl core::fmt::Display for UsbNotice {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match *self {
+            Self::Attached { port } => write!(f, "keyboard attached on port {port}"),
+            Self::Detached { port } => write!(f, "keyboard detached from port {port}"),
+            Self::GaveUp { port, stage, error } => write!(
+                f,
+                "port {port}: device not bound, {stage:?} refused ({error:?})"
+            ),
+            Self::Halted { error } => write!(f, "controller halted ({error:?})"),
+        }
+    }
+}
+
+/// The one USB keyboard as input, come and go (ADR-255, ADR-290): reports are polled from the
+/// controller when asked, turned into key events and queued, and ports that changed are attached
+/// or detached. Polled from a foreground loop, never from an interrupt handler (ADR-080), because
+/// enumeration waits. Nothing is allocated after [`Self::new`]. A controller that answers wrongly
+/// is halted and the input reports nothing from then on; the error is kept for the operator.
 pub struct KeyboardInput<H: VirtioHal, R: NvmeRegs> {
     x: Xhci<H, R>,
-    kb: Keyboard,
-    dec: BootKeyboard,
-    queue: alloc::collections::VecDeque<u8>,
+    kb: Option<Keyboard>,
+    reports: BootKeyboard,
+    events: VecDeque<RawEvent>,
+    /// The console's decoder and the bytes of the key it decoded last.
+    dec: KeyDecoder,
+    keys: Keys,
+    at: usize,
+    /// Per root port: when it last changed, or 0 once dealt with.
+    settle: Vec<u64>,
+    notice: Option<UsbNotice>,
     failed: Option<XhciError>,
 }
 
-/// Reports drained per empty-queue poll: a burst is bounded, the rest wait for the next ask.
+/// Events drained per poll: a burst is bounded, the rest wait for the next ask.
 const REPORTS_PER_POLL: usize = 8;
+/// Key events one report can mean: eight modifiers, six releases and six presses.
+const EVENTS_PER_REPORT: usize = 20;
+/// The queue's fixed size: a full poll of reports, then the releases of a detach.
+const EVENT_QUEUE: usize = (REPORTS_PER_POLL + 1) * EVENTS_PER_REPORT;
 
 impl<H: VirtioHal, R: NvmeRegs> KeyboardInput<H, R> {
-    pub fn new(x: Xhci<H, R>, kb: Keyboard) -> Self {
+    /// `kb` is what [`Xhci::bind_keyboard`] found, `None` for a controller with no keyboard yet.
+    pub fn new(mut x: Xhci<H, R>, kb: Option<Keyboard>) -> Self {
+        // Whatever changed while nobody was looking is read on the first poll.
+        x.rescan = true;
+        let settle = alloc::vec![0; x.max_ports() as usize];
         KeyboardInput {
             x,
             kb,
-            dec: BootKeyboard::new(),
-            queue: alloc::collections::VecDeque::new(),
+            reports: BootKeyboard::new(),
+            events: VecDeque::with_capacity(EVENT_QUEUE),
+            dec: KeyDecoder::new(),
+            keys: Keys::EMPTY,
+            at: 0,
+            settle,
+            notice: None,
             failed: None,
         }
     }
 
     /// The next byte the keyboard typed, polling the controller only when none is queued.
     pub fn getc(&mut self) -> Option<u8> {
-        if self.queue.is_empty() && self.failed.is_none() {
-            let mut out = Vec::new();
-            for _ in 0..REPORTS_PER_POLL {
-                match self.x.poll_report(&mut self.kb) {
-                    Ok(Some(r)) => self.dec.feed(&r, &mut out),
-                    Ok(None) => break,
-                    Err(e) => {
-                        self.failed = Some(e);
-                        self.x.halt();
-                        break;
+        if self.at >= self.keys.as_slice().len() {
+            self.service();
+        }
+        loop {
+            if let Some(&b) = self.keys.as_slice().get(self.at) {
+                self.at += 1;
+                return Some(b);
+            }
+            let ev = self.events.pop_front()?;
+            self.keys = self.dec.feed(ev);
+            self.at = 0;
+        }
+    }
+
+    /// The next queued key event, for a desktop that decodes and routes it itself. Call
+    /// [`Self::service`] first.
+    pub fn pop_event(&mut self) -> Option<RawEvent> {
+        self.events.pop_front()
+    }
+
+    /// Poll the controller, if every queued event has been taken: reports first, then ports.
+    pub fn service(&mut self) {
+        if !self.events.is_empty() || self.failed.is_some() {
+            return;
+        }
+        for _ in 0..REPORTS_PER_POLL {
+            let Some(ev) = self.x.poll_event() else {
+                break;
+            };
+            match (ev.kind(), &mut self.kb) {
+                (TRB_PORT_STATUS_CHANGE, _) => self.x.note_port_change(),
+                (TRB_TRANSFER_EVENT, Some(kb)) if ev.slot() == kb.dev.slot => {
+                    match self.x.report(kb, ev) {
+                        Ok(r) => self.decode(&r),
+                        // The device's doing: let it go and keep the controller.
+                        Err(XhciError::Transfer(_) | XhciError::Descriptor) => self.detach(),
+                        Err(e) => return self.fail(e),
                     }
                 }
+                // A late failure for a device already released.
+                (TRB_TRANSFER_EVENT, _) if !matches!(ev.code(), CC_SUCCESS | CC_SHORT_PACKET) => {}
+                _ => return self.fail(XhciError::Unexpected),
             }
-            self.queue.extend(out);
         }
-        self.queue.pop_front()
+        self.ports();
+    }
+
+    /// Read every port after a change, then enumerate at most one that has settled.
+    fn ports(&mut self) {
+        if core::mem::take(&mut self.x.rescan) {
+            let now = H::now_ns().max(1);
+            for port in 1..=self.x.max_ports() {
+                let mut sc = self.x.portsc(port);
+                if sc & PORTSC_CHANGES != 0 {
+                    self.x.ack_port(port, sc);
+                    self.settle[port as usize - 1] = now;
+                    // A change between the read and the clear raises no further event, so decide
+                    // from the state after the clear.
+                    sc = self.x.portsc(port);
+                }
+                // A device pulled out and put back shows connected but no longer enabled.
+                let gone = sc & (PORTSC_CCS | PORTSC_PED) != PORTSC_CCS | PORTSC_PED;
+                if gone && self.kb.as_ref().is_some_and(|k| k.dev.port == port) {
+                    self.detach();
+                }
+            }
+        }
+        if self.kb.is_some() || self.failed.is_some() || self.settle.iter().all(|&t| t == 0) {
+            return;
+        }
+        let now = H::now_ns();
+        let due = self
+            .settle
+            .iter()
+            .position(|&t| t != 0 && now.wrapping_sub(t) >= DEBOUNCE_NS);
+        let Some(i) = due else {
+            return;
+        };
+        self.settle[i] = 0;
+        let port = i as u8 + 1;
+        if self.x.portsc(port) & PORTSC_CCS != 0 {
+            self.attach(port);
+        }
+    }
+
+    fn attach(&mut self, port: u8) {
+        // SAFETY: the controller is running: it is halted only by `fail`, and then nothing polls.
+        match unsafe { self.x.try_port(port) } {
+            Ok(kb) => {
+                self.kb = Some(kb);
+                self.notice = Some(UsbNotice::Attached { port });
+            }
+            Err((stage, error)) => {
+                if self.x.release().is_err() {
+                    return self.fail(error);
+                }
+                self.notice = Some(UsbNotice::GaveUp { port, stage, error });
+            }
+        }
+    }
+
+    /// Let the keyboard go: release its held keys, disable its slot, and look again at every
+    /// other connected port, where a second keyboard may have been waiting.
+    fn detach(&mut self) {
+        let Some(kb) = self.kb.take() else {
+            return;
+        };
+        let port = kb.dev.port;
+        self.release_keys();
+        if let Err(e) = self.x.release() {
+            return self.fail(e);
+        }
+        self.notice = Some(UsbNotice::Detached { port });
+        let now = H::now_ns().max(1);
+        for p in 1..=self.x.max_ports() {
+            if p != port && self.x.portsc(p) & PORTSC_CCS != 0 {
+                self.settle[p as usize - 1] = now;
+            }
+        }
+    }
+
+    /// A report with nothing held, so no key or modifier stays down after its keyboard is gone.
+    fn release_keys(&mut self) {
+        self.decode(&[0; REPORT_BYTES]);
+        self.reports = BootKeyboard::new();
+    }
+
+    fn decode(&mut self, report: &[u8; REPORT_BYTES]) {
+        let events = &mut self.events;
+        self.reports.events(report, |ev| events.push_back(ev));
+    }
+
+    fn fail(&mut self, e: XhciError) {
+        self.release_keys();
+        self.kb = None;
+        self.failed = Some(e);
+        self.notice = Some(UsbNotice::Halted { error: e });
+        self.x.halt();
+    }
+
+    /// The last attach, detach or refusal, once.
+    pub fn take_notice(&mut self) -> Option<UsbNotice> {
+        self.notice.take()
+    }
+
+    /// Whether a keyboard is bound now.
+    pub fn is_bound(&self) -> bool {
+        self.kb.is_some()
     }
 
     /// Why the input stopped, if it did.
@@ -1220,13 +1512,18 @@ impl<H: VirtioHal, R: NvmeRegs> KeyboardInput<H, R> {
         self.failed
     }
 
+    /// DMA regions the controller holds: fixed at bring-up.
+    pub fn dma_regions(&self) -> usize {
+        self.x.dma_regions()
+    }
+
     /// The live grants, for an IOMMU table (ADR-075): the controller keeps fetching rings.
     pub fn dma_grants(&self) -> Vec<crate::dma::Grant> {
         self.x.dma_grants()
     }
 
-    /// Phantom (rollover) reports refused so far.
+    /// Phantom (rollover) reports refused from the keyboard bound now.
     pub fn rollover_refusals(&self) -> u64 {
-        self.dec.rollover_refusals()
+        self.reports.rollover_refusals()
     }
 }

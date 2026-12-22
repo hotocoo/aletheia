@@ -201,6 +201,13 @@ pub fn set_browser_page(text: &[u8]) {
     let _ = with_desktop(|d| d.set_browser_page(text));
 }
 
+/// One key event from the USB keyboard (ADR-290), routed as the virtio keyboard's are.
+#[cfg(feature = "interactive")]
+pub fn key_event(ev: kernel_core::vinput::RawEvent) {
+    let _ = with_desktop(|d| d.key_event(ev));
+    request_pump();
+}
+
 /// Show program `owner`'s frame in its window (ADR-215). Main thread only; the pump is asked to
 /// run so the frame reaches the screen.
 #[cfg(feature = "interactive")]

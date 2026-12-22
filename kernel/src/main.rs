@@ -1030,9 +1030,14 @@ pub extern "C" fn kmain() -> ! {
     // An interactive machine keeps the first USB boot keyboard as console input (ADR-256).
     #[cfg(feature = "interactive")]
     if let Some(input) = pci::xhci_keep() {
+        let kept = if input.is_bound() {
+            "USB keyboard kept as console input"
+        } else {
+            "USB controller kept: no keyboard yet"
+        };
         // SAFETY: boot path, single-threaded, before any other context can reach the static.
         unsafe { crate::usbkbd::keep(input) };
-        kprintln!("[xhci] USB keyboard kept as console input");
+        kprintln!("[xhci] {}", kept);
     }
 
     // Filesystem: the named-object namespace over the journaled block store (REQ-FS-001, ADR-035).

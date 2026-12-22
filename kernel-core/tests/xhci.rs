@@ -7,9 +7,11 @@ use kernel_core::virtioblk::VirtioHal;
 use kernel_core::xhci::{
     device_suite, parse_boot_keyboard, usage_to_evdev, xhci_interval, BootKeyboard, Xhci,
     XhciError, CC_SHORT_PACKET, CC_STALL, CC_SUCCESS, MAP_LEN, TRB_ADDRESS_DEVICE,
-    TRB_COMMAND_COMPLETION, TRB_CONFIGURE_EP, TRB_DATA, TRB_ENABLE_SLOT, TRB_EVALUATE_CTX,
-    TRB_LINK, TRB_NORMAL, TRB_PORT_STATUS_CHANGE, TRB_SETUP, TRB_STATUS, TRB_TRANSFER_EVENT,
+    TRB_COMMAND_COMPLETION, TRB_CONFIGURE_EP, TRB_DATA, TRB_DISABLE_SLOT, TRB_ENABLE_SLOT,
+    TRB_EVALUATE_CTX, TRB_LINK, TRB_NORMAL, TRB_PORT_STATUS_CHANGE, TRB_SETUP, TRB_STATUS,
+    TRB_TRANSFER_EVENT,
 };
+use kernel_core::xhci::{KeyboardInput, UsbNotice};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
@@ -20,6 +22,7 @@ const PAGE: usize = 4096;
 struct HostHal;
 
 thread_local! {
+    static FRAMES: AtomicU64 = const { AtomicU64::new(0) };
     static CLOCK: AtomicU64 = const { AtomicU64::new(0) };
 }
 
@@ -31,6 +34,7 @@ impl VirtioHal for HostHal {
         let layout = std::alloc::Layout::from_size_align(PAGE, PAGE).unwrap();
         // SAFETY: non-zero layout; leaked on purpose (a device frame lives as long as the test).
         let p = unsafe { std::alloc::alloc_zeroed(layout) };
+        FRAMES.with(|c| c.fetch_add(1, Ordering::Relaxed));
         (!p.is_null()).then_some(p as usize)
     }
     fn barrier() {}
@@ -67,6 +71,10 @@ struct Faults {
     stall_set_protocol: bool,
     /// The output context never reaches Addressed.
     state_lie: bool,
+    /// The device is pulled out instead of answering after this many control transfers.
+    unplug_after_transfers: Option<u32>,
+    /// The device is pulled out as this command reaches the controller.
+    unplug_on_command: Option<u32>,
 }
 
 #[derive(Default)]
@@ -138,6 +146,10 @@ struct Sim {
     config_value: u8,
     protocol: Option<u16>,
     mps0: u16,
+    /// Device slots enabled and not yet disabled.
+    slots: u32,
+    /// The root port index of the device last addressed.
+    dev: usize,
 }
 
 impl Sim {
@@ -174,6 +186,27 @@ impl Sim {
         }
     }
 
+    fn port_change(&mut self, i: usize, portsc: u32) {
+        let was = self.portsc[i] & 1 << 17;
+        self.portsc[i] = portsc | 1 << 9 | 1 << 17;
+        if was == 0 {
+            let port = (i as u64 + 1) << 24;
+            self.event(port, 1 << 24, TRB_PORT_STATUS_CHANGE << 10);
+        }
+    }
+
+    fn plug(&mut self, i: usize) {
+        self.port_change(i, 1 | 3 << 10);
+    }
+
+    fn unplug(&mut self, i: usize) {
+        if i == self.dev {
+            self.pending = None;
+            self.reports.clear();
+        }
+        self.port_change(i, 0);
+    }
+
     fn device_desc(&self) -> Vec<u8> {
         let mps0 = self.f.full_speed_mps0.unwrap_or(64);
         let mut d = vec![
@@ -203,9 +236,25 @@ impl Sim {
             let csz = self.csz();
             let mut code = 1u8;
             match kind {
-                TRB_ENABLE_SLOT => {}
+                TRB_ENABLE_SLOT => {
+                    // SLOTS_WANT in the driver: a slot never given back runs out.
+                    if self.slots >= 8 {
+                        code = 9;
+                    } else {
+                        self.slots += 1;
+                    }
+                }
+                TRB_DISABLE_SLOT => {
+                    if self.slots == 0 {
+                        code = 11;
+                    } else {
+                        self.slots -= 1;
+                        self.pending = None;
+                    }
+                }
                 TRB_ADDRESS_DEVICE => {
                     let ictx = param as usize;
+                    self.dev = (rd32(ictx + csz + 4) >> 16) as usize - 1;
                     if rd32(ictx + 4) != 0b11 {
                         code = 5;
                     } else {
@@ -246,6 +295,15 @@ impl Sim {
                 }
                 _ => code = 5,
             }
+            if self.f.unplug_on_command == Some(kind) {
+                self.f.unplug_on_command = None;
+                self.unplug(self.dev);
+                code = 4;
+                // A command that fails enables nothing.
+                if kind == TRB_ENABLE_SLOT {
+                    self.slots -= 1;
+                }
+            }
             if let Some((k, c)) = self.f.cmd_code {
                 if k == kind {
                     code = c;
@@ -278,6 +336,15 @@ impl Sim {
                 }
                 TRB_DATA => self.data = Some((at, param, status & 0x1FFFF)),
                 TRB_STATUS => {
+                    match self.f.unplug_after_transfers {
+                        Some(0) => {
+                            self.f.unplug_after_transfers = None;
+                            self.unplug(self.dev);
+                            return;
+                        }
+                        Some(n) => self.f.unplug_after_transfers = Some(n - 1),
+                        None => {}
+                    }
                     let Some((s_at, req)) = self.setup.take() else {
                         continue;
                     };
@@ -566,8 +633,8 @@ fn scratchpad_pages_are_provided_and_registered() {
         scratchpads: 3,
         ..Default::default()
     });
-    // dcbaa, 3 scratchpads, command ring, event ring.
-    assert_eq!(x.dma_regions(), 6);
+    // dcbaa, 3 scratchpads, command ring, event ring, then the five device frames.
+    assert_eq!(x.dma_regions(), 11);
     assert!(x.dma_gate_refuses_unregistered());
 }
 
@@ -737,10 +804,9 @@ fn a_device_that_is_not_a_keyboard_is_passed_over_not_failed() {
 
 #[test]
 fn keyboard_input_hands_out_bytes_in_order_and_stops_on_a_lie() {
-    use kernel_core::xhci::KeyboardInput;
     let (mut x, regs) = up(Faults::default());
     let kb = keyboard(&mut x);
-    let mut input = KeyboardInput::new(x, kb);
+    let mut input = KeyboardInput::new(x, Some(kb));
     assert_eq!(input.getc(), None, "nothing typed, nothing read");
     regs.press([0, 0, 0x52, 0, 0, 0, 0, 0]); // Up: a three-byte sequence
     regs.press([0, 0, 0, 0, 0, 0, 0, 0]);
@@ -761,4 +827,151 @@ fn keyboard_input_hands_out_bytes_in_order_and_stops_on_a_lie() {
     assert!(!regs.0.borrow().running);
     regs.press([0, 0, 0x05, 0, 0, 0, 0, 0]);
     assert_eq!(input.getc(), None, "a halted keyboard types nothing");
+}
+
+// --- Hot-plug (ADR-290) --------------------------------------------------------------------------
+
+type Input = KeyboardInput<HostHal, SimRegs>;
+
+/// A controller kept with nothing connected, as an interactive boot keeps it.
+fn empty(f: Faults) -> (Input, SimRegs) {
+    let (mut x, regs) = up(Faults {
+        no_device: true,
+        ..f
+    });
+    assert!(matches!(unsafe { x.bind_keyboard() }, Ok(None)));
+    (KeyboardInput::new(x, None), regs)
+}
+
+/// Poll for longer than the debounce and a few events, collecting what was typed and reported.
+fn settle(input: &mut Input) -> (Vec<u8>, Vec<UsbNotice>) {
+    let (mut typed, mut notices) = (vec![], vec![]);
+    for _ in 0..400 {
+        typed.extend(input.getc());
+        notices.extend(input.take_notice());
+    }
+    (typed, notices)
+}
+
+const HELD_A: [u8; 8] = [0x02, 0, 0x04, 0, 0, 0, 0, 0];
+const B: [u8; 8] = [0, 0, 0x05, 0, 0, 0, 0, 0];
+
+#[test]
+fn a_keyboard_plugged_in_after_start_types() {
+    let (mut input, regs) = empty(Faults::default());
+    assert_eq!(settle(&mut input), (vec![], vec![]));
+    regs.0.borrow_mut().plug(2);
+    assert_eq!(settle(&mut input).1, [UsbNotice::Attached { port: 3 }]);
+    regs.press(B);
+    assert_eq!(settle(&mut input).0, b"b");
+}
+
+#[test]
+fn a_keyboard_pulled_out_mid_report_releases_its_keys() {
+    let (mut input, regs) = empty(Faults::default());
+    regs.0.borrow_mut().plug(0);
+    settle(&mut input);
+    regs.press(HELD_A);
+    regs.0.borrow_mut().unplug(0);
+    let mut events = vec![];
+    for _ in 0..4 {
+        input.service();
+        events.extend(std::iter::from_fn(|| input.pop_event()));
+    }
+    let down: Vec<_> = events
+        .iter()
+        .filter(|e| e.value == 1)
+        .map(|e| e.code)
+        .collect();
+    let up: Vec<_> = events
+        .iter()
+        .filter(|e| e.value == 0)
+        .map(|e| e.code)
+        .collect();
+    assert_eq!(down, [42, 30], "the report already in the ring is heard");
+    assert_eq!(up, [30, 42], "and nothing stays held");
+    assert_eq!(input.take_notice(), Some(UsbNotice::Detached { port: 1 }));
+    assert_eq!(regs.0.borrow().slots, 0);
+}
+
+#[test]
+fn a_device_pulled_out_mid_enumeration_is_given_up_by_name() {
+    let by_transfer = (0..6).map(|k| Faults {
+        unplug_after_transfers: Some(k),
+        ..Default::default()
+    });
+    let by_command = [TRB_ENABLE_SLOT, TRB_ADDRESS_DEVICE, TRB_CONFIGURE_EP].map(|c| Faults {
+        unplug_on_command: Some(c),
+        ..Default::default()
+    });
+    for f in by_transfer.chain(by_command) {
+        let (mut input, regs) = empty(f);
+        regs.0.borrow_mut().plug(0);
+        let notices = settle(&mut input).1;
+        assert!(
+            matches!(notices[..], [UsbNotice::GaveUp { port: 1, .. }]),
+            "{notices:?}"
+        );
+        assert_eq!(input.failed(), None, "the controller stays up");
+        assert_eq!(regs.0.borrow().slots, 0, "the slot is given back");
+        regs.0.borrow_mut().plug(0);
+        assert_eq!(settle(&mut input).1, [UsbNotice::Attached { port: 1 }]);
+    }
+}
+
+#[test]
+fn a_hundred_attach_detach_cycles_leave_the_counts_equal() {
+    let (mut input, regs) = empty(Faults::default());
+    let frames = || FRAMES.with(|c| c.load(Ordering::Relaxed));
+    let before = (frames(), input.dma_regions());
+    for i in 0..100 {
+        let port = i % 3;
+        regs.0.borrow_mut().plug(port);
+        let attached = UsbNotice::Attached {
+            port: port as u8 + 1,
+        };
+        assert_eq!(settle(&mut input).1, [attached], "cycle {i}");
+        regs.press(B);
+        assert_eq!(settle(&mut input).0, b"b", "cycle {i}");
+        assert_eq!(regs.0.borrow().slots, 1);
+        regs.0.borrow_mut().unplug(port);
+        settle(&mut input);
+        assert!(!input.is_bound());
+        assert_eq!(regs.0.borrow().slots, 0);
+    }
+    assert_eq!((frames(), input.dma_regions()), before);
+}
+
+#[test]
+fn a_chattering_port_is_left_alone_until_it_settles() {
+    let (mut input, regs) = empty(Faults::default());
+    for _ in 0..500 {
+        regs.0.borrow_mut().plug(0);
+        assert_eq!(input.getc(), None);
+        regs.0.borrow_mut().unplug(0);
+        assert_eq!(input.getc(), None);
+    }
+    assert!(
+        regs.0.borrow().commands.is_empty(),
+        "nothing was enumerated"
+    );
+    regs.0.borrow_mut().plug(0);
+    assert_eq!(settle(&mut input).1, [UsbNotice::Attached { port: 1 }]);
+}
+
+#[test]
+fn a_second_keyboard_is_taken_when_the_first_leaves() {
+    let (mut input, regs) = empty(Faults::default());
+    regs.0.borrow_mut().plug(0);
+    settle(&mut input);
+    regs.0.borrow_mut().plug(4);
+    assert_eq!(settle(&mut input).1, [], "one keyboard at a time");
+    regs.0.borrow_mut().unplug(0);
+    assert_eq!(
+        settle(&mut input).1,
+        [
+            UsbNotice::Detached { port: 1 },
+            UsbNotice::Attached { port: 5 }
+        ]
+    );
 }

@@ -23,18 +23,34 @@ pub unsafe fn keep(bdf: Bdf, input: Input) {
     (*core::ptr::addr_of_mut!(KEPT)) = Some((bdf, input));
 }
 
-/// Whether a USB keyboard is held (and has not been halted by a wrong answer).
+/// Whether a USB controller is held (and has not been halted by a wrong answer). It ticks with no
+/// keyboard too: a tick is the only way one plugged in later is seen (ADR-290).
 pub fn is_armed() -> bool {
     // SAFETY: written once on the boot path; read by the console's single thread.
     unsafe { (*core::ptr::addr_of!(KEPT)).as_ref() }.is_some_and(|(_, i)| i.failed().is_none())
 }
 
-/// The next byte the USB keyboard typed, if any.
+/// The next byte the USB keyboard typed, if any. With a live desktop its key events go to the
+/// desktop instead, as the virtio keyboard's do, and nothing is returned here: the terminal
+/// window's queue delivers them. Also where ports are attached and detached.
+#[cfg(feature = "interactive")]
 pub fn getc() -> Option<u8> {
     // SAFETY: only the console's foreground loop calls this; nothing else touches the static after
     // boot, and no interrupt handler reaches it.
     let (_, input) = unsafe { (*core::ptr::addr_of_mut!(KEPT)).as_mut() }?;
-    input.getc()
+    let byte = if crate::desktop::is_live() {
+        input.service();
+        while let Some(ev) = input.pop_event() {
+            crate::desktop::key_event(ev);
+        }
+        None
+    } else {
+        input.getc()
+    };
+    if let Some(notice) = input.take_notice() {
+        kprintln!("[xhci] {}", notice);
+    }
+    byte
 }
 
 /// The kept controller's function and DMA grants, for the VT-d table (ADR-075): it keeps fetching
