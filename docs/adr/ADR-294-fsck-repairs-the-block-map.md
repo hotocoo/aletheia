@@ -42,8 +42,9 @@ hand that block to a second object.
 ## What this is not
 
 * **Not a repair of objects.** A damaged object must first be removed or overwritten. An entry whose
-  extent leaves the data area, or whose slot is unused but not empty, cannot be removed from the
-  console, so it blocks the repair for good.
+  extent leaves the data area cannot be removed from the console, so it blocks the repair for good.
+* **A slot that is not empty is evidence only until reused.** `create` takes the lowest free slot
+  and overwrites it; a later repair then returns the blocks the old entry owned.
 * **Returned blocks are not erased.** They may still hold an old object's bytes until reused. No
   read through the namespace returns them, because a new object is zero-padded, but the medium
   keeps them.

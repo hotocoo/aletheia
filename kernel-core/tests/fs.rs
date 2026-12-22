@@ -673,7 +673,10 @@ fn repair_rebuilds_the_block_map_and_writes_nothing_else() {
         freed: 1,
         claimed: 1,
     };
-    assert_eq!(fs.repair(&mut dev, |_| {}), Ok(done));
+    let mut counted = FaultDevice::new(&mut dev, usize::MAX);
+    assert_eq!(fs.repair(&mut counted, |_| {}), Ok(done));
+    // One journalled block: its journal write, flush, record, flush, home write, flush.
+    assert_eq!(counted.used(), 6);
     assert_eq!(problems(&fs, &dev).0.problems, 0);
     // Past the journal, only the block map differs.
     let after = dev.snapshot();
