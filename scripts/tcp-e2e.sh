@@ -10,9 +10,10 @@
 # the host, so the guest dials a port this script opened moments earlier — nothing is emulated on
 # the guest's behalf, and nothing about the answer is arranged by the gate except its text.
 #
-# And the other direction (ADR-276): the operator types `listen`, and a client on THIS host dials
-# IN through QEMU's port forward. The guest must take the connection, print what the client sent
-# and where it came from, and the client must receive the text the operator chose.
+# And the other direction (ADR-276, ADR-289): the operator types `listen`, and TWO clients on THIS
+# host dial IN through QEMU's port forward, connected at the same time. The first sends half its line
+# and finishes only after the second has been answered, which a listener without a backlog cannot
+# pass. The guest must print what each sent and where it came from, and each must be answered.
 #
 # A guest that cannot reach the peer must FAIL here rather than print a friendly refusal: a console
 # that says "the peer did not answer" when a peer is answering is exactly the bug this gate exists
@@ -33,29 +34,44 @@ ANSWER_PREFIX="peer-saw:"
 # operator answers with. Neither text is the other's echo.
 LISTEN_PORT=7777
 KNOCK="knock-from-the-host"
+SECOND_KNOCK="second-knock"
 LISTEN_ANSWER="aletheia-answers"
 DIAL_LOG="$(mktemp)"
 DIAL_PY="$(mktemp)"
 cat > "$DIAL_PY" <<'PYSRC'
 import socket, sys, time
 
-port, knock = int(sys.argv[1]), sys.argv[2].encode()
-# The forward accepts at once whether or not the guest is listening yet; the answer is what says
-# the guest took the connection. Two attempts, each waiting most of the guest's own wait.
-for attempt in range(2):
+port, knock, second = int(sys.argv[1]), sys.argv[2].encode(), sys.argv[3].encode()
+
+def dial(line):
+    c = socket.create_connection(("127.0.0.1", port), timeout=10)
+    c.settimeout(25)
+    c.sendall(line)
+    return c
+
+def heard(c):
+    data = b""
     try:
-        c = socket.create_connection(("127.0.0.1", port), timeout=10)
-        c.settimeout(25)
-        c.sendall(knock + b"\n")
-        data = b""
         while True:
             chunk = c.recv(1024)
             if not chunk:
                 break
             data += chunk
-        c.close()
-        print("dialer got:", data, flush=True)
-        if data:
+    except Exception as exc:
+        print("dialer error:", exc, flush=True)
+    c.close()
+    print("dialer got:", data, flush=True)
+    return data
+
+# The forward accepts at once whether or not the guest is listening yet; an answer is what says the
+# guest took the connection. Two attempts, waiting at most the guest's own wait.
+for attempt in range(2):
+    try:
+        a = dial(knock[:6])
+        time.sleep(1)
+        b = heard(dial(second + b"\n"))
+        a.sendall(knock[6:] + b"\n")
+        if heard(a) and b:
             break
     except Exception as exc:
         print("dialer error:", exc, flush=True)
@@ -166,8 +182,8 @@ drive_session() {
     local want cur spun=0
     want=$(( $(prompt_count "$log") + 1 ))
     # The host client dials in once the guest has had a moment to start listening.
-    case "$line" in "listen $LISTEN_PORT "*)
-      ( sleep 3; python3 "$DIAL_PY" "$HOST_PORT" "$KNOCK" >> "$DIAL_LOG" 2>&1 ) & ;;
+    case "$line" in "listen ${LISTEN_PORT}x2 "*)
+      ( sleep 3; python3 "$DIAL_PY" "$HOST_PORT" "$KNOCK" "$SECOND_KNOCK" >> "$DIAL_LOG" 2>&1 ) & ;;
     esac
     printf '%s\r' "$line" >&3
     [ "$line" = "halt" ] && break
@@ -180,12 +196,12 @@ drive_session() {
       spun=$((spun + 1))
       [ "$spun" -ge 60 ] && break
     done
-    # The forwarded port is open to every process on this host, and the listener serves ONE peer.
+    # The forwarded port is open to every process on this host, and `listen` serves a fixed count.
     # If another program dialled it first (seen 2026-12-08: a local model-server prober's
-    # `GET /api/version`), the guest served that one correctly and the client this gate started
-    # is still waiting: listen once more, for it.
-    case "$line" in "listen $LISTEN_PORT "*)
-      if [ "$retyped" -eq 0 ] && ! grep -q "^$KNOCK" "$log"; then
+    # `GET /api/version`), the guest served that one correctly and a client this gate started
+    # is still waiting: listen once more, for both.
+    case "$line" in "listen ${LISTEN_PORT}x2 "*)
+      if [ "$retyped" -eq 0 ] && { ! grep -q "^$KNOCK" "$log" || ! grep -q "^$SECOND_KNOCK" "$log"; }; then
         echo "  note: another host process took the forwarded port first; listening once more" >&2
         retyped=1
         want=$(( $(prompt_count "$log") + 1 )); spun=0
@@ -207,7 +223,7 @@ declare -a RESULTS=()
 PEER_SEEN=0
 DIALS_SEEN=0
 SESSION_CMDS=("tcp 10.0.2.2 1 nobody-listens-here" "tcp 10.0.2.2 $PEER_PORT $REQUEST"
-  "listen 0 nothing" "listen $LISTEN_PORT $LISTEN_ANSWER" "halt")
+  "listen 0 nothing" "listen ${LISTEN_PORT}x2 $LISTEN_ANSWER" "halt")
 
 check_transcript() {
   local label="$1" log="$2" bad=0
@@ -228,11 +244,18 @@ check_transcript() {
   # prints what it sent, and the host client received the operator's text - counted against this
   # leg's own starting point, like the peer's log above.
   grep -q "usage: listen PORT TEXT"      <<<"$log" || { echo "  FAIL [$label] listening on port 0 was not refused by usage"; bad=1; }
-  grep -Eq "listen $LISTEN_PORT: 10\.0\.2\.2:[0-9]+ sent $(( ${#KNOCK} + 1 )) byte\(s\), answered ${#LISTEN_ANSWER}" <<<"$log" \
-    || { echo "  FAIL [$label] the guest did not take a connection dialled from the host"; bad=1; }
-  grep -q "^$KNOCK"                      <<<"$log" || { echo "  FAIL [$label] what the host client sent never reached the console"; bad=1; }
-  [ "$(grep -c "dialer got: b'$LISTEN_ANSWER'" "$DIAL_LOG")" -gt "$DIALS_SEEN" ] \
-    || { echo "  FAIL [$label] the host client never received the guest's answer"; bad=1; }
+    local from="listen $LISTEN_PORT: 10\.0\.2\.2:[0-9]+ sent" first second
+    second="$(grep -En "$from $(( ${#SECOND_KNOCK} + 1 )) byte\(s\), answered ${#LISTEN_ANSWER}" <<<"$log" | head -1 | cut -d: -f1)"
+    first="$(grep -En "$from $(( ${#KNOCK} + 1 )) byte\(s\), answered ${#LISTEN_ANSWER}" <<<"$log" | tail -1 | cut -d: -f1)"
+    [ -n "$first" ] && [ -n "$second" ] \
+        || { echo "  FAIL [$label] the guest did not take both connections dialled from the host"; bad=1; }
+    # The second caller was answered while the first was still mid-line: both held a slot.
+    [ "${second:-0}" -lt "${first:-0}" ] \
+        || { echo "  FAIL [$label] the second caller was not answered while the first was waiting"; bad=1; }
+    grep -q "^$KNOCK" <<<"$log" || { echo "  FAIL [$label] what the first client sent never reached the console"; bad=1; }
+    grep -q "^$SECOND_KNOCK" <<<"$log" || { echo "  FAIL [$label] what the second client sent never reached the console"; bad=1; }
+    [ "$(grep -c "dialer got: b'$LISTEN_ANSWER'" "$DIAL_LOG")" -ge $(( DIALS_SEEN + 2 )) ] \
+        || { echo "  FAIL [$label] both host clients did not receive the guest's answer"; bad=1; }
   [ "$bad" -eq 0 ] || fail=1
   return $bad
 }

@@ -951,15 +951,17 @@ pub trait ShellHost {
         Err("this machine has no network device")
     }
 
-    /// Wait for one peer to open a TCP connection to `port`, copy its request into `request`,
-    /// answer it with `reply` and close (ADR-276). Defaulted to a named refusal for the same
+    /// Wait for `peers` peers, one after another, to open a TCP connection to `port` (ADR-289):
+    /// copy each request into `request`, answer it with `reply`, close, and show it to `each` (ADR-276). Defaulted to a named refusal for the same
     /// reason as `tcp_fetch`. The target owns the device, the wait and the sequence numbers.
     fn tcp_serve(
         &self,
         _port: u16,
+        _peers: u32,
         _reply: &[u8],
         _request: &mut [u8],
-    ) -> Result<crate::tcpnet::Served, &'static str> {
+        _each: &mut dyn FnMut(&crate::tcpnet::Served, &[u8]),
+    ) -> Result<(), &'static str> {
         Err("this machine has no network device")
     }
 
@@ -3091,42 +3093,51 @@ pub fn execute_as<H: ShellHost, D: BlockDevice>(
                 return Outcome::Continue;
             }
             let (port_text, text) = split_first(rest);
+            // `PORTxN` serves N peers. The count is on the port so that TEXT keeps its meaning.
+            let (port_text, count_text) = port_text.split_once('x').unwrap_or((port_text, "1"));
             let port = port_text.parse::<u16>().unwrap_or(0);
-            if port == 0 || text.is_empty() {
-                out("usage: listen PORT TEXT (PORT is 1..65535, TEXT is what to answer)");
+            let peers = count_text.parse::<u32>().unwrap_or(0);
+            let max = crate::tcpnet::LISTEN_PEERS_MAX;
+            if port == 0 || text.is_empty() || !(1..=max).contains(&peers) {
+                outf!(
+                    out,
+                    "usage: listen PORT TEXT (PORT 1..65535, TEXT what to answer; PORTxN serves N peers, 1..{})",
+                    max
+                );
                 return Outcome::Continue;
             }
             // Bounded here as well as inside the stack, like `tcp`'s answer.
             let mut request = [0u8; NET_TEXT_CAP];
-            match host.tcp_serve(port, text.as_bytes(), &mut request) {
-                Ok(served) => {
-                    let p = served.peer;
+            let mut show = |served: &crate::tcpnet::Served, asked: &[u8]| {
+                let p = served.peer;
+                outf!(
+                    out,
+                    "listen {}: {}.{}.{}.{}:{} sent {} byte(s), answered {}",
+                    port,
+                    p[0],
+                    p[1],
+                    p[2],
+                    p[3],
+                    served.peer_port,
+                    served.received,
+                    text.len()
+                );
+                match terminal_text(asked) {
+                    Ok(asked) => out(asked.trim_end()),
+                    // A peer may send anything at all: shown, never executed.
+                    Err(_) => out("(the request is not text)"),
+                }
+                if served.half_open_dropped > 0 {
                     outf!(
                         out,
-                        "listen {}: {}.{}.{}.{}:{} sent {} byte(s), answered {}",
-                        port,
-                        p[0],
-                        p[1],
-                        p[2],
-                        p[3],
-                        served.peer_port,
-                        served.received,
-                        text.len()
+                        "listen: {} peer(s) began a connection and never finished it first",
+                        served.half_open_dropped
                     );
-                    match terminal_text(&request[..served.received]) {
-                        Ok(asked) => out(asked.trim_end()),
-                        // A peer may send anything at all: shown, never executed.
-                        Err(_) => out("(the request is not text)"),
-                    }
-                    if served.half_open_dropped > 0 {
-                        outf!(
-                            out,
-                            "listen: {} peer(s) began a connection and never finished it first",
-                            served.half_open_dropped
-                        );
-                    }
                 }
-                Err(why) => outf!(out, "listen: {}", why),
+            };
+            if let Err(why) = host.tcp_serve(port, peers, text.as_bytes(), &mut request, &mut show)
+            {
+                outf!(out, "listen: {}", why);
             }
         }
         "tls" => {

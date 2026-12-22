@@ -28,8 +28,7 @@ use crate::crew::Crew;
 use crate::gguf::{self, ModelRefusal, ServeKey, MAGIC};
 use crate::infer::{Engine, Generated, InferRefusal, MIN_PART_WEIGHTS, PROMPT_CAP};
 use crate::storage::{BlockDevice, BLOCK_SIZE};
-use crate::tcpconn::{Connection, TcpState};
-use crate::tcpnet::{Answer, LinkError, ServePlan, ServerLink};
+use crate::tcpnet::{Answer, LinkError, Listener, ServePlan, ServerLink};
 use crate::Hal;
 
 /// Largest context the mode allocates a key/value cache for. A model with a longer one runs
@@ -324,7 +323,7 @@ const NS_PER_S: u64 = 1_000_000_000;
 /// The mode's listener and everything it needs, reserved once.
 struct NetServer {
     link: &'static dyn ServerLink,
-    conn: Connection,
+    listener: Listener,
     request: [u8; NET_REQUEST_CAP],
     reply: Vec<u8>,
 }
@@ -459,7 +458,7 @@ fn open_door(
         reply.resize(NET_REPLY_CAP, 0);
         Ok(alloc::boxed::Box::new(NetServer {
             link,
-            conn: Connection::listener(
+            listener: Listener::new(
                 link.local_ip(),
                 port,
                 NS_PER_S / crate::tcpnet::LISTEN_RTO_PER_SECOND,
@@ -503,13 +502,14 @@ fn look(
 ) -> Result<bool, ()> {
     let NetServer {
         link,
-        conn,
+        listener,
         request,
         reply,
     } = server;
     let (heap, clamps) = (m.used_bytes(), engine.saturations);
+    let overstayed = listener.overstayed;
     let local = link.local_ip();
-    let port = conn.local_port();
+    let port = listener.local_port();
     let plan = ServePlan {
         budget: u64::MAX,
         spins_per_turn: NET_LOOK_SPINS,
@@ -528,14 +528,14 @@ fn look(
     };
     let served = crate::tcpnet::serve(
         *link,
-        conn,
+        listener,
         plan,
         &mut |peer, peer_port| door.iss(local, port, peer, peer_port),
         request,
         Answer::Computed(reply, &mut compute),
         &mut || clock.borrow_mut().now_ns(),
     );
-    let state = conn.state();
+    let timed_out = listener.overstayed != overstayed;
     let mut out = Out(m);
     match (served, asked) {
         (Ok(peer), Some((what, ms))) => {
@@ -565,8 +565,8 @@ fn look(
             }
             Ok(true)
         }
-        // Nobody called, or a peer began a handshake and never finished it.
-        (Err(LinkError::BudgetSpent), None) if state == TcpState::Listen => Ok(false),
+        // Nobody called, or nobody has finished calling yet.
+        (Err(LinkError::BudgetSpent), None) if !timed_out => Ok(false),
         (Err(LinkError::BudgetSpent), _) => {
             let _ = writeln!(out, "\n[infer] a peer overstayed its time and was reset");
             Ok(true)

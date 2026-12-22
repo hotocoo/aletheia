@@ -1907,18 +1907,24 @@ impl ShellHost for ListeningHost {
     fn tcp_serve(
         &self,
         port: u16,
+        peers: u32,
         reply: &[u8],
         request: &mut [u8],
-    ) -> Result<kernel_core::tcpnet::Served, &'static str> {
+        each: &mut dyn FnMut(&kernel_core::tcpnet::Served, &[u8]),
+    ) -> Result<(), &'static str> {
         assert_eq!((port, reply), (7777, &b"two words"[..]));
         let sent = b"hello\n";
         request[..sent.len()].copy_from_slice(sent);
-        Ok(kernel_core::tcpnet::Served {
-            peer: [10, 0, 2, 2],
-            peer_port: 51000,
-            received: sent.len(),
-            ..Default::default()
-        })
+        for n in 0..peers {
+            let served = kernel_core::tcpnet::Served {
+                peer: [10, 0, 2, 2],
+                peer_port: 51000 + n as u16,
+                received: sent.len(),
+                ..Default::default()
+            };
+            each(&served, &request[..sent.len()]);
+        }
+        Ok(())
     }
 }
 
@@ -1933,6 +1939,15 @@ fn listen_names_the_peer_and_prints_what_it_sent() {
 }
 
 #[test]
+fn listen_with_a_count_names_every_peer() {
+    let out = run_on(&ListeningHost, "listen 7777x2 two words\n");
+    for port in [51000, 51001] {
+        let line = format!("listen 7777: 10.0.2.2:{port} sent 6 byte(s), answered 9");
+        assert!(out.contains(&line), "{out}");
+    }
+}
+
+#[test]
 fn listen_refuses_a_bad_port_by_usage_a_missing_network_by_name_and_a_viewer_by_role() {
     for bad in [
         "listen\n",
@@ -1940,6 +1955,9 @@ fn listen_refuses_a_bad_port_by_usage_a_missing_network_by_name_and_a_viewer_by_
         "listen 70000 x\n",
         "listen seven x\n",
         "listen 7777\n",
+        "listen 7777x0 x\n",
+        "listen 7777x9 x\n",
+        "listen 7777x x\n",
     ] {
         assert!(
             run_on(&ListeningHost, bad).contains("usage: listen PORT TEXT"),

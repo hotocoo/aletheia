@@ -210,10 +210,12 @@ impl ShellHost for Host {
     fn tcp_serve(
         &self,
         port: u16,
+        peers: u32,
         reply: &[u8],
         request: &mut [u8],
-    ) -> Result<kernel_core::tcpnet::Served, &'static str> {
-        crate::netstatic::serve(port, reply, request)
+        each: &mut dyn FnMut(&kernel_core::tcpnet::Served, &[u8]),
+    ) -> Result<(), &'static str> {
+        crate::netstatic::serve(port, peers, reply, request, each)
     }
 
     fn dns_resolve(

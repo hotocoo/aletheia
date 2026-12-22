@@ -279,9 +279,11 @@ pub fn fetch(
 /// the same secret every outbound conversation uses.
 pub fn serve(
     port: u16,
+    peers: u32,
     reply: &[u8],
     request: &mut [u8],
-) -> Result<kernel_core::tcpnet::Served, &'static str> {
+    each: &mut dyn FnMut(&kernel_core::tcpnet::Served, &[u8]),
+) -> Result<(), &'static str> {
     let nic = Nic::kept()?;
     let local = nic.ip();
     let hz = ActiveHal::timer_freq_hz().max(1);
@@ -292,16 +294,20 @@ pub fn serve(
     let mut now = || ActiveHal::timer_ticks();
     match nic {
         // SAFETY: the device was brought up by the boot and its queues are live.
-        Nic::Virtio(d) => tcpnet::listen_once(
+        Nic::Virtio(d) => tcpnet::listen_on(
             &unsafe { kernel_core::virtionet::NetListener::new(d) },
             port,
+            peers,
             hz,
             &mut iss,
             request,
             reply,
             &mut now,
+            each,
         ),
-        Nic::E1000(d) => tcpnet::listen_once(d, port, hz, &mut iss, request, reply, &mut now),
+        Nic::E1000(d) => {
+            tcpnet::listen_on(d, port, peers, hz, &mut iss, request, reply, &mut now, each)
+        }
     }
 }
 

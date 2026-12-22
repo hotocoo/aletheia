@@ -389,6 +389,9 @@ CONTRACT=(
   "tcpnet: a peer that dials in is answered through the station it called from"
   "tcpnet: a port nobody calls costs the budget and says so by name"
   "tcpnet: a peer that never finishes its handshake leaves the listener listening"
+  "tcpnet: two interleaved peers are each answered with their own bytes"
+  "tcpnet: a SYN flood that never stops does not keep a real peer out"
+  "tcpnet: a stranger's RST and ACK leave another peer's connection alone"
   "netguard: a question about this machine's address is answered to its asker, and no other is"
   # The inference engine (ADR-273): a transformer in integers, a model file read as hostile.
   "infer: exp is exact at zero, known at one and ln 2, and never rises"

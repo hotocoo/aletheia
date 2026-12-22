@@ -1183,7 +1183,7 @@ fn a_model_that_asks_is_served_on_both_doors_with_the_same_tokens() {
     assert_eq!(door.opened, 1);
 
     assert!(
-        t.contains("[infer] network proved: tcp 9, tcpconn 25, tcpnet 6, netguard 10 invariants"),
+        t.contains("[infer] network proved: tcp 9, tcpconn 25, tcpnet 9, netguard 10 invariants"),
         "{t}"
     );
     assert!(

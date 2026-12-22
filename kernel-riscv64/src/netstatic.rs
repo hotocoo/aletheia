@@ -175,9 +175,11 @@ pub fn fetch(
 /// the same secret every outbound conversation uses.
 pub fn serve(
     port: u16,
+    peers: u32,
     reply: &[u8],
     request: &mut [u8],
-) -> Result<kernel_core::tcpnet::Served, &'static str> {
+    each: &mut dyn FnMut(&kernel_core::tcpnet::Served, &[u8]),
+) -> Result<(), &'static str> {
     recover_net();
     // SAFETY: main thread only (the console's own thread), and the device outlives the machine.
     let Some(dev) = (unsafe { (*core::ptr::addr_of_mut!(NET)).as_mut() }) else {
@@ -189,15 +191,17 @@ pub fn serve(
         let clock = netguard::iss_clock(ActiveHal::timer_ticks(), hz);
         secret().iss(local, port, peer, peer_port, clock)
     };
-    tcpnet::listen_once(
+    tcpnet::listen_on(
         // SAFETY: the device was brought up by the boot and its queues are live.
         &unsafe { kernel_core::virtionet::NetListener::new(dev) },
         port,
+        peers,
         hz,
         &mut iss,
         request,
         reply,
         &mut || ActiveHal::timer_ticks(),
+        each,
     )
 }
 

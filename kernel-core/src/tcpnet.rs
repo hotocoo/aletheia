@@ -18,8 +18,8 @@
 //! turns and returns a named refusal when it is spent. A caller that wants to wait longer asks for
 //! more turns; nobody gets to wait indefinitely by accident.
 
-use crate::tcp::parse_tcp;
-use crate::tcpconn::{Connection, TcpEvent, TcpState, TX_BUF_MIN};
+use crate::tcp::{parse_tcp, TcpView, ACK, FIN, RST, SYN};
+use crate::tcpconn::{Connection, TcpEvent, TcpState, RECV_CAP, TX_BUF_MIN};
 use crate::udpv4::parse_ipv4;
 
 /// What a TCP client needs from a network device. Implemented by the virtio-net driver on a live
@@ -283,36 +283,191 @@ pub enum Answer<'a> {
     Computed(&'a mut [u8], &'a mut dyn FnMut(&[u8], &mut [u8]) -> usize),
 }
 
+/// Connection slots a listener keeps: one peer being answered and the rest waiting or mid-handshake.
+/// Fixed, so what peers can make this machine hold is fixed too (about 3.3 KB a slot).
+pub const LISTEN_BACKLOG: usize = 4;
+
+struct Slot {
+    conn: Connection,
+    /// The hardware address this peer's frames come from.
+    station: [u8; 6],
+    /// Admission order: the oldest half-open is replaced first, the oldest whole request served first.
+    order: u64,
+    /// When the SYN was admitted.
+    called: u64,
+    /// When the peer completed the handshake; `None` until then.
+    since: Option<u64>,
+}
+
+impl Slot {
+    fn free(&self) -> bool {
+        matches!(
+            self.conn.state(),
+            TcpState::Closed | TcpState::Listen | TcpState::TimeWait
+        )
+    }
+
+    fn half_open(&self) -> bool {
+        self.conn.state() == TcpState::SynReceived
+    }
+
+    /// The handshake is complete and the connection is not over.
+    fn taken(&self) -> bool {
+        !self.free() && !self.half_open()
+    }
+}
+
+/// A port with a fixed backlog (ADR-289). It outlives a [`serve`] call, so a peer that called while
+/// another was being answered is answered by the next one.
+///
+/// Admission: a free slot, else the OLDEST half-open one is replaced; an established peer is never
+/// replaced. Dropping the new SYN instead would let a flood that never stops retake every slot as
+/// it expires, so a real peer would have to win a race. Replacing means a real peer is in as long
+/// as fewer than [`LISTEN_BACKLOG`] strangers' SYNs arrive between its SYN and its acknowledgement.
+pub struct Listener {
+    slots: [Slot; LISTEN_BACKLOG],
+    admitted: u64,
+    /// Handshakes begun and never finished: expired, reset by the peer, or replaced.
+    pub half_open_dropped: u64,
+    /// Established peers reset because their time ran out.
+    pub overstayed: u64,
+    /// Segments put on the wire.
+    pub segments_out: u64,
+}
+
+impl Listener {
+    pub fn new(local: [u8; 4], port: u16, rto: u64) -> Self {
+        Listener {
+            slots: core::array::from_fn(|_| Slot {
+                conn: Connection::listener(local, port, rto),
+                station: [0; 6],
+                order: 0,
+                called: 0,
+                since: None,
+            }),
+            admitted: 0,
+            half_open_dropped: 0,
+            overstayed: 0,
+            segments_out: 0,
+        }
+    }
+
+    pub fn local_port(&self) -> u16 {
+        self.slots[0].conn.local_port()
+    }
+
+    /// No peer holds a slot, not even half of one.
+    pub fn idle(&self) -> bool {
+        self.slots.iter().all(Slot::free)
+    }
+
+    /// Reset every peer still holding a slot, for a port about to close: each is told.
+    pub fn shutdown<L: ServerLink + ?Sized>(&mut self, link: &L) -> Result<(), LinkError> {
+        let mut tx = [0u8; TX_BUF_MIN];
+        for slot in &mut self.slots {
+            if let Some(n) = slot.conn.abort(&mut tx) {
+                link.send_to(slot.station, &tx[..n])?;
+                self.segments_out += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// Give one segment to the connection it belongs to, by remote address and port. A segment of
+    /// no known peer may only open a connection; anything else from it touches no slot. Returns the
+    /// slot and what the segment meant to it.
+    fn deliver(
+        &mut self,
+        view: &TcpView<'_>,
+        station: [u8; 6],
+        iss: &mut dyn FnMut([u8; 4], u16) -> u32,
+        now: u64,
+    ) -> Option<(usize, TcpEvent)> {
+        let bare_syn = view.flags & (SYN | ACK | RST | FIN) == SYN;
+        let known = self.slots.iter().position(|s| {
+            !matches!(s.conn.state(), TcpState::Closed | TcpState::Listen)
+                && s.conn.peer() == (view.src, view.sport)
+        });
+        if let Some(i) = known {
+            // A new SYN on a finished pair is a new connection; anything else belongs to the old.
+            if !(bare_syn && self.slots[i].conn.state() == TcpState::TimeWait) {
+                let half_open = self.slots[i].half_open();
+                let event = self.slots[i].conn.on_segment(view, now);
+                if half_open && self.slots[i].conn.state() == TcpState::Listen {
+                    self.half_open_dropped += 1;
+                }
+                return Some((i, event));
+            }
+        }
+        let i = known
+            .or_else(|| self.slots.iter().position(Slot::free))
+            .or_else(|| {
+                (0..LISTEN_BACKLOG)
+                    .filter(|&i| self.slots[i].half_open())
+                    .min_by_key(|&i| self.slots[i].order)
+            })?;
+        // Judge the SYN on a fresh listener first, so a segment that opens nothing evicts nothing
+        // and the sequence number is chosen only for a peer that could be admitted.
+        if !bare_syn || view.dport != self.local_port() || !view.payload.is_empty() {
+            return None;
+        }
+        let slot = &mut self.slots[i];
+        let mut fresh = Connection::listener(slot.conn.local(), view.dport, slot.conn.rto_floor());
+        fresh.listen().ok()?;
+        let event = fresh.accept(view, iss(view.src, view.sport), now);
+        if event != TcpEvent::Incoming {
+            return None;
+        }
+        if slot.half_open() {
+            self.half_open_dropped += 1;
+        }
+        self.admitted += 1;
+        *slot = Slot {
+            conn: fresh,
+            station,
+            order: self.admitted,
+            called: now,
+            since: None,
+        };
+        Some((i, event))
+    }
+}
+
 /// [`serve`] with a reply that does not depend on the request.
 pub fn serve_once<L: ServerLink + ?Sized>(
     link: &L,
-    conn: &mut Connection,
+    listener: &mut Listener,
     plan: ServePlan,
     iss: &mut dyn FnMut([u8; 4], u16) -> u32,
     request: &mut [u8],
     reply: &[u8],
     now: &mut dyn FnMut() -> u64,
 ) -> Result<Served, LinkError> {
-    serve(link, conn, plan, iss, request, Answer::Fixed(reply), now)
+    serve(
+        link,
+        listener,
+        plan,
+        iss,
+        request,
+        Answer::Fixed(reply),
+        now,
+    )
 }
 
-/// Serve one peer: listen on `conn`'s port, take the first peer that completes the handshake,
-/// collect its request into `request`, answer it, and close.
+/// Serve one peer of `listener`: the oldest one whose request is whole. Others may call, finish
+/// their handshake and send meanwhile; they keep their slots for the next call.
 ///
-/// The request is whole when it holds a line end, when the peer closes its sending half, or
-/// when `request` is full — whichever comes first. `iss` chooses the initial sequence number
-/// for a peer once it is known (RFC 6528 keys it on the 4-tuple).
+/// A request is whole when it holds a line end, when the peer closes its sending half, or when
+/// `request` (or the connection's receive buffer) is full - whichever comes first. `iss` chooses
+/// the initial sequence number for a peer once it is known (RFC 6528 keys it on the 4-tuple).
 ///
-/// Every wait is bounded and each bound has one owner. Waiting for a peer costs at most
-/// `plan.ticks` and says so by name. A half-open peer holds the port for the connection's own
-/// retransmission budget. A peer that completed the handshake has `plan.peer_ticks`, restarted
-/// when its answer is ready, and is reset if it overstays: it is told, never silently dropped.
-///
-/// `conn` may already be listening, so a server that calls this again and again keeps its port
-/// open between calls.
+/// Every wait is bounded and each bound has one owner. Waiting while no peer is established costs
+/// at most `plan.ticks` and says so by name. A half-open peer is bounded by its connection's own
+/// retransmission budget. A peer that completed the handshake has `plan.peer_ticks`, restarted when
+/// its answer is ready, and is reset if it overstays: told, never silently dropped.
 pub fn serve<L: ServerLink + ?Sized>(
     link: &L,
-    conn: &mut Connection,
+    listener: &mut Listener,
     plan: ServePlan,
     iss: &mut dyn FnMut([u8; 4], u16) -> u32,
     request: &mut [u8],
@@ -322,121 +477,132 @@ pub fn serve<L: ServerLink + ?Sized>(
     let mut tx = [0u8; TX_BUF_MIN];
     let mut rx = [0u8; TX_BUF_MIN];
     let mut out = Served::default();
-    if conn.state() != TcpState::Listen {
-        conn.listen().map_err(|_| LinkError::ConnectionEnded)?;
-    }
-    let mut station = [0u8; 6];
-    let mut peer_closed = false;
-    let mut answered = false;
+    let dropped_before = listener.half_open_dropped;
+    let mut active: Option<usize> = None;
     let mut computed = 0usize;
     let mut offered = 0usize;
     let mut closing = false;
     let waiting_since = now();
-    let mut peer_since: Option<u64> = None;
 
     for turn in 0..plan.budget {
-        let t = now();
-        match conn.state() {
-            // At least one look, however short the wait: a caller that polls with a wait of
-            // zero is asking "is anyone calling right now", and must be able to hear yes.
-            TcpState::Listen => {
-                if turn > 0 && t.saturating_sub(waiting_since) >= plan.ticks {
-                    break;
-                }
-            }
-            // Bounded by the connection's own retransmission budget.
-            TcpState::SynReceived => {}
-            _ => {
-                let since = *peer_since.get_or_insert(t);
-                if t.saturating_sub(since) >= plan.peer_ticks {
-                    if let Some(n) = conn.abort(&mut tx) {
-                        link.send_to(station, &tx[..n])?;
-                    }
-                    return Err(LinkError::BudgetSpent);
-                }
-            }
-        }
         out.turns = turn + 1;
-
-        let half_open = conn.state() == TcpState::SynReceived;
-        while let Some(n) = conn.poll_transmit(now(), &mut tx) {
-            link.send_to(station, &tx[..n])?;
-            out.sent_segments += 1;
-        }
-        match conn.state() {
-            // The peer never acknowledged our SYN+ACK: the port is free again.
-            TcpState::Listen if half_open => out.half_open_dropped += 1,
-            TcpState::TimeWait => return Ok(out),
-            // `closing` is set only once the whole reply was ACKNOWLEDGED. A connection that
-            // ended before that - a peer that reset, or stopped answering until the
-            // retransmission budget ran out - was not answered, whatever was staged for it.
-            TcpState::Closed => {
-                return if closing {
-                    Ok(out)
-                } else {
-                    Err(LinkError::ConnectionEnded)
-                };
-            }
-            _ => {}
-        }
-
         if let Some((n, from)) =
             link.recv_from(plan.spins_per_turn, crate::tcp::PROTOCOL_TCP, &mut rx)?
         {
             if let Ok(ip) = parse_ipv4(&rx[..n]) {
                 if ip.dst == link.local_ip() {
                     if let Ok(view) = parse_tcp(&ip) {
-                        let listening = conn.state() == TcpState::Listen;
-                        let half_open = conn.state() == TcpState::SynReceived;
-                        let event = if listening {
-                            conn.accept(&view, iss(view.src, view.sport), now())
-                        } else {
-                            conn.on_segment(&view, now())
-                        };
-                        match event {
-                            TcpEvent::Refused(_) => out.refused += 1,
-                            TcpEvent::Incoming => {
-                                station = from;
-                                (out.peer, out.peer_port) = conn.peer();
-                                out.recv_segments += 1;
-                            }
-                            TcpEvent::PeerClosed => {
-                                peer_closed = true;
-                                out.recv_segments += 1;
-                            }
-                            _ => out.recv_segments += 1,
+                        match listener.deliver(&view, from, iss, now()) {
+                            None | Some((_, TcpEvent::Refused(_))) => out.refused += 1,
+                            Some(_) => out.recv_segments += 1,
                         }
-                        if half_open && conn.state() == TcpState::Listen {
-                            out.half_open_dropped += 1;
-                        }
-                        out.received += conn.recv(&mut request[out.received..]);
                     }
                 }
             }
         }
 
-        let whole = peer_closed
-            || out.received == request.len()
-            || request[..out.received].contains(&b'\n');
-        let open = matches!(conn.state(), TcpState::Established | TcpState::CloseWait);
-        if open && whole && !answered {
-            answered = true;
-            if let Answer::Computed(buf, compute) = &mut answer {
-                computed = compute(&request[..out.received], buf).min(buf.len());
-                // Computing may take as long as it takes; the peer's time starts over.
-                peer_since = Some(now());
+        // Every established peer has its own time, answered or waiting.
+        let t = now();
+        for i in 0..LISTEN_BACKLOG {
+            let slot = &mut listener.slots[i];
+            if !slot.taken() {
+                continue;
+            }
+            let since = *slot.since.get_or_insert(t);
+            if t.saturating_sub(since) < plan.peer_ticks {
+                continue;
+            }
+            if let Some(n) = slot.conn.abort(&mut tx) {
+                link.send_to(slot.station, &tx[..n])?;
+                listener.segments_out += 1;
+            }
+            listener.overstayed += 1;
+            // With another peer to serve, one that overstays is only its own loss.
+            if active == Some(i) || (active.is_none() && !listener.slots.iter().any(Slot::taken)) {
+                return Err(LinkError::BudgetSpent);
             }
         }
-        let reply: &[u8] = match &answer {
-            Answer::Fixed(reply) => reply,
-            Answer::Computed(buf, _) => &buf[..computed],
-        };
-        if open && answered && offered < reply.len() {
-            offered += conn.send(&reply[offered..]).unwrap_or(0);
+
+        if active.is_none() {
+            active = (0..LISTEN_BACKLOG)
+                .filter(|&i| {
+                    let c = &listener.slots[i].conn;
+                    let got = c.received();
+                    match c.state() {
+                        TcpState::CloseWait => true,
+                        TcpState::Established => {
+                            got.len() >= request.len().min(RECV_CAP) || got.contains(&b'\n')
+                        }
+                        _ => false,
+                    }
+                })
+                .min_by_key(|&i| listener.slots[i].order);
+            if let Some(i) = active {
+                let slot = &mut listener.slots[i];
+                (out.peer, out.peer_port) = slot.conn.peer();
+                out.received = slot.conn.recv(request);
+                if let Answer::Computed(buf, compute) = &mut answer {
+                    computed = compute(&request[..out.received], buf).min(buf.len());
+                    // Computing takes as long as it takes; the peer's time starts over.
+                    slot.since = Some(now());
+                }
+            }
         }
-        if open && answered && offered == reply.len() && !closing && conn.unacked() == 0 {
-            closing = true;
-            let _ = conn.close();
+        if let Some(i) = active {
+            let reply: &[u8] = match &answer {
+                Answer::Fixed(reply) => reply,
+                Answer::Computed(buf, _) => &buf[..computed],
+            };
+            let conn = &mut listener.slots[i].conn;
+            if matches!(conn.state(), TcpState::Established | TcpState::CloseWait) {
+                if offered < reply.len() {
+                    offered += conn.send(&reply[offered..]).unwrap_or(0);
+                }
+                if offered == reply.len() && !closing && conn.unacked() == 0 {
+                    closing = true;
+                    let _ = conn.close();
+                }
+            }
+        }
+
+        for slot in &mut listener.slots {
+            let half_open = slot.half_open();
+            while let Some(n) = slot.conn.poll_transmit(now(), &mut tx) {
+                link.send_to(slot.station, &tx[..n])?;
+                out.sent_segments += 1;
+                listener.segments_out += 1;
+            }
+            // The peer never acknowledged our SYN+ACK: the slot is free again.
+            if half_open && slot.conn.state() == TcpState::Listen {
+                listener.half_open_dropped += 1;
+            }
+        }
+        out.half_open_dropped = listener.half_open_dropped - dropped_before;
+
+        match active.map(|i| listener.slots[i].conn.state()) {
+            Some(TcpState::TimeWait) => return Ok(out),
+            // `closing` is set only once the whole reply was ACKNOWLEDGED. A connection that
+            // ended before that - the peer reset, or stopped answering until the
+            // retransmission budget ran out - was not answered, whatever was staged for it.
+            Some(TcpState::Closed) => {
+                return if closing {
+                    Ok(out)
+                } else {
+                    Err(LinkError::ConnectionEnded)
+                };
+            }
+            Some(_) => {}
+            // The wait is for a peer to call: one that has is not cut by it, established or
+            // half-way there. A SYN arriving after the wait ran out does not extend it, so a
+            // flood cannot keep a caller here. At least one look, however short the wait: a
+            // caller that polls with a wait of zero is asking "is anyone calling right now".
+            None => {
+                let until = waiting_since.saturating_add(plan.ticks);
+                let held = |s: &Slot| s.taken() || (s.half_open() && s.called < until);
+                if now() >= until && !listener.slots.iter().any(held) {
+                    break;
+                }
+            }
         }
     }
     if closing {
@@ -455,36 +621,55 @@ pub const LISTEN_SPINS_PER_TURN: u64 = 20_000;
 /// that a local answer arrives first, short enough that a lost segment is not a hung console.
 pub const LISTEN_RTO_PER_SECOND: u64 = 5;
 
-/// The console's `listen`: serve one peer on `port` over `link`, bounded by this machine's own
-/// clock (`hz` ticks per second, read by `now`), and say why in words when nobody is served.
-pub fn listen_once<L: ServerLink + ?Sized>(
+/// The most peers one console `listen` serves, so the command stays bounded in time.
+pub const LISTEN_PEERS_MAX: u32 = 8;
+
+/// The console's `listen`: serve `peers` peers on `port` over `link`, one after another, each
+/// waited for and served inside the machine's own clock (`hz` ticks per second, read by `now`),
+/// and say why in words when one could not be. `each` sees what every peer sent. Peers still
+/// waiting when the port closes are reset.
+#[allow(clippy::too_many_arguments)]
+pub fn listen_on<L: ServerLink + ?Sized>(
     link: &L,
     port: u16,
+    peers: u32,
     hz: u64,
     iss: &mut dyn FnMut([u8; 4], u16) -> u32,
     request: &mut [u8],
     reply: &[u8],
     now: &mut dyn FnMut() -> u64,
-) -> Result<Served, &'static str> {
+    each: &mut dyn FnMut(&Served, &[u8]),
+) -> Result<(), &'static str> {
     let hz = hz.max(1);
-    let mut conn = Connection::listener(link.local_ip(), port, (hz / LISTEN_RTO_PER_SECOND).max(1));
+    let mut listener = Listener::new(link.local_ip(), port, (hz / LISTEN_RTO_PER_SECOND).max(1));
     let plan = ServePlan {
         budget: u64::MAX,
         spins_per_turn: LISTEN_SPINS_PER_TURN,
         ticks: hz.saturating_mul(LISTEN_WAIT_SECONDS),
         peer_ticks: hz.saturating_mul(LISTEN_WAIT_SECONDS),
     };
-    match serve_once(link, &mut conn, plan, iss, request, reply, now) {
-        Ok(served) => Ok(served),
-        Err(LinkError::BudgetSpent) => {
-            Err("nobody completed a connection inside this machine's wait")
+    let mut outcome = Ok(());
+    for _ in 0..peers.clamp(1, LISTEN_PEERS_MAX) {
+        match serve_once(link, &mut listener, plan, iss, request, reply, now) {
+            Ok(served) => each(&served, &request[..served.received]),
+            Err(why) => {
+                outcome = Err(match why {
+                    LinkError::BudgetSpent => {
+                        "nobody completed a connection inside the machine's wait"
+                    }
+                    LinkError::ConnectionEnded => {
+                        "the peer went away before the answer was delivered to it"
+                    }
+                    LinkError::TooLong => "a segment did not fit the machine's buffer",
+                    LinkError::Device => "the network device refused the frame",
+                });
+                break;
+            }
         }
-        Err(LinkError::ConnectionEnded) => {
-            Err("the peer went away before the answer was delivered to it")
-        }
-        Err(LinkError::TooLong) => Err("a segment did not fit this machine's buffer"),
-        Err(LinkError::Device) => Err("the network device refused the frame"),
     }
+    let closed = listener.shutdown(link);
+    outcome?;
+    closed.map_err(|_| "the network device refused the frame")
 }
 
 /// A peer that dials a listener, for proofs: a real client [`Connection`] behind a
@@ -495,7 +680,7 @@ pub mod dialer {
     use core::cell::RefCell;
 
     use super::{LinkError, ServePlan, ServerLink};
-    use crate::tcp::{build_segment, parse_tcp, Segment, RST, SYN};
+    use crate::tcp::{build_segment, parse_tcp, Segment, ACK, RST, SYN};
     use crate::tcpconn::{Connection, TcpState, TX_BUF_MIN};
     use crate::udpv4::parse_ipv4;
 
@@ -719,6 +904,182 @@ pub mod dialer {
             };
             let now = st.tick;
             st.client.on_segment(&view, now);
+            Ok(())
+        }
+
+        fn local_ip(&self) -> [u8; 4] {
+            LISTENER
+        }
+    }
+
+    /// The second caller of a [`Crowd`].
+    pub const SECOND_CALLER: [u8; 4] = [10, 0, 2, 3];
+    const SECOND_STATION: [u8; 6] = [0x52, 0x54, 0, 0x12, 0x34, 0x88];
+    /// The two callers' lines: different, so a crossed stream cannot pass.
+    pub const FIRST_LINE: &[u8] = b"alpha\n";
+    pub const SECOND_LINE: &[u8] = b"bravo-two\n";
+    /// How much of its line the first caller of a [`Crowd`] sends before it holds the rest back.
+    const FIRST_PART: usize = 2;
+    /// Strangers' SYNs between two segments of the real caller: the most the backlog rides out.
+    const FLOOD_PER_TURN: u64 = super::LISTEN_BACKLOG as u64 - 1;
+    /// Forged segments the first caller waits through before it finishes its line.
+    pub const STRAYS: u64 = 6;
+
+    /// What a [`Crowd`] is.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Crowding {
+        /// Two callers: the first sends half its line and finishes only once the second has
+        /// been answered.
+        Interleaved,
+        /// One caller among SYNs from addresses that never answer, without end.
+        Flood,
+        /// One caller, and strangers sending resets and acknowledgements that fit its numbers.
+        Strays,
+    }
+
+    struct Member {
+        client: Connection,
+        address: [u8; 4],
+        station: [u8; 6],
+        line: &'static [u8],
+        sent: usize,
+        heard: [u8; ANSWER_CAP],
+        heard_len: usize,
+    }
+
+    struct CrowdState {
+        members: [Member; 2],
+        tick: u64,
+        forged: u64,
+        turns: u64,
+    }
+
+    /// Several hosts on one wire, for the backlog's proofs. Nothing in it allocates.
+    pub struct Crowd {
+        state: RefCell<CrowdState>,
+        kind: Crowding,
+    }
+
+    impl Crowd {
+        pub fn new(kind: Crowding) -> Self {
+            let member = |address, station, line| Member {
+                client: Connection::new(address, CALLER_PORT, LISTENER, LISTEN_PORT, RTO),
+                address,
+                station,
+                line,
+                sent: 0,
+                heard: [0; ANSWER_CAP],
+                heard_len: 0,
+            };
+            Crowd {
+                state: RefCell::new(CrowdState {
+                    members: [
+                        member(CALLER, STATION, FIRST_LINE),
+                        member(SECOND_CALLER, SECOND_STATION, SECOND_LINE),
+                    ],
+                    tick: 0,
+                    forged: 0,
+                    turns: 0,
+                }),
+                kind,
+            }
+        }
+
+        /// Whether caller `i` read exactly its own line back in capitals.
+        pub fn echoed(&self, i: usize) -> bool {
+            let st = self.state.borrow();
+            let m = &st.members[i];
+            let heard = &m.heard[..m.heard_len];
+            heard.len() == m.line.len() && heard.eq_ignore_ascii_case(m.line) && heard != m.line
+        }
+    }
+
+    impl ServerLink for Crowd {
+        fn recv_from(
+            &self,
+            _spins: u64,
+            _protocol: u8,
+            out: &mut [u8],
+        ) -> Result<Option<(usize, [u8; 6])>, LinkError> {
+            let mut st = self.state.borrow_mut();
+            st.tick += 1;
+            let now = st.tick;
+            match self.kind {
+                Crowding::Flood if now % (FLOOD_PER_TURN + 1) != 1 => {
+                    st.forged += 1;
+                    let [_, _, hi, lo] = (st.forged as u32).to_be_bytes();
+                    let src = [10, 9, hi, lo];
+                    return Ok(stray(out, src, STRANGER_ISS, SYN).map(|n| (n, STRANGER_STATION)));
+                }
+                // Once the first caller's opening part is in, forge what would end or feed its
+                // connection if the listener looked at less than the whole pair.
+                Crowding::Strays
+                    if st.members[0].sent > 0 && st.forged < STRAYS && now.is_multiple_of(2) =>
+                {
+                    st.forged += 1;
+                    let seq = CALLER_ISS.wrapping_add(1).wrapping_add(FIRST_PART as u32);
+                    let flags = if st.forged.is_multiple_of(2) {
+                        RST
+                    } else {
+                        ACK
+                    };
+                    return Ok(stray(out, STRANGER, seq, flags).map(|n| (n, STRANGER_STATION)));
+                }
+                _ => {}
+            }
+            st.turns += 1;
+            let count = if self.kind == Crowding::Interleaved {
+                2
+            } else {
+                1
+            };
+            let i = (st.turns % count) as usize;
+            let second_done = st.members[1].heard_len == SECOND_LINE.len();
+            let forged = st.forged;
+            let m = &mut st.members[i];
+            if m.client.state() == TcpState::Closed && m.sent == 0 {
+                m.client.open(CALLER_ISS, now).ok();
+            }
+            if m.client.state() == TcpState::Established {
+                let held = i == 0
+                    && match self.kind {
+                        Crowding::Interleaved => !second_done,
+                        Crowding::Strays => forged < STRAYS,
+                        Crowding::Flood => false,
+                    };
+                let upto = if held { FIRST_PART } else { m.line.len() };
+                if m.sent < upto {
+                    m.sent += m.client.send(&m.line[m.sent..upto]).unwrap_or(0);
+                }
+            }
+            let at = m.heard_len;
+            m.heard_len += m.client.recv(&mut m.heard[at..]);
+            if m.client.state() == TcpState::CloseWait {
+                let _ = m.client.close();
+            }
+            let mut wire = [0u8; TX_BUF_MIN];
+            let Some(n) = m.client.poll_transmit(now, &mut wire) else {
+                return Ok(None);
+            };
+            out[..n].copy_from_slice(&wire[..n]);
+            Ok(Some((n, m.station)))
+        }
+
+        fn send_to(&self, station: [u8; 6], datagram: &[u8]) -> Result<(), LinkError> {
+            let mut st = self.state.borrow_mut();
+            let now = st.tick;
+            let Ok(ip) = parse_ipv4(datagram) else {
+                return Err(LinkError::Device);
+            };
+            let Ok(view) = parse_tcp(&ip) else {
+                return Err(LinkError::Device);
+            };
+            // The address and the station must both be this caller's, or it hears nothing.
+            for m in &mut st.members {
+                if m.address == ip.dst && m.station == station {
+                    m.client.on_segment(&view, now);
+                }
+            }
             Ok(())
         }
 
@@ -953,7 +1314,7 @@ pub fn tcpnet_suite(
     //     serving allocates nothing on the caller's heap.
     {
         let l = Dialer::new(Peer::Asks);
-        let mut c = Connection::listener(dialer::LISTENER, dialer::LISTEN_PORT, dialer::RTO);
+        let mut c = Listener::new(dialer::LISTENER, dialer::LISTEN_PORT, dialer::RTO);
         let mut request = [0u8; 32];
         let mut tick = 0u64;
         let mut asked_for = ([0u8; 4], 0u16, 0u32);
@@ -995,7 +1356,7 @@ pub fn tcpnet_suite(
         let mut request = [0u8; 8];
         let mut tick = 0u64;
         let mut silence = |plan: ServePlan| {
-            let mut c = Connection::listener(dialer::LISTENER, dialer::LISTEN_PORT, dialer::RTO);
+            let mut c = Listener::new(dialer::LISTENER, dialer::LISTEN_PORT, dialer::RTO);
             let got = serve_once(
                 &l,
                 &mut c,
@@ -1008,7 +1369,7 @@ pub fn tcpnet_suite(
                     tick
                 },
             );
-            (got, c.state(), c.segments_out)
+            (got, c.idle(), c.segments_out)
         };
         let by_turns = silence(ServePlan {
             budget: 12,
@@ -1022,7 +1383,7 @@ pub fn tcpnet_suite(
             ticks: 9,
             peer_ticks: u64::MAX,
         });
-        let unserved = (Err(LinkError::BudgetSpent), TcpState::Listen, 0);
+        let unserved = (Err(LinkError::BudgetSpent), true, 0);
         check!(
             by_turns == unserved && by_clock == unserved,
             "tcpnet: a port nobody calls costs the budget and says so by name"
@@ -1034,7 +1395,7 @@ pub fn tcpnet_suite(
     //     retransmitted to the budget, then the port was free.
     {
         let l = Dialer::new(Peer::SilentAfterSyn);
-        let mut c = Connection::listener(dialer::LISTENER, dialer::LISTEN_PORT, dialer::RTO);
+        let mut c = Listener::new(dialer::LISTENER, dialer::LISTEN_PORT, dialer::RTO);
         let mut request = [0u8; 8];
         let mut tick = 0u64;
         let got = serve_once(
@@ -1051,12 +1412,75 @@ pub fn tcpnet_suite(
         );
         check!(
             got == Err(LinkError::BudgetSpent)
-                && c.state() == TcpState::Listen
+                && c.idle()
                 && c.segments_out == crate::tcpconn::MAX_RETRIES as u64,
             "tcpnet: a peer that never finishes its handshake leaves the listener listening"
         );
     }
 
+    // 7..9 — the backlog (ADR-289). Each answer is the caller's own line in capitals, so two
+    // streams crossed, or a reply sent to the wrong station, cannot pass.
+    let mut capitals = |asked: &[u8], out: &mut [u8]| {
+        out[..asked.len()].copy_from_slice(asked);
+        out[..asked.len()].make_ascii_uppercase();
+        asked.len()
+    };
+    let mut serve_crowd = |crowd: &dialer::Crowd, listener: &mut Listener, tick: &mut u64| {
+        let mut request = [0u8; 32];
+        let mut reply = [0u8; 32];
+        serve(
+            crowd,
+            listener,
+            dialer::PLAN,
+            &mut |_, _| dialer::LISTENER_ISS,
+            &mut request,
+            Answer::Computed(&mut reply, &mut capitals),
+            &mut || {
+                *tick += 1;
+                *tick
+            },
+        )
+    };
+    let fresh = || Listener::new(dialer::LISTENER, dialer::LISTEN_PORT, dialer::RTO);
+    {
+        let crowd = dialer::Crowd::new(dialer::Crowding::Interleaved);
+        let mut listener = fresh();
+        let mut tick = 0u64;
+        let before = used_bytes();
+        let first = serve_crowd(&crowd, &mut listener, &mut tick);
+        let second_alone = crowd.echoed(1) && !crowd.echoed(0);
+        let then = serve_crowd(&crowd, &mut listener, &mut tick);
+        check!(
+            first.is_ok_and(|s| s.peer == dialer::SECOND_CALLER)
+                && second_alone
+                && then.is_ok_and(|s| s.peer == dialer::CALLER)
+                && crowd.echoed(0)
+                && used_bytes() == before,
+            "tcpnet: two interleaved peers are each answered with their own bytes"
+        );
+    }
+    {
+        let crowd = dialer::Crowd::new(dialer::Crowding::Flood);
+        let mut listener = fresh();
+        let mut tick = 0u64;
+        let got = serve_crowd(&crowd, &mut listener, &mut tick);
+        check!(
+            got.is_ok_and(|s| s.peer == dialer::CALLER && s.half_open_dropped > 0)
+                && crowd.echoed(0),
+            "tcpnet: a SYN flood that never stops does not keep a real peer out"
+        );
+    }
+    {
+        let crowd = dialer::Crowd::new(dialer::Crowding::Strays);
+        let mut listener = fresh();
+        let mut tick = 0u64;
+        let got = serve_crowd(&crowd, &mut listener, &mut tick);
+        check!(
+            got.is_ok_and(|s| s.peer == dialer::CALLER && s.refused == dialer::STRAYS)
+                && crowd.echoed(0),
+            "tcpnet: a stranger's RST and ACK leave another peer's connection alone"
+        );
+    }
     Ok(n)
 }
 
@@ -1122,14 +1546,14 @@ mod tests {
             seen += 1;
         })
         .expect("the tcp pump suite should hold");
-        assert_eq!(n, 6);
-        assert_eq!(seen, 6);
+        assert_eq!(n, 9);
+        assert_eq!(seen, 9);
     }
 
     /// Serve one [`dialer::Peer`] with a request buffer of `cap` bytes.
     fn served(peer: dialer::Peer, cap: usize) -> (Result<Served, LinkError>, dialer::Dialer) {
         let link = dialer::Dialer::new(peer);
-        let mut conn = Connection::listener(dialer::LISTENER, dialer::LISTEN_PORT, dialer::RTO);
+        let mut conn = Listener::new(dialer::LISTENER, dialer::LISTEN_PORT, dialer::RTO);
         let mut request = alloc::vec![0u8; cap];
         let mut tick = 0u64;
         let got = serve_once(
@@ -1196,7 +1620,7 @@ mod tests {
     #[test]
     fn a_peer_that_connects_and_says_nothing_is_reset_when_its_time_is_up() {
         let link = dialer::Dialer::new(dialer::Peer::ConnectsAndSaysNothing);
-        let mut conn = Connection::listener(dialer::LISTENER, dialer::LISTEN_PORT, dialer::RTO);
+        let mut conn = Listener::new(dialer::LISTENER, dialer::LISTEN_PORT, dialer::RTO);
         let mut request = [0u8; 16];
         let mut tick = 0u64;
         let plan = ServePlan {
@@ -1216,7 +1640,7 @@ mod tests {
             },
         );
         assert_eq!(got, Err(LinkError::BudgetSpent));
-        assert_eq!(conn.state(), TcpState::Closed);
+        assert!(conn.idle() && conn.overstayed == 1);
         assert_eq!(link.caller_state(), TcpState::Closed);
     }
 
@@ -1225,7 +1649,7 @@ mod tests {
     #[test]
     fn the_wait_for_a_peer_does_not_cut_one_that_is_being_served() {
         let link = dialer::Dialer::new(dialer::Peer::Asks);
-        let mut conn = Connection::listener(dialer::LISTENER, dialer::LISTEN_PORT, dialer::RTO);
+        let mut conn = Listener::new(dialer::LISTENER, dialer::LISTEN_PORT, dialer::RTO);
         let mut request = [0u8; 16];
         let mut tick = 0u64;
         let plan = ServePlan {
@@ -1253,10 +1677,10 @@ mod tests {
     /// a second.
     #[test]
     fn a_listener_computes_its_answer_and_keeps_its_port_between_peers() {
-        let mut conn = Connection::listener(dialer::LISTENER, dialer::LISTEN_PORT, dialer::RTO);
+        let mut conn = Listener::new(dialer::LISTENER, dialer::LISTEN_PORT, dialer::RTO);
         let mut tick = 0u64;
         let mut answer_buf = [0u8; 16];
-        let mut round = |link: &dialer::Dialer, conn: &mut Connection, plan: ServePlan| {
+        let mut round = |link: &dialer::Dialer, conn: &mut Listener, plan: ServePlan| {
             let mut request = [0u8; 16];
             let mut shout = |asked: &[u8], out: &mut [u8]| {
                 out[..asked.len()].copy_from_slice(asked);
@@ -1289,7 +1713,7 @@ mod tests {
             round(&nobody, &mut conn, brief),
             Err(LinkError::BudgetSpent)
         );
-        assert_eq!(conn.state(), TcpState::Listen);
+        assert!(conn.idle());
         // Still listening: the next call takes a peer without closing the port in between.
         assert_eq!(
             round(&nobody, &mut conn, brief),
@@ -1301,7 +1725,31 @@ mod tests {
         assert!(second.answered(b"PING\n"));
     }
 
-    /// A link that records what was sent and plays back a fixed list of arrivals.
+    /// More peers than slots, one after another on one listener: a finished slot is free again.
+    #[test]
+    fn a_listener_serves_more_peers_than_it_has_slots() {
+        let mut conn = Listener::new(dialer::LISTENER, dialer::LISTEN_PORT, dialer::RTO);
+        let mut tick = 0u64;
+        for _ in 0..LISTEN_BACKLOG * 2 {
+            let link = dialer::Dialer::new(dialer::Peer::Asks);
+            let mut request = [0u8; 16];
+            let got = serve_once(
+                &link,
+                &mut conn,
+                dialer::PLAN,
+                &mut |_, _| dialer::LISTENER_ISS,
+                &mut request,
+                dialer::ANSWER,
+                &mut || {
+                    tick += 1;
+                    tick
+                },
+            );
+            assert!(got.is_ok() && link.answered(dialer::ANSWER), "{got:?}");
+        }
+    }
+
+    /// A link records what was sent and plays back a list of arrivals.
     struct Scripted {
         sent: core::cell::RefCell<alloc::vec::Vec<alloc::vec::Vec<u8>>>,
         arrivals: core::cell::RefCell<alloc::vec::Vec<alloc::vec::Vec<u8>>>,

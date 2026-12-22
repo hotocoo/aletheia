@@ -251,6 +251,16 @@ impl Connection {
         Ok(())
     }
 
+    /// This machine's address, as given.
+    pub fn local(&self) -> [u8; 4] {
+        self.local
+    }
+
+    /// The retransmission timeout the connection started from.
+    pub fn rto_floor(&self) -> u64 {
+        self.rto_floor
+    }
+
     /// The port this connection is on at this machine.
     pub fn local_port(&self) -> u16 {
         self.lport
@@ -366,6 +376,11 @@ impl Connection {
     /// Bytes readable right now.
     pub fn readable(&self) -> usize {
         self.recv_len
+    }
+
+    /// The received bytes without consuming them, so a listener can tell whose request is whole.
+    pub fn received(&self) -> &[u8] {
+        &self.recv[..self.recv_len]
     }
 
     /// Bytes staged and not yet acknowledged.
