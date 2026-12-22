@@ -870,6 +870,29 @@ pub extern "C" fn kmain() -> ! {
         }
     }
 
+    // SMP: power on the other CPUs via PSCI and prove the cross-core substrate (REQ-SMP-002,
+    // ADR-028). Skips green on a single-CPU machine (bare `cargo run`); the VM gate boots
+    // `-smp 4` and asserts the invariant marker below. Before every device, as on the other targets:
+    // a volume that holds a model is met there, and its products need the cores (ADR-283).
+    kprintln!("");
+    kprintln!(
+        "--- SMP selftests (secondary bring-up + cross-core atomics/caps/IPI, real cores) ---"
+    );
+    match smp::selftest() {
+        Ok(0) => {} // single-CPU machine — graceful skip, already logged
+        Ok(n) => {
+            kprintln!("[smp] ALL {} SMP INVARIANTS HOLD", n);
+            kprintln!(
+                "[boot] smp suite: {} ms",
+                kernel_core::boottime::lap::<ActiveHal>("smp")
+            );
+        }
+        Err((idx, name)) => {
+            kprintln!("[smp] FAILED at SMP invariant {}: {}", idx, name);
+            semihosting::exit(140 + idx as i32);
+        }
+    }
+
     // virtio-blk: the first REAL hardware driver (REQ-DRV-001, ADR-023). Skips green when no disk is
     // attached (bare `cargo run`); the VM gate attaches one and asserts the invariant marker below.
     kprintln!("");
@@ -1010,28 +1033,6 @@ pub extern "C" fn kmain() -> ! {
         // SAFETY: boot path, single-threaded, before any other context can reach the static.
         unsafe { crate::usbkbd::keep(input) };
         kprintln!("[xhci] USB keyboard kept as console input");
-    }
-
-    // SMP: power on the other CPUs via PSCI and prove the cross-core substrate (REQ-SMP-002,
-    // ADR-028). Skips green on a single-CPU machine (bare `cargo run`); the VM gate boots
-    // `-smp 4` and asserts the invariant marker below.
-    kprintln!("");
-    kprintln!(
-        "--- SMP selftests (secondary bring-up + cross-core atomics/caps/IPI, real cores) ---"
-    );
-    match smp::selftest() {
-        Ok(0) => {} // single-CPU machine — graceful skip, already logged
-        Ok(n) => {
-            kprintln!("[smp] ALL {} SMP INVARIANTS HOLD", n);
-            kprintln!(
-                "[boot] smp suite: {} ms",
-                kernel_core::boottime::lap::<ActiveHal>("smp")
-            );
-        }
-        Err((idx, name)) => {
-            kprintln!("[smp] FAILED at SMP invariant {}: {}", idx, name);
-            semihosting::exit(140 + idx as i32);
-        }
     }
 
     // Filesystem: the named-object namespace over the journaled block store (REQ-FS-001, ADR-035).
@@ -1410,6 +1411,7 @@ pub extern "C" fn kmain() -> ! {
     kprintln!("");
     kprintln!("--- inference engine selftests (a transformer in integers, a model file read as hostile) ---");
     match kernel_core::infersuite::infer_suite(
+        &crate::smp::CREW,
         &mut || crate::heap::used_bytes(),
         |n, passed, name| {
             if passed {

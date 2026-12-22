@@ -17,11 +17,15 @@
 //! Weights are Q20 in an `i32`, converted in place from the file's IEEE-754 singles, so the
 //! model occupies the bytes it arrived in. Attention scores and probabilities are Q30 and Q24.
 //!
+//! Matrix products are cut by rows, and attention by heads, across a [`Crew`] when the machine has
+//! one (ADR-283): a row and a head each depend on no other, so who computes one changes nothing.
+//!
 //! Scope, stated: greedy decoding only, one sequence, scalar arithmetic. Agreement with
 //! llama.cpp's floating-point answer is measured, not assumed (`tests/infer.rs`).
 
 use alloc::vec::Vec;
 
+use crate::crew::{Crew, MAX_PARTS};
 use crate::crypto::Sha256;
 use crate::fixmath::{
     exp_neg_q30, f32_bits_order_key, f32_bits_to_fixed, isqrt_u64, scaled_magnitude, sin_cos_q30,
@@ -29,6 +33,7 @@ use crate::fixmath::{
 };
 use crate::ggmlquant::{self, MAX_BLOCK, SCALED_BLOCK};
 use crate::gguf::{self, try_vec, Encoding, Model, ModelRefusal, Span, ELEM_BYTES, MAX_TOKEN_LEN};
+use crate::sync::SpinLock;
 
 /// Fractional bits of an activation.
 pub const X_FRAC: u32 = 16;
@@ -156,12 +161,13 @@ pub struct Engine {
     cat: Vec<i32>,
     gate: Vec<i32>,
     up: Vec<i32>,
-    /// One matrix row decoded from its blocks (ADR-281).
-    row: Vec<i32>,
     /// Whether matrices are computed on their blocks rather than on a decoded copy.
     on_blocks: bool,
+    team: Team,
     kcache: Vec<i32>,
     vcache: Vec<i32>,
+    /// Attention scores over the context, and one head's accumulator, for each part the heads
+    /// may be cut into.
     score: Vec<i64>,
     hacc: Vec<i64>,
     sorted: Vec<u32>,
@@ -275,17 +281,15 @@ fn decode(src: &[u8], span: Span, mut put: impl FnMut(i32)) -> Result<(), ModelR
     Ok(())
 }
 
-/// Row `r` of `span` in Q20 into `out`. A tensor kept in its blocks (ADR-281) is decoded
-/// from the blocks the row's elements lie in; a row may start inside a block.
-fn row_q20(buf: &[u8], span: Span, r: usize, out: &mut [i32]) {
+/// Row `r` of `span` in Q20, element by element into `each`. A tensor kept in its blocks (ADR-281)
+/// is decoded from the blocks the row's elements lie in; the row may start inside a block.
+fn row_q20(buf: &[u8], span: Span, r: usize, mut each: impl FnMut(usize, i32)) {
     let cols = span.cols;
     if span.enc == Encoding::F32 {
         let at = span.off + r * cols * ELEM_BYTES;
-        for (o, c) in out
-            .iter_mut()
-            .zip(buf[at..at + cols * ELEM_BYTES].as_chunks::<ELEM_BYTES>().0)
-        {
-            *o = word(c) as i32;
+        let row = buf[at..at + cols * ELEM_BYTES].as_chunks::<ELEM_BYTES>().0;
+        for (i, c) in row.iter().enumerate() {
+            each(i, word(c) as i32);
         }
         return;
     }
@@ -298,8 +302,8 @@ fn row_q20(buf: &[u8], span: Span, r: usize, out: &mut [i32]) {
         let singles = &mut singles[..unit_elems];
         ggmlquant::decode_block(span.enc, &buf[at..at + unit_bytes], singles);
         let skip = first + done - block * unit_elems;
-        for (o, &bits) in out[done..cols].iter_mut().zip(&singles[skip..]) {
-            *o = q20(bits);
+        for &bits in singles[skip..].iter().take(cols - done) {
+            each(done, q20(bits));
             done += 1;
         }
         block += 1;
@@ -307,7 +311,7 @@ fn row_q20(buf: &[u8], span: Span, r: usize, out: &mut [i32]) {
 }
 
 /// Row `r` of `span` times `x`, in Q20 x Q16.
-fn dot(buf: &[u8], span: Span, r: usize, row: &mut [i32], x: &[i32]) -> i64 {
+fn dot(buf: &[u8], span: Span, r: usize, x: &[i32]) -> i64 {
     if span.enc == Encoding::F32 {
         let at = span.off + r * span.cols * ELEM_BYTES;
         return buf[at..at + span.cols * ELEM_BYTES]
@@ -321,12 +325,9 @@ fn dot(buf: &[u8], span: Span, r: usize, row: &mut [i32], x: &[i32]) -> i64 {
     if let Some(sum) = dot_scaled(buf, span, r, x) {
         return sum;
     }
-    row_q20(buf, span, r, row);
-    row[..span.cols]
-        .iter()
-        .zip(x)
-        .map(|(&w, &v)| w as i64 * v as i64)
-        .sum()
+    let mut sum = 0i64;
+    row_q20(buf, span, r, |i, w| sum += w as i64 * x[i] as i64);
+    sum
 }
 
 /// Row `r` of a `Q4_0` or `Q8_0` matrix kept in its blocks times `x`, computed on the blocks'
@@ -365,14 +366,95 @@ fn dot_scaled(buf: &[u8], span: Span, r: usize, x: &[i32]) -> Option<i64> {
     Some(sum)
 }
 
-/// `out = W x`, one row of `W` per output.
-fn matvec(buf: &[u8], span: Span, row: &mut [i32], x: &[i32], out: &mut [i32], sat: &mut u64) {
-    for (r, o) in out.iter_mut().enumerate() {
-        *o = clamp_x(
-            (dot(buf, span, r, row, x) + (1 << (W_FRAC - 1))) >> W_FRAC,
-            sat,
-        );
+/// Fewest weights worth handing to another processor. Below this a part costs less to compute
+/// than to pass on.
+pub const MIN_PART_WEIGHTS: usize = 16 * 1024;
+
+/// Who computes: the caller, and the crew if there is one (ADR-283).
+#[derive(Clone, Copy, Default)]
+struct Team {
+    crew: Option<&'static Crew>,
+    min_part: usize,
+}
+
+impl Team {
+    /// Run `job` once for each of `parts`.
+    fn run(&self, parts: usize, job: &(dyn Fn(usize) + Sync)) {
+        match self.crew {
+            Some(crew) => crew.run(parts, job),
+            None => (0..parts).for_each(job),
+        }
     }
+
+    /// Rows in each part but the last, which may be shorter, of a job of `rows` rows that takes
+    /// `weights` multiplications: one part for each processor, but none smaller than is worth
+    /// handing over. All rows if the job is not worth cutting.
+    fn part_rows(&self, rows: usize, weights: usize) -> usize {
+        let parts = self.crew.map_or(1, |crew| {
+            crew.processors()
+                .min(MAX_PARTS)
+                .min(weights / self.min_part.max(1))
+        });
+        rows.div_ceil(parts.max(1)).max(1)
+    }
+}
+
+/// `out = W x`, one row of `W` per output.
+fn matvec(buf: &[u8], span: Span, team: Team, x: &[i32], out: &mut [i32], sat: &mut u64) {
+    let rows = |first: usize, out: &mut [i32], sat: &mut u64| {
+        for (r, o) in out.iter_mut().enumerate() {
+            let sum = dot(buf, span, first + r, x);
+            *o = clamp_x((sum + (1 << (W_FRAC - 1))) >> W_FRAC, sat);
+        }
+    };
+    let each = team.part_rows(span.rows, span.elems());
+    if each >= out.len() {
+        return rows(0, out, sat);
+    }
+    let parts = out.len().div_ceil(each);
+    let mut chunks = out.chunks_mut(each);
+    // A part is taken once, so its lock is never waited for: it is how the borrow checker knows.
+    let work: [_; MAX_PARTS] =
+        core::array::from_fn(|_| SpinLock::new((chunks.next().unwrap_or_default(), 0u64)));
+    team.run(parts, &|part| {
+        let mut own = work[part].lock();
+        let (out, sat) = &mut *own;
+        rows(part * each, out, sat);
+    });
+    *sat += work.iter().map(|w| w.lock().1).sum::<u64>();
+}
+
+/// The row of `W x` with the largest value, the first of them if several share it.
+fn argmax_row(buf: &[u8], span: Span, team: Team, x: &[i32]) -> usize {
+    let each = team.part_rows(span.rows, span.elems());
+    let work: [SpinLock<(usize, i64)>; MAX_PARTS] =
+        core::array::from_fn(|_| SpinLock::new((0, i64::MIN)));
+    team.run(span.rows.div_ceil(each), &|part| {
+        let mut best = work[part].lock();
+        for r in part * each..((part + 1) * each).min(span.rows) {
+            let v = dot(buf, span, r, x);
+            if v > best.1 {
+                *best = (r, v);
+            }
+        }
+    });
+    // Parts lie in row order, so the first of equals is the lowest row here too.
+    let mut best = (0, i64::MIN);
+    for own in &work {
+        let own = *own.lock();
+        if own.1 > best.1 {
+            best = own;
+        }
+    }
+    best.0
+}
+
+/// One part of a layer's attention: some heads' output, and the room they compute in.
+struct Heads<'a> {
+    out: &'a mut [i32],
+    score: &'a mut [i64],
+    hacc: &'a mut [i64],
+    sat: u64,
 }
 
 /// Root-mean-square normalisation: `out = gain * x / sqrt(mean(x^2) + eps)`.
@@ -532,12 +614,12 @@ impl Engine {
             cat: zeroed(m.n_embd)?,
             gate: zeroed(m.n_ff)?,
             up: zeroed(m.n_ff)?,
-            row: zeroed(m.n_embd.max(m.n_ff))?,
+            team: Team::default(),
             on_blocks,
             kcache: zeroed(cache)?,
             vcache: zeroed(cache)?,
-            score: zeroed(ctx)?,
-            hacc: zeroed(m.head_dim)?,
+            score: zeroed(ctx * m.n_head.min(MAX_PARTS))?,
+            hacc: zeroed(m.head_dim * m.n_head.min(MAX_PARTS))?,
             sorted,
             esc: try_vec(ESCAPED_CAP)?,
             sym: try_vec(ESCAPED_CAP)?,
@@ -569,6 +651,16 @@ impl Engine {
             let _ = decode(src, span, |w| hash.update(&w.to_le_bytes()));
         }
         hash.finalize()
+    }
+
+    /// Compute products and attention across `crew` from now on, in parts of `min_part` weights up
+    /// ([`MIN_PART_WEIGHTS`] unless a test wants the smallest product cut). The tokens are the
+    /// ones a single processor computes.
+    pub fn employ(&mut self, crew: &'static Crew, min_part: usize) {
+        self.team = Team {
+            crew: Some(crew),
+            min_part,
+        };
     }
 
     /// Whether matrices are computed on their blocks (ADR-281).
@@ -746,7 +838,7 @@ impl Engine {
             cat,
             gate,
             up,
-            row: wrow,
+            team,
             kcache,
             vcache,
             score,
@@ -755,14 +847,14 @@ impl Engine {
             ..
         } = self;
         let (pos, ctx, eps, inv) = (*pos, *ctx, *eps, *inv_sqrt_head as i128);
+        let team = *team;
         let hd = m.head_dim;
         let kv_dim = m.n_head_kv * hd;
         let rep = m.n_head / m.n_head_kv;
 
-        row_q20(buf, m.token_embd, token as usize, wrow);
-        for (o, &w) in x.iter_mut().zip(wrow.iter()) {
-            *o = clamp_x(w as i64 >> (W_FRAC - X_FRAC), sat);
-        }
+        row_q20(buf, m.token_embd, token as usize, |i, w| {
+            x[i] = clamp_x(w as i64 >> (W_FRAC - X_FRAC), sat);
+        });
         for ((s, c), &t) in sin.iter_mut().zip(cos.iter_mut()).zip(theta.iter()) {
             (*s, *c) = sin_cos_q30(pos as i64 * t);
         }
@@ -771,11 +863,11 @@ impl Engine {
             let base = l * ctx * kv_dim;
             let here = base + pos * kv_dim;
             rmsnorm(tensor(buf, layer.attn_norm), eps, x, xn, sat);
-            matvec(buf, layer.attn_q, wrow, xn, q, sat);
+            matvec(buf, layer.attn_q, team, xn, q, sat);
             matvec(
                 buf,
                 layer.attn_k,
-                wrow,
+                team,
                 xn,
                 &mut kcache[here..here + kv_dim],
                 sat,
@@ -783,7 +875,7 @@ impl Engine {
             matvec(
                 buf,
                 layer.attn_v,
-                wrow,
+                team,
                 xn,
                 &mut vcache[here..here + kv_dim],
                 sat,
@@ -794,51 +886,71 @@ impl Engine {
             for head in kcache[here..here + kv_dim].chunks_exact_mut(hd) {
                 rotate(head, sin, cos, sat);
             }
-            for (h, out) in cat.chunks_exact_mut(hd).enumerate() {
-                // Several query heads share one key/value head.
-                let shared = (h / rep) * hd;
-                let qh = &q[h * hd..(h + 1) * hd];
-                let mut max = i64::MIN;
-                for (t, s) in score[..=pos].iter_mut().enumerate() {
-                    let at = base + t * kv_dim + shared;
-                    let dot: i64 = qh
-                        .iter()
-                        .zip(&kcache[at..at + hd])
-                        .map(|(&a, &b)| a as i64 * b as i64)
-                        .sum();
-                    // Q32 times 1/sqrt(head_dim) in Q30, kept at Q30.
-                    *s = ((dot as i128 * inv) >> (2 * X_FRAC)) as i64;
-                    max = max.max(*s);
-                }
-                let mut sum = 0i64;
-                for s in score[..=pos].iter_mut() {
-                    *s = exp_neg_q30(max - *s);
-                    sum += *s;
-                }
-                hacc.fill(0);
-                for (t, &e) in score[..=pos].iter().enumerate() {
-                    let p = (e << P_FRAC) / sum;
-                    let at = base + t * kv_dim + shared;
-                    for (a, &v) in hacc.iter_mut().zip(&vcache[at..at + hd]) {
-                        *a += p * v as i64;
+            // Every head reads the caches and writes its own stretch of `cat`. Each weighs every
+            // position's key and then its value.
+            let each = team.part_rows(m.n_head, 2 * m.n_head * hd * (pos + 1));
+            let mut outs = cat.chunks_mut(each * hd);
+            let mut scores = score.chunks_mut(ctx);
+            let mut haccs = hacc.chunks_mut(hd);
+            let work: [SpinLock<Heads>; MAX_PARTS] = core::array::from_fn(|_| {
+                SpinLock::new(Heads {
+                    out: outs.next().unwrap_or_default(),
+                    score: scores.next().unwrap_or_default(),
+                    hacc: haccs.next().unwrap_or_default(),
+                    sat: 0,
+                })
+            });
+            let (q_all, keys, values) = (&*q, &*kcache, &*vcache);
+            team.run(m.n_head.div_ceil(each), &|part| {
+                let own = &mut *work[part].lock();
+                for (i, out) in own.out.chunks_exact_mut(hd).enumerate() {
+                    let h = part * each + i;
+                    // Several query heads share one key/value head.
+                    let shared = (h / rep) * hd;
+                    let qh = &q_all[h * hd..(h + 1) * hd];
+                    let mut max = i64::MIN;
+                    for (t, s) in own.score[..=pos].iter_mut().enumerate() {
+                        let at = base + t * kv_dim + shared;
+                        let dot: i64 = qh
+                            .iter()
+                            .zip(&keys[at..at + hd])
+                            .map(|(&a, &b)| a as i64 * b as i64)
+                            .sum();
+                        // Q32 times 1/sqrt(head_dim) in Q30, kept at Q30.
+                        *s = ((dot as i128 * inv) >> (2 * X_FRAC)) as i64;
+                        max = max.max(*s);
+                    }
+                    let mut sum = 0i64;
+                    for s in own.score[..=pos].iter_mut() {
+                        *s = exp_neg_q30(max - *s);
+                        sum += *s;
+                    }
+                    own.hacc.fill(0);
+                    for (t, &e) in own.score[..=pos].iter().enumerate() {
+                        let p = (e << P_FRAC) / sum;
+                        let at = base + t * kv_dim + shared;
+                        for (a, &v) in own.hacc.iter_mut().zip(&values[at..at + hd]) {
+                            *a += p * v as i64;
+                        }
+                    }
+                    for (o, &a) in out.iter_mut().zip(own.hacc.iter()) {
+                        *o = clamp_x((a + (1 << (P_FRAC - 1))) >> P_FRAC, &mut own.sat);
                     }
                 }
-                for (o, &a) in out.iter_mut().zip(hacc.iter()) {
-                    *o = clamp_x((a + (1 << (P_FRAC - 1))) >> P_FRAC, sat);
-                }
-            }
-            matvec(buf, layer.attn_output, wrow, cat, r, sat);
+            });
+            *sat += work.iter().map(|w| w.lock().sat).sum::<u64>();
+            matvec(buf, layer.attn_output, team, cat, r, sat);
             for (o, &d) in x.iter_mut().zip(r.iter()) {
                 *o = clamp_x(*o as i64 + d as i64, sat);
             }
 
             rmsnorm(tensor(buf, layer.ffn_norm), eps, x, xn, sat);
-            matvec(buf, layer.ffn_gate, wrow, xn, gate, sat);
-            matvec(buf, layer.ffn_up, wrow, xn, up, sat);
+            matvec(buf, layer.ffn_gate, team, xn, gate, sat);
+            matvec(buf, layer.ffn_up, team, xn, up, sat);
             for (g, &u) in gate.iter_mut().zip(up.iter()) {
                 *g = clamp_x((silu(*g) * u as i64 + (1 << (X_FRAC - 1))) >> X_FRAC, sat);
             }
-            matvec(buf, layer.ffn_down, wrow, gate, r, sat);
+            matvec(buf, layer.ffn_down, team, gate, r, sat);
             for (o, &d) in x.iter_mut().zip(r.iter()) {
                 *o = clamp_x(*o as i64 + d as i64, sat);
             }
@@ -856,19 +968,12 @@ impl Engine {
             eps,
             x,
             xn,
-            row,
+            team,
             saturations,
             ..
         } = self;
         rmsnorm(tensor(buf, m.output_norm), *eps, x, xn, saturations);
-        let mut best = (0u32, i64::MIN);
-        for id in 0..m.output.rows {
-            let logit = dot(buf, m.output, id, row, xn);
-            if logit > best.1 {
-                best = (id as u32, logit);
-            }
-        }
-        best.0
+        argmax_row(buf, m.output, *team, xn) as u32
     }
 
     /// Answer `prompt`: start a fresh sequence, place the prompt, then emit up to `max_new`
@@ -958,7 +1063,7 @@ mod tests {
                         enc,
                     };
                     for r in 0..ROWS {
-                        row_q20(&buf, span, r, &mut row);
+                        row_q20(&buf, span, r, |i, w| row[i] = w);
                         let want: i64 =
                             row.iter().zip(&x).map(|(&w, &v)| w as i64 * v as i64).sum();
                         assert_eq!(

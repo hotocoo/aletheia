@@ -37,13 +37,16 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering
 use alloc::boxed::Box;
 
 use crate::frames;
+use crate::hal::ActiveHal;
 use crate::pit;
 use crate::vm;
+use kernel_core::crew::{Crew, Hooks};
 use kernel_core::sched::TaskContext;
 use kernel_core::shootdown::{Invalidation, TlbShootdown};
 use kernel_core::smpsched::{AffinityMask, Dispatch, SmpSched};
 use kernel_core::spine::{CapEngine, CapToken, Constraints, Scope, Target};
 use kernel_core::sync::SpinLock;
+use kernel_core::Hal;
 
 use x86_64::instructions::tlb;
 use x86_64::registers::control::{Cr0, Cr0Flags, Cr3, Cr4};
@@ -524,9 +527,51 @@ fn wait_until(deadline: u64, mut cond: impl FnMut() -> bool) -> bool {
     true
 }
 
+// --- The crew (ADR-283): what the other cores do once the suite is done ------------------------
+/// Exit status of a machine one of whose cores died inside a shared job.
+const EXIT_CREW_STUCK: i32 = 1240;
+
+/// The cores this module started, waiting for work instead of parked.
+pub static CREW: Crew = Crew::new(Hooks {
+    wake: crew_wake,
+    sleep: crew_sleep,
+    now_ns: || ActiveHal::ticks_to_ns(ActiveHal::timer_ticks()),
+    stuck: crew_stuck,
+});
+
+fn crew_wake() {
+    for (cpu, apic) in SEEN_APIC.iter().enumerate() {
+        // One by one, never "all but self": a processor that was not started has no interrupt
+        // table to take the vector with.
+        if ONLINE_MASK.load(Ordering::SeqCst) & (1 << cpu) != 0 {
+            lapic_send(
+                apic.load(Ordering::SeqCst) as u32,
+                ICR_FIXED | IPI_VECTOR as u32,
+            );
+        }
+    }
+}
+
+fn crew_sleep(ready: &dyn Fn() -> bool) {
+    use x86_64::instructions::interrupts;
+    // Interrupts are off while it looks and come on with the HLT itself, so a wake sent after the
+    // look ends the sleep.
+    if !ready() {
+        interrupts::enable_and_hlt();
+        interrupts::disable();
+    }
+}
+
+/// A core took a part of a product and never finished it: the answer cannot be completed, and the
+/// part still borrows it, so the machine stops and says why instead of hanging.
+fn crew_stuck() {
+    kprintln!("[smp] FATAL: a core never finished its part of a shared job");
+    ActiveHal::exit(EXIT_CREW_STUCK);
+}
+
 // --- AP code path --------------------------------------------------------------------------------
 /// Rust entry for a woken AP (from the trampoline: long mode on the shared CR3, IF=0, SP = its
-/// private stack). Never returns; parks in `hlt` when the suite completes.
+/// private stack). Never returns; joins [`CREW`] when the suite completes.
 #[no_mangle]
 pub extern "C" fn ap_entry() -> ! {
     let cpu = CUR_IDX.load(Ordering::Acquire);
@@ -653,6 +698,7 @@ pub extern "C" fn ap_entry() -> ! {
     DONE_SHOOTDOWN.fetch_add(1, Ordering::SeqCst);
 
     PARKED.fetch_add(1, Ordering::SeqCst);
+    CREW.serve(|| true);
     park();
 }
 

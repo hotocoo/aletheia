@@ -42,6 +42,7 @@ pub mod compositor;
 pub mod compress;
 pub mod conring;
 pub mod content;
+pub mod crew;
 pub mod crypto;
 pub mod deadva;
 pub mod desktop;

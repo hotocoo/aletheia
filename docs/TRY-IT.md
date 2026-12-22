@@ -109,7 +109,8 @@ QEMU's controllers, not under those hypervisors. What it is not: fast (scalar in
 unit, no GPU), or general (`llama`-architecture files in any of ggml's weight encodings, the
 K-quants and i-quants included (ADR-280); up to 8 MiB in the heap, and beyond it in frames taken
 from the page pool, decoded if they fit and computed on their blocks if not (ADR-281: the published
-19 MB TinyStories 15M runs on every CPU); anything else is refused by name).
+19 MB TinyStories 15M runs on every CPU); anything else is refused by name). Give the machine more
+processors (`-smp 4`) and all of them compute (ADR-283); a small model like this one gains little.
 
 The same engine answers over TCP when the MODEL asks for it (ADR-277). A network device alone
 opens nothing; one metadata key does, and `scripts/gguf-serve.py` writes it:

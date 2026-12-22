@@ -245,6 +245,7 @@ pub fn nvme_selftest() -> Result<u32, (u32, &'static str)> {
         crate::uart::putc,
         crate::heap::used_bytes,
         crate::heap::grow,
+        &crate::smp::CREW,
         &mut crate::netstatic::ModelDoor,
     );
     // The polled invariants first, unchanged: they prove the driver itself.
@@ -437,6 +438,7 @@ pub fn ahci_selftest() -> Result<u32, (u32, &'static str)> {
             crate::uart::putc,
             crate::heap::used_bytes,
             crate::heap::grow,
+            &crate::smp::CREW,
             &mut crate::netstatic::ModelDoor,
         );
     }

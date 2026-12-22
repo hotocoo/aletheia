@@ -1309,6 +1309,7 @@ pub extern "C" fn kmain() -> ! {
     kprintln!("");
     kprintln!("--- inference engine selftests (a transformer in integers, a model file read as hostile) ---");
     match kernel_core::infersuite::infer_suite(
+        &crate::smp::CREW,
         &mut || crate::heap::used_bytes(),
         |n, passed, name| {
             if passed {

@@ -29,6 +29,7 @@ use crate::frames;
 use crate::hal::ActiveHal;
 use crate::sbi;
 use crate::vm;
+use kernel_core::crew::{Crew, Hooks};
 use kernel_core::sched::TaskContext;
 use kernel_core::shootdown::{Invalidation, TlbShootdown};
 use kernel_core::smpsched::{AffinityMask, Dispatch, SmpSched};
@@ -192,9 +193,49 @@ fn sip_clear_ssip() {
     unsafe { asm!("csrc sip, {v}", v = in(reg) SIP_SSIP, options(nomem, nostack)) };
 }
 
+// --- The crew (ADR-283): what the other cores do once the suite is done ------------------------
+/// Exit status of a machine one of whose cores died inside a shared job.
+const EXIT_CREW_STUCK: i32 = 1240;
+
+/// The cores this module started, waiting for work instead of parked.
+pub static CREW: Crew = Crew::new(Hooks {
+    wake: crew_wake,
+    sleep: crew_sleep,
+    now_ns: || ActiveHal::ticks_to_ns(ActiveHal::timer_ticks()),
+    stuck: crew_stuck,
+});
+
+fn crew_wake() {
+    // Every hart that joined, never this one: the crew is woken by the boot hart alone.
+    sbi::send_ipi(ONLINE_MASK.load(Ordering::SeqCst), 0);
+}
+
+fn crew_sleep(ready: &dyn Fn() -> bool) {
+    // Cleared BEFORE the look: an IPI sent after it leaves SSIP pending, and WFI returns at once.
+    sip_clear_ssip();
+    if !ready() {
+        // SAFETY: WFI returns when an interrupt enabled in `sie` is pending, taken or not.
+        unsafe { asm!("wfi", options(nostack)) };
+    }
+}
+
+/// Let a pending software interrupt end this hart's WFI. `sstatus.SIE` stays clear, so it is
+/// never taken as a trap.
+fn crew_enlist() {
+    // SAFETY: sets one enable bit in this hart's own `sie`.
+    unsafe { asm!("csrs sie, {v}", v = in(reg) SIP_SSIP, options(nomem, nostack)) };
+}
+
+/// A core took a part of a product and never finished it: the answer cannot be completed, and the
+/// part still borrows it, so the machine stops and says why instead of hanging.
+fn crew_stuck() {
+    kprintln!("[smp] FATAL: a core never finished its part of a shared job");
+    ActiveHal::exit(EXIT_CREW_STUCK);
+}
+
 // --- Secondary-hart code path ------------------------------------------------------------------
 /// Rust entry for a started hart (from `_secondary_start`: satp=0, SIE masked, SP = private
-/// stack, a0 = hartid). Never returns; parks in WFI when the suite completes.
+/// stack, a0 = hartid). Never returns; joins [`CREW`] when the suite completes.
 #[no_mangle]
 pub extern "C" fn ksecondary(hartid: u64) -> ! {
     let hart = hartid as usize;
@@ -325,6 +366,8 @@ pub extern "C" fn ksecondary(hartid: u64) -> ! {
     DONE_SHOOTDOWN.fetch_add(1, Ordering::SeqCst);
 
     PARKED.fetch_add(1, Ordering::SeqCst);
+    crew_enlist();
+    CREW.serve(|| true);
     loop {
         // SAFETY: WFI in a loop is the architectural idle park.
         unsafe { asm!("wfi", options(nomem, nostack)) };

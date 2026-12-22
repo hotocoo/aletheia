@@ -40,7 +40,7 @@ data structures, drivers' logic and all protocol code are plain safe-or-reviewed
 | `kernel/src/main.rs` | 2 | entry hand-off from the `_start` stub; boot stack/exception-level setup |
 | `kernel/src/semihosting.rs` | 2 | ARM semihosting call sequence (HLT instruction) |
 | `kernel/src/shellio.rs` | 1 | the PSCI `SYSTEM_RESET` call behind `reboot` (the idle's `wfi` moved to `conirq.rs`, ADR-180) |
-| `kernel/src/smp.rs` | 6 | secondary-CPU startup trampoline, PSCI CPU_ON conduit, IPI dispatch |
+| `kernel/src/smp.rs` | 8 | secondary-CPU startup trampoline, PSCI CPU_ON conduit, IPI dispatch, the crew's SEV and WFE (ADR-283) |
 | `kernel/src/usermode.rs` | 9 | EL0 transition eret frames, syscall entry/return, context switch |
 | `kernel/src/virtio.rs` | 1 | MMIO notify write with device-memory fence |
 | `kernel/src/vm.rs` | 13 | TTBR0 load, TLBI shootdown variants, DSB/ISB barriers, descriptor walks |
@@ -51,7 +51,7 @@ data structures, drivers' logic and all protocol code are plain safe-or-reviewed
 | `kernel-riscv64/src/exit.rs` | 1 | QEMU test-finish exit path |
 | `kernel-riscv64/src/main.rs` | 1 | entry hand-off from the SBI-booted start stub |
 | `kernel-riscv64/src/sbi.rs` | 2 | SBI ecall wrappers (console putchar, system reset) |
-| `kernel-riscv64/src/smp.rs` | 6 | secondary hart start via SBI HSM, IPI via CLINT/SSIP |
+| `kernel-riscv64/src/smp.rs` | 8 | secondary hart start via SBI HSM, IPI via CLINT/SSIP, the crew's WFI and its `sie.SSIE` (ADR-283) |
 | `kernel-riscv64/src/trap.rs` | 5 | stvec vector stubs, scause/seepage-free save/restore frames |
 | `kernel-riscv64/src/usermode.rs` | 13 | U-mode transition sret frames, syscall trampolines; the console's `tasks` run (ADR-199): `csrrw sie, zero` to mask every interrupt source for the run, `csrw sie` to restore it; `SYS_WRITE_CONSOLE` (ADR-204): `csrs sstatus, SUM` so S-mode may read the program's page for exactly the copy, `csrc sstatus, SUM` after |
 | `userland/src/sys.rs` | 6 | the program side of the syscall ABI (ADR-205): one trap instruction per CPU (`svc #0`, `ecall`, `int 0x80`) with the number and two arguments in the registers the kernel reads, and the four-argument form for `SYS_FS_READ` (ADR-207: x0..x3, a0..a3, rdi/rsi/rdx/r10) |

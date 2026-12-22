@@ -24,8 +24,9 @@ use core::fmt::{self, Write};
 
 use alloc::vec::Vec;
 
+use crate::crew::Crew;
 use crate::gguf::{self, ModelRefusal, ServeKey, MAGIC};
-use crate::infer::{Engine, Generated, InferRefusal, PROMPT_CAP};
+use crate::infer::{Engine, Generated, InferRefusal, MIN_PART_WEIGHTS, PROMPT_CAP};
 use crate::storage::{BlockDevice, BLOCK_SIZE};
 use crate::tcpconn::{Connection, TcpState};
 use crate::tcpnet::{Answer, LinkError, ServePlan, ServerLink};
@@ -82,6 +83,10 @@ pub trait Machine {
     /// (ADR-281). A machine that cannot answers `false` and the model is held to [`MODEL_CAP`].
     fn grow(&mut self, _bytes: usize) -> bool {
         false
+    }
+    /// The machine's other processors, if it started any (ADR-283).
+    fn crew(&self) -> Option<&'static Crew> {
+        None
     }
 }
 
@@ -247,6 +252,8 @@ impl fmt::Display for Digest<'_> {
 /// Answer one prompt on the serial line and report what it cost.
 fn answer(engine: &mut Engine, m: &mut impl Machine, prompt: &[u8]) {
     let clamps = engine.saturations;
+    let helped = |m: &dyn Machine| m.crew().map_or(0, Crew::helped);
+    let parts = helped(m);
     let heap = m.used_bytes();
     let started = m.now_ns();
     let result = speak(engine, prompt, &mut |bytes| m.output(bytes));
@@ -256,12 +263,14 @@ fn answer(engine: &mut Engine, m: &mut impl Machine, prompt: &[u8]) {
         Ok(done) => {
             let allocated = m.used_bytes().saturating_sub(heap);
             let clamps = engine.saturations - clamps;
+            let parts = helped(m) - parts;
             let _ = writeln!(
                 Out(m),
-                "[infer] {}, {} ms, {} tokens/s, {} B allocated, {} clamps, digest {}",
+                "[infer] {}, {} ms, {} tokens/s, {} parts by other processors, {} B allocated, {} clamps, digest {}",
                 Cost(&done),
                 ms,
                 done.new_tokens as u64 * MS_PER_S / ms,
+                parts,
                 allocated,
                 clamps,
                 Digest(&done.digest),
@@ -642,6 +651,25 @@ fn serve(
     }
 }
 
+/// Put the machine's other processors to work on the model (ADR-283), once they have shown they
+/// can all stand in one job. A crew that cannot is not used, and the machine says so.
+fn muster(engine: &mut Engine, m: &mut impl Machine) {
+    let Some(crew) = m.crew().filter(|crew| crew.processors() > 1) else {
+        let _ = writeln!(Out(m), "[infer] computed by 1 processor");
+        return;
+    };
+    let processors = crew.processors();
+    if crew.muster() {
+        engine.employ(crew, MIN_PART_WEIGHTS);
+        let _ = writeln!(Out(m), "[infer] computed by {processors} processors");
+    } else {
+        let _ = writeln!(
+            Out(m),
+            "[infer] PROCESSORS REFUSED: {processors} did not meet in one job - computed by 1 processor"
+        );
+    }
+}
+
 /// Be the inference engine for the model on `dev`: load it, say what it is, and serve. Returns
 /// when the line closes, or at once with the reason if the model is refused — in which case
 /// nothing on the volume has been written, here or anywhere.
@@ -692,6 +720,7 @@ pub fn run(
         Out(m),
         "[infer] loaded in {ms} ms, {used} B taken, weights {held}"
     );
+    muster(&mut engine, m);
     let server = open_door(&engine, m, door);
     let _ = writeln!(Out(m), "[infer] READY");
     serve(&mut engine, m, door, server);
@@ -704,6 +733,7 @@ struct Console<H: Hal> {
     putc: fn(u8),
     used_bytes: fn() -> usize,
     grow: fn(usize) -> bool,
+    crew: &'static Crew,
     hal: core::marker::PhantomData<H>,
 }
 
@@ -728,6 +758,9 @@ impl<H: Hal> Machine for Console<H> {
     fn grow(&mut self, bytes: usize) -> bool {
         (self.grow)(bytes)
     }
+    fn crew(&self) -> Option<&'static Crew> {
+        Some(self.crew)
+    }
 }
 
 /// The kernels' entry: if `dev` holds a model, this machine is its inference engine from here
@@ -738,6 +771,7 @@ pub fn enter_if_model<H: Hal>(
     putc: fn(u8),
     used_bytes: fn() -> usize,
     grow: fn(usize) -> bool,
+    crew: &'static Crew,
     door: &mut dyn Door,
 ) {
     if !volume_is_model(dev) {
@@ -748,6 +782,7 @@ pub fn enter_if_model<H: Hal>(
         putc,
         used_bytes,
         grow,
+        crew,
         hal: core::marker::PhantomData,
     };
     match run(dev, &mut console, door) {

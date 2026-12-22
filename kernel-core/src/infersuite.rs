@@ -9,6 +9,7 @@
 
 use alloc::vec::Vec;
 
+use crate::crew::Crew;
 use crate::crypto::Sha256;
 use crate::fixmath::{
     exp_neg_q30, f32_bits_to_fixed, fixed_to_f32_bits, isqrt_u64, sin_cos_q30, HALF_PI_Q30,
@@ -402,6 +403,7 @@ fn patched(model: &[u8], at: usize, bytes: &[u8]) -> Vec<u8> {
 /// The inference engine's contract. `used_bytes` reports the CALLER's heap watermark, because
 /// a claim about allocation has to be measured where the allocation happens.
 pub fn infer_suite(
+    crew: &'static Crew,
     used_bytes: &mut dyn FnMut() -> usize,
     mut report: impl FnMut(u32, bool, &'static str),
 ) -> Result<u32, (u32, &'static str)> {
@@ -818,6 +820,35 @@ pub fn infer_suite(
         check!(
             same,
             "infer: a model computed on its blocks is the model decoded, allocating nothing"
+        );
+    }
+
+    // 18 — every processor the machine started works on one model (ADR-283): they stand in one
+    // job at the same moment, and a model whose every product is cut between them gives the
+    // tokens and the clamps one processor gives, allocating nothing.
+    {
+        let mut same = crew.muster();
+        for enc in FIXTURE_DRAWN {
+            let file = build_stored(SEED, Stored::As(enc));
+            let (Ok(mut alone), Ok(mut shared)) = (
+                Engine::load_on_blocks(file.clone(), N_CTX),
+                Engine::load_on_blocks(file, N_CTX),
+            ) else {
+                same = false;
+                break;
+            };
+            shared.employ(crew, 1);
+            let want = alone.generate(PINNED_PROMPT, PINNED_TOKENS, |_| {});
+            let before = used_bytes();
+            let got = shared.generate(PINNED_PROMPT, PINNED_TOKENS, |_| {});
+            same &= used_bytes() == before
+                && want.is_ok()
+                && got == want
+                && shared.saturations == alone.saturations;
+        }
+        check!(
+            same,
+            "infer: a model computed by every processor is the model computed by one"
         );
     }
 

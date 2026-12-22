@@ -30,6 +30,9 @@
 # and, where the decoded copy does not fit, computes on the blocks; the line it prints says which.
 # The answer must carry the digest the host computes.
 #
+# Every processor (ADR-283): each machine has four, all of them must be at work on the model, and
+# the others must have done parts of the large model's answer.
+#
 # What must NOT appear is checked too: no console prompt, no block-device suite, no file system.
 # With a model on its first volume the machine is an inference engine and nothing else.
 set -uo pipefail
@@ -170,17 +173,25 @@ until_exit() {
 fail=0
 declare -a RESULTS=()
 
+# Every machine here is booted with PROCESSORS processors, and every one must be at work (ADR-283).
+# A digest alone would not notice a crew that never came: the boot processor would do it all.
+PROCESSORS=4
+check_crew() {
+  grep -aq "\[infer\] computed by $PROCESSORS processors" "$2" || { echo "  FAIL [$1] the machine's $PROCESSORS processors are not all at work on the model"; return 1; }
+}
+
 check_served() {
   local label="$1" log="$2" image="$3" before="$4" blocks="$5" bad=0
   grep -aq "\[infer\] MODEL VOLUME: $blocks blocks - this machine is an inference engine" "$log" || { echo "  FAIL [$label] the model volume was not recognised"; bad=1; }
   grep -aq "\[infer\] model: llama, 5 layers x 64 wide, 8 heads (4 key/value), vocabulary 512, context 512 of 2048" "$log" || { echo "  FAIL [$label] the model was not described as the file describes it"; bad=1; }
+  check_crew "$label" "$log" || bad=1
   grep -aq "\[infer\] READY" "$log" || { echo "  FAIL [$label] the engine never became ready"; bad=1; }
   grep -aq "^| , there was a little girl named Lily\." "$log" || { echo "  FAIL [$label] the model's answer did not come back behind its mark"; bad=1; }
   grep -aq "\[infer\] 5 prompt + 507 new tokens, stop ContextFull, .* 0 B allocated, 0 clamps, digest $DIGEST" "$log" || { echo "  FAIL [$label] the answer is not the host's, token for token, or generating it allocated"; bad=1; }
   grep -aq "\[infer\] refused: PromptTooLong" "$log" || { echo "  FAIL [$label] a line longer than the engine reads was not refused by name"; bad=1; }
   grep -aq "aletheia> \|interactive console\|\[virtio\] ALL\|VIRTIO-BLK INVARIANTS" "$log" && { echo "  FAIL [$label] an operating system started beside the engine"; bad=1; }
   [ "$(sha "$image")" = "$before" ] || { echo "  FAIL [$label] the model volume was written to"; bad=1; }
-  grep -a "\[infer\] loaded in\|\[infer\] 5 prompt" "$log" | sed "s/^/  [$label] /"
+  grep -a "\[infer\] loaded in\|\[infer\] computed by\|\[infer\] 5 prompt" "$log" | sed "s/^/  [$label] /"
   return $bad
 }
 
@@ -189,10 +200,11 @@ check_q4() {
   local label="$1" log="$2" before="$3" bad=0
   grep -aq "\[infer\] MODEL VOLUME: $(blocks_of "$Q4") blocks - this machine is an inference engine" "$log" || { echo "  FAIL [$label] the Q4_0 model volume was not recognised"; bad=1; }
   grep -aq "\[infer\] READY" "$log" || { echo "  FAIL [$label] the engine never became ready on the Q4_0 model"; bad=1; }
+  check_crew "$label" "$log" || bad=1
   grep -aqF "| $Q4_OPENS" "$log" || { echo "  FAIL [$label] the Q4_0 model's answer did not come back behind its mark"; bad=1; }
   grep -aq "\[infer\] 5 prompt + 507 new tokens, stop ContextFull, .* 0 B allocated, 0 clamps, digest $Q4_DIGEST" "$log" || { echo "  FAIL [$label] the Q4_0 answer is not the host's, token for token, or generating it allocated"; bad=1; }
   [ "$(sha "$Q4")" = "$before" ] || { echo "  FAIL [$label] the Q4_0 volume was written to"; bad=1; }
-  grep -a "\[infer\] loaded in\|\[infer\] 5 prompt" "$log" | sed "s/^/  [$label q4_0] /"
+  grep -a "\[infer\] loaded in\|\[infer\] computed by\|\[infer\] 5 prompt" "$log" | sed "s/^/  [$label q4_0] /"
   return $bad
 }
 
@@ -202,10 +214,12 @@ check_large() {
   grep -aq "\[infer\] MODEL VOLUME: $(blocks_of "$LARGE") blocks - this machine is an inference engine" "$log" || { echo "  FAIL [$label] the large model's volume was not recognised"; bad=1; }
   grep -aq "\[infer\] model: llama, 6 layers x 288 wide, 6 heads (6 key/value), vocabulary 32000, context 128 of 128" "$log" || { echo "  FAIL [$label] the large model was not described as the file describes it"; bad=1; }
   grep -aEq "\[infer\] loaded in [0-9]+ ms, [0-9]+ B taken, weights $held" "$log" || { echo "  FAIL [$label] the large model was not loaded with its weights $held"; bad=1; }
+  check_crew "$label" "$log" || bad=1
+  grep -aEq "tokens/s, [1-9][0-9]* parts by other processors, " "$log" || { echo "  FAIL [$label] the other processors did no part of the large model's answer"; bad=1; }
   grep -aqF "| $LARGE_OPENS" "$log" || { echo "  FAIL [$label] the large model's answer did not come back behind its mark"; bad=1; }
   grep -aq "\[infer\] 5 prompt + 123 new tokens, stop ContextFull, .* 0 B allocated, 0 clamps, digest $LARGE_DIGEST" "$log" || { echo "  FAIL [$label] the large model's answer is not the host's, token for token, or generating it allocated"; bad=1; }
   [ "$(sha "$LARGE")" = "$before" ] || { echo "  FAIL [$label] the large model's volume was written to"; bad=1; }
-  grep -a "\[infer\] loaded in\|\[infer\] 5 prompt" "$log" | sed "s/^/  [$label 15M] /"
+  grep -a "\[infer\] loaded in\|\[infer\] computed by\|\[infer\] 5 prompt" "$log" | sed "s/^/  [$label 15M] /"
   return $bad
 }
 

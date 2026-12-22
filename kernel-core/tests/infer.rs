@@ -3,13 +3,14 @@
 //! llama.cpp answers for a real model (`docs/evidence/infer001/`).
 
 use kernel_core::appliance::{self, Door, Input, Machine, NoDoor, PROMPT};
+use kernel_core::crew::{Crew, Hooks};
 use kernel_core::crypto::sha256;
 use kernel_core::fixmath::{
     exp_neg_q30, f32_bits_to_fixed, fixed_to_f32_bits, isqrt_u64, sin_cos_q30, ONE_Q30,
 };
 use kernel_core::ggmlquant::decode_block;
 use kernel_core::gguf::{self, Encoding, ModelRefusal};
-use kernel_core::infer::{Engine, Stop, PROMPT_CAP, W_FRAC};
+use kernel_core::infer::{Engine, Stop, MIN_PART_WEIGHTS, PROMPT_CAP, W_FRAC};
 use kernel_core::infersuite::{build_model, build_stored, infer_suite, Stored, N_CTX, SEED};
 use kernel_core::storage::{BlockDevice, MemBlockDevice, StorageError, BLOCK_SIZE};
 use kernel_core::tcpnet::{dialer, ServerLink};
@@ -310,7 +311,7 @@ fn generating_on_the_real_model_allocates_nothing() {
 #[test]
 fn the_boot_suite_passes_on_the_host_too() {
     let mut names = Vec::new();
-    let n = infer_suite(&mut allocated, |_, passed, name| {
+    let n = infer_suite(crew(3), &mut allocated, |_, passed, name| {
         assert!(passed, "inference invariant failed on the host: {name}");
         names.push(name);
     })
@@ -899,6 +900,60 @@ fn a_model_computed_on_its_blocks_is_the_model_decoded() {
         );
         assert_eq!(got, want, "case {i}");
     }
+}
+
+/// `members` host threads standing in for a machine's other processors, for as long as the test
+/// binary runs.
+fn crew(members: usize) -> &'static Crew {
+    let crew: &'static Crew = Box::leak(Box::new(Crew::new(Hooks {
+        wake: || {},
+        sleep: |_| std::thread::sleep(std::time::Duration::from_micros(50)),
+        now_ns: || 0,
+        stuck: || {},
+    })));
+    for _ in 0..members {
+        std::thread::spawn(|| crew.serve(|| true));
+    }
+    while crew.processors() < members + 1 {
+        std::thread::yield_now();
+    }
+    crew
+}
+
+/// Who computes a row changes nothing (ADR-283): the real models give the tokens and clamps of one
+/// processor when their products are cut between several, whatever the number, at the size the
+/// machines cut at and at the smallest there is, and the caller still allocates nothing.
+#[test]
+fn a_model_computed_by_several_processors_is_the_model_computed_by_one() {
+    const PROMPT: &[u8] = b"Once upon a time";
+    for (path, tokens) in [(MODEL, 24), (LARGE, LARGE_TOKENS)] {
+        let file = std::fs::read(path).unwrap();
+        let mut e = Engine::load_on_blocks(file, CTX).unwrap();
+        let want = e.generate(PROMPT, tokens, |_| {}).unwrap();
+        let clamps = e.saturations;
+        for (members, min_part) in [(1, MIN_PART_WEIGHTS), (3, MIN_PART_WEIGHTS), (6, 1)] {
+            let crew = crew(members);
+            e.employ(crew, min_part);
+            let before = allocated();
+            let got = e.generate(PROMPT, tokens, |_| {}).unwrap();
+            assert_eq!(allocated(), before, "{path}, {members} members");
+            assert_eq!(got, want, "{path}, {members} members");
+            assert_eq!(e.saturations, clamps, "{path}: no clamp before, none after");
+            // The small model can be over before a sleeping thread wakes; the large one cannot.
+            if path == LARGE {
+                assert!(crew.helped() > 0, "{members} members did nothing");
+            }
+        }
+    }
+}
+
+/// Equal largest values: the first row wins however the rows are cut, as a greedy sampler picks.
+#[test]
+fn a_tie_across_processors_goes_to_the_first_row() {
+    let mut e = Engine::load(build_model(SEED), N_CTX).unwrap();
+    e.employ(crew(2), 1);
+    // Nothing placed: the state is zero, so every row's value is zero and all of them tie.
+    assert_eq!(e.argmax(), 0);
 }
 
 /// What the live gate holds every CPU to on the model larger than the heap: the host's answer
