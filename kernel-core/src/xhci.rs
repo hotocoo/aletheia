@@ -6,7 +6,9 @@
 //!
 //! Register offsets, bit positions, TRB layouts and context layouts follow the eXtensible Host
 //! Controller Interface specification, revision 1.2 (section named per constant); USB requests and
-//! descriptors follow USB 2.0 chapter 9 and the HID 1.11 boot protocol (appendix B). One hub tier is driven (USB 2.0 chapter 11, ADR-298). The VM gates
+//! descriptors follow USB 2.0 chapter 9 and the HID 1.11 boot protocol (appendix B). One hub tier
+//! is driven (USB 2.0 chapter 11, ADR-298).
+//! The VM gates
 //! drive QEMU's `qemu-xhci` with a `usb-kbd` attached.
 //!
 //! The driver is generic over [`NvmeRegs`] (32/64-bit register access to a BAR; the same seam the
@@ -411,10 +413,12 @@ pub struct Xhci<H: VirtioHal, R: NvmeRegs> {
     port_events: u64,
     /// A Port Status Change event was seen and the ports have not been read since.
     rescan: bool,
-    /// Per bank: input context, output context, EP0 ring, interrupt ring and buffer,
+    /// The one device's input context, output context, EP0 ring, interrupt ring and buffer,
     /// allocated at bring-up so a later attach needs no new frame and no wider IOMMU grant.
+    /// One such set per bank: the keyboard (or device being enumerated) and the hub.
     frames: [[usize; 5]; 2],
-    /// Per bank: the device slot enabled, or 0.
+    /// The device slot that is enabled, or 0.
+    /// One per bank.
     slot: [u8; 2],
     hub: Option<Hub>,
     /// Per bank: the slot and endpoint of its interrupt transfer, and its completion when that
@@ -688,6 +692,7 @@ impl<H: VirtioHal, R: NvmeRegs> Xhci<H, R> {
     /// The next event of `kind`, noting Port Status Change events on the way. While a command is
     /// awaited, a transfer event is a dying device's last word and is dropped; any other event is
     /// refused. The budget is checked on every turn, so a flood of events cannot extend it.
+    /// A completion of a watched interrupt transfer is held for its owner, not dropped or refused.
     fn wait_event(&mut self, kind: u32) -> Result<Trb, XhciError> {
         let started = H::now_ns();
         loop {
@@ -729,9 +734,9 @@ impl<H: VirtioHal, R: NvmeRegs> Xhci<H, R> {
         );
     }
 
-    /// Disable the enabled device slot, if any, and forget its context. On success the controller
-    /// no longer touches the device frames; on failure it may, and the caller halts it. A held
-    /// hub keeps its own slot ([`Self::release_hub`]).
+    /// Disable the enabled slot, if any, and forget its context. On success the controller no
+    /// longer touches the device frames; on failure it may, and the caller halts it.
+    /// A held hub keeps its own slot ([`Self::release_hub`]).
     pub fn release(&mut self) -> Result<(), XhciError> {
         self.release_bank(DEV)
     }
@@ -1156,9 +1161,9 @@ impl<H: VirtioHal, R: NvmeRegs> Xhci<H, R> {
         Ok(r)
     }
 
-    /// Address the device on root port `port` and configure it as a boot keyboard, or as a hub that
-    /// is held (`Ok(None)`). After an error the slot may still be enabled;
-    /// [`Self::release`] ends it.
+    /// Address the device on `port` and configure it as a boot keyboard. After an error the slot
+    /// may still be enabled; [`Self::release`] ends it.
+    /// A hub is configured and held instead (`Ok(None)`).
     ///
     /// # Safety
     /// The controller must be running (after [`Self::init`]).
@@ -1443,11 +1448,11 @@ impl<H: VirtioHal, R: NvmeRegs> Xhci<H, R> {
     }
 
     /// Try each connected root port in turn and configure the first HID boot keyboard found. A
-    /// device that is not a boot keyboard (a mouse, a hub, a disk) is passed over, not failed: this
-    /// runs on machines that are not our gates (ADR-228). One that refuses is released and does
-    /// not stop the search. The first hub is held, and the ports behind it are searched.
-    /// `Ok(None)` = no keyboard connected; an error names the first stage
+    /// device that is not a boot keyboard (a mouse, a hub, a disk) is passed over, not failed:
+    /// this runs on machines that are not gates (ADR-228). One that refuses is released and does
+    /// not stop the search. `Ok(None)` = no keyboard connected; an error names the first stage
     /// that refused, when no later port held a keyboard.
+    /// The first hub is held, and the ports behind it are searched.
     ///
     /// # Safety
     /// The controller must be running (after [`Self::init`]).
@@ -1505,7 +1510,10 @@ impl<H: VirtioHal, R: NvmeRegs> Drop for Xhci<H, R> {
 fn passed_over(e: XhciError) -> bool {
     matches!(
         e,
-        XhciError::NotKeyboard | XhciError::HubTier | XhciError::SecondHub
+        XhciError::NotKeyboard
+            | XhciError::HubTier
+            | XhciError::SecondHub
+            | XhciError::UnsupportedHub
     )
 }
 
@@ -2055,7 +2063,7 @@ impl<H: VirtioHal, R: NvmeRegs> KeyboardInput<H, R> {
         }
     }
 
-    /// Let the keyboard go: release held keys, disable its slot, and look again at every
+    /// Let the keyboard go: release its held keys, disable its slot, and look again at every
     /// other connected port, where a second keyboard may have been waiting.
     fn detach(&mut self) {
         let Some(kb) = self.kb.take() else {

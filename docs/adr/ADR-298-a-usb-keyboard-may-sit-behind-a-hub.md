@@ -50,12 +50,22 @@ docking station, was passed over as a device that is not a keyboard.
   the keyboard from its hub port and puts one back, then three times pulls the hub with the
   keyboard on it and puts both back, typing after each, and last puts a hub behind the hub, which
   is refused by name while the first hub goes on working. All pass, with the older legs.
+* **Negative controls, host simulation only** (none was run in QEMU). Each change to the driver
+  fails at least one test: no route string (boot find, keystroke during a hub request, cycles,
+  high-speed translator); no Hub bit (both Slot Context tests); no TT fields, and no think time
+  (the high-speed translator test); no held completions (the keystroke during a hub request); no
+  port bound (the lying hub); a dropped hub keeping its keyboard, or being retried (the hub that
+  turns bad).
 
 ## What this is not
 
 * One hub tier. No second hub, so an empty hub taken first leaves a keyboard behind another hub
   unseen. A hub plugged in while a root port keyboard is bound is set up only after that keyboard
   leaves.
+* The boot suite now sets up every USB 2 hub it meets. One that times out or misdescribes itself
+  fails the suite where it used to be passed over, and only QEMU's hub was run.
+* Nothing shows that QEMU notices a missing Hub bit or Number of Ports, so those rest on the host
+  simulation alone, as the second-hub refusal is not tested at all.
 * QEMU's `usb-hub` is a full-speed USB 1.1 hub. High-speed hubs, transaction translators, think
   time and split transfers were run against the host simulation only, which was written from the
   same reading of the specification as the driver.

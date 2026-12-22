@@ -1328,7 +1328,9 @@ fn a_hub_that_lies_is_given_up_and_holds_no_slot() {
     ];
     for (i, f) in bad.into_iter().enumerate() {
         let (mut x, regs) = up(f);
-        assert!(unsafe { x.bind_keyboard() }.is_err(), "case {i}");
+        // A hub this driver does not drive is passed over at boot (ADR-228); one that lies fails.
+        let passed = matches!(i, 0..=2 | 7);
+        assert_eq!(unsafe { x.bind_keyboard() }.is_ok(), passed, "case {i}");
         assert_eq!(regs.0.borrow().slots, 0, "case {i}");
         let mut input = KeyboardInput::new(x, None);
         let speed = regs.0.borrow().f.hub.unwrap();
@@ -1367,7 +1369,7 @@ fn a_port_that_never_resets_costs_the_device_not_the_hub() {
 }
 
 #[test]
-fn a_second_tier_and_a_second_hub_are_refused_by_name() {
+fn a_second_tier_is_refused_by_name() {
     let (mut input, regs) = hubbed(Faults {
         child_is_hub: true,
         ..hub(1)
