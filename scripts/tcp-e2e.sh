@@ -92,7 +92,9 @@ import socket, sys, time
 
 port, silent, knock = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3].encode()
 held = [socket.create_connection(("127.0.0.1", port), timeout=10) for _ in range(silent)]
-time.sleep(1)                      # the forward dials the guest: let the silent ones get there first
+# Past the guest's grace for a silent peer (tcpnet::REQUEST_GRACE_RTOS, 3 s), so the fifth's first
+# SYN already finds one that gives way instead of waiting on the forward's retransmission.
+time.sleep(5)
 data = b""
 try:
     c = socket.create_connection(("127.0.0.1", port), timeout=10)

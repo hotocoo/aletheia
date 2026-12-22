@@ -53,7 +53,9 @@ and sent nothing still held every slot for up to 30 s each, and one address coul
   any byte as progress, no share rule, a share of one, the answered peer evictable or unmarked, no
   reset, computing counted, no cookie when full, the mode's door without a key) and failed.
 * `scripts/tcp-e2e.sh`: four host connections stay silent and a fifth sends a line and must be
-  answered inside the guest's own wait.
+  answered inside the guest's own wait. It passed on aarch64, RISC-V, x86-64 virtio-net and x86-64
+  e1000, and failed on aarch64 with the eviction on acknowledgement removed (the other legs were
+  not run broken).
 
 ## What this is not
 
