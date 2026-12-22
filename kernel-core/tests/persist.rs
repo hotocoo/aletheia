@@ -159,7 +159,9 @@ fn a_corrupt_store_is_refused_rather_than_silently_replaced() {
     assert!(
         matches!(
             err,
-            PersistError::ContentHashMismatch
+            // The filesystem's checksum sees it before any layer above (ADR-288).
+            PersistError::Fs(kernel_core::fs::FsError::Damaged(_))
+                | PersistError::ContentHashMismatch
                 | PersistError::Truncated
                 | PersistError::BadFormat
                 | PersistError::UnknownEntityType

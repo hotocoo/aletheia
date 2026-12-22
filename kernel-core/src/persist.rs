@@ -500,7 +500,19 @@ pub fn selftest_on<D: BlockDevice, F: FnMut(usize, bool, &str)>(
     let wrote = dev.write_block(entry.start, &blk).is_ok() && dev.flush().is_ok();
     check!(
         "persist: a single flipped content byte is REFUSED, not restored (content address re-verified)",
-        read_ok && wrote && matches!(load(&fs, dev), Err(PersistError::ContentHashMismatch))
+        read_ok
+            && wrote
+            && matches!(
+                load(&fs, dev),
+                Err(PersistError::Fs(FsError::Damaged(_)))
+            )
+            && {
+                // The filesystem refuses the block first (ADR-288), so the content address is
+                // proved on the record itself.
+                let mut content_bad = encode(&store);
+                content_bad[HDR_LEN + ENT_FIXED] ^= 0x01;
+                matches!(decode(&content_bad), Err(PersistError::ContentHashMismatch))
+            }
     );
 
     // A flipped METADATA byte (an id) is caught by the record checksum, not by any content hash.

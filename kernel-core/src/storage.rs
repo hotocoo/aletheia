@@ -112,9 +112,12 @@ impl<D: BlockDevice + ?Sized> BlockDevice for &mut D {
     }
 }
 
+/// The FNV-1a 64-bit offset basis: the seed of a fresh checksum.
+pub(crate) const FNV_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+
 /// FNV-1a over a byte stream — a small dependency-free integrity check. Sufficient to detect the
 /// bit-level tearing a crash causes in the hosted proof; a production build would use CRC32C/SHA.
-fn fnv1a(seed: u64, bytes: &[u8]) -> u64 {
+pub(crate) fn fnv1a(seed: u64, bytes: &[u8]) -> u64 {
     let mut h = seed;
     for &b in bytes {
         h ^= b as u64;
@@ -180,7 +183,7 @@ impl Journal {
         }
         // Checksum covers the record header (everything but the checksum field) AND the journal
         // payload, so a torn record OR a torn journal block is detected as uncommitted.
-        let mut ck = fnv1a(0xcbf2_9ce4_8422_2325, &rec[..OFF_CKSUM]);
+        let mut ck = fnv1a(FNV_BASIS, &rec[..OFF_CKSUM]);
         for (_, data) in updates {
             ck = fnv1a(ck, data);
         }
@@ -218,7 +221,7 @@ impl Journal {
             dev.read_block(JOURNAL_START + i, &mut b)?;
             payload.push(b);
         }
-        let mut ck = fnv1a(0xcbf2_9ce4_8422_2325, &rec[..OFF_CKSUM]);
+        let mut ck = fnv1a(FNV_BASIS, &rec[..OFF_CKSUM]);
         for b in &payload {
             ck = fnv1a(ck, b);
         }

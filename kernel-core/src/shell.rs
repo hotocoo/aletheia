@@ -1278,6 +1278,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("ls", "every named object"),
     ("find PREFIX", "names beginning with PREFIX"),
     ("stat NAME", "one object's extent and length"),
+    ("fsck", "check every object and the block map; changes nothing"),
     ("cat NAME", "an object's contents"),
     ("head NAME [N]", "the first N lines (default 10)"),
     ("wc NAME", "lines, words and bytes"),
@@ -1320,6 +1321,10 @@ fn fs_error(e: FsError) -> String {
         FsError::TooLarge => "object too large for one transaction".to_string(),
         FsError::Corrupt => "the directory describes something impossible".to_string(),
         FsError::Storage(s) => format!("storage: {}", storage_error(s)),
+        FsError::Damaged(n) => format!(
+            "{}: damaged (contents do not match their checksum); see `fsck`",
+            n.as_str()
+        ),
     }
 }
 
@@ -3619,6 +3624,27 @@ pub fn execute_as<H: ShellHost, D: BlockDevice>(
             }) {
                 Ok(()) if seen == 0 => out("(no objects)"),
                 Ok(()) => {}
+                Err(e) => out(&fs_error(e)),
+            }
+        }
+        "fsck" => {
+            if !authorize(host, role, ShellAction::Inspect, out) {
+                return Outcome::Continue;
+            }
+            match fs.fsck(dev, |p| outf!(out, "fsck: {}", p)) {
+                Ok(s) if s.problems == 0 => outf!(
+                    out,
+                    "fsck: clean, {} object(s), {} unchecked",
+                    s.objects,
+                    s.unchecked
+                ),
+                Ok(s) => outf!(
+                    out,
+                    "fsck: {} problem(s), {} object(s), {} unchecked",
+                    s.problems,
+                    s.objects,
+                    s.unchecked
+                ),
                 Err(e) => out(&fs_error(e)),
             }
         }

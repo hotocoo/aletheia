@@ -16,7 +16,7 @@
 //! ```
 //!
 //! The directory is one block of fixed 64-byte slots: slot 0 is the header (magic + version), slots
-//! `1..` are entries (`name` NUL-padded, first data block, byte length, flags). The bitmap is one
+//! `1..` are entries (`name` NUL-padded, first data block, byte length, and flags with the checksum). The bitmap is one
 //! block, one bit per data block. Both are ordinary home blocks — so a `Filesystem` holds **no**
 //! durable state of its own beyond the journal's sequence, and any mount can read any device.
 //!
@@ -39,15 +39,26 @@
 //!
 //! One flat namespace (no directories), one bitmap block (so at most [`MAX_DATA_BLOCKS`] data blocks),
 //! contiguous extents only (a create can fail with [`FsError::NoSpace`] on fragmentation even when the
-//! total free count would fit), no per-object integrity beyond the journal's commit checksum, and no
+//! total free count would fit), no repair of a damaged object, and no
 //! capability gating *inside* this module — authority is applied by wrapping the device in
 //! [`crate::device::DeviceGuard`], so the namespace is a mechanism and the policy stays in the
 //! capability engine.
+//!
+//! ## Damage is refused by name (REQ-FS-004, ADR-288)
+//!
+//! Each entry keeps a checksum over its name field and its bytes, in the upper bits of the flags
+//! word. Every read verifies the whole object and answers [`FsError::Damaged`] on a mismatch, and
+//! [`Filesystem::fsck`] checks the whole namespace. An entry written before this has none: it is
+//! unchecked, reads as before, and gains one when next written. The checksum detects accident, not
+//! an attacker, who can recompute it.
+
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::storage::{BlockDevice, Journal, StorageError, BLOCK_SIZE, DATA_START, MAX_ENTRIES};
+use crate::storage::{
+    fnv1a, BlockDevice, Journal, StorageError, BLOCK_SIZE, DATA_START, FNV_BASIS, MAX_ENTRIES,
+};
 
 /// Directory-block magic ("AlFs\0\0\0\1").
 const FS_MAGIC: u64 = 0x416C_4673_0000_0001;
@@ -65,6 +76,12 @@ const E_LEN: usize = 48;
 const E_FLAGS: usize = 56;
 /// Entry flag: this slot names a live object.
 const F_USED: u64 = 1;
+/// Entry flag: the bits from [`SUM_SHIFT`] up hold the object's checksum. A live entry without it
+/// has flags of exactly [`F_USED`], as written before checksums; anything else is damage.
+const F_SUM: u64 = 2;
+/// Where the checksum sits in the flags word: above the two flags. The low 62 bits of FNV-1a are
+/// kept, so a change to any single byte still changes the sum.
+const SUM_SHIFT: u32 = 2;
 
 /// The directory block, then the bitmap block, then file data.
 pub const DIR_BLOCK: usize = DATA_START;
@@ -101,6 +118,127 @@ pub enum FsError {
     Corrupt,
     /// The underlying journal/device reported a failure. Surfaced, never swallowed.
     Storage(StorageError),
+    /// The named object's bytes or name do not match the checksum in its entry.
+    Damaged(ObjectName),
+}
+
+/// A name carried inside an error, inline so that [`FsError`] stays `Copy` and allocates nothing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ObjectName([u8; MAX_NAME]);
+
+impl ObjectName {
+    /// The name as text; what is not UTF-8 is shown as `?`.
+    pub fn as_str(&self) -> &str {
+        let end = self.0.iter().position(|&b| b == 0).unwrap_or(MAX_NAME);
+        core::str::from_utf8(&self.0[..end]).unwrap_or("?")
+    }
+}
+
+impl From<&str> for ObjectName {
+    /// `name` must be a valid name (at most [`MAX_NAME`] bytes).
+    fn from(name: &str) -> Self {
+        let mut n = [0u8; MAX_NAME];
+        n[..name.len()].copy_from_slice(name.as_bytes());
+        ObjectName(n)
+    }
+}
+
+impl core::fmt::Debug for ObjectName {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Debug::fmt(self.as_str(), f)
+    }
+}
+
+/// The checksum of a live slot, started over its name field; feed it the object's bytes and pass
+/// the result to [`sum_matches`].
+fn sum_start(dir: &[u8; BLOCK_SIZE], slot: usize) -> u64 {
+    let off = slot * SLOT + E_NAME;
+    fnv1a(FNV_BASIS, &dir[off..off + MAX_NAME])
+}
+
+/// Whether `slot` records a checksum (`Some(true)` when `sum` is it), or records none (`None`).
+/// Flags that no writer produces count as a mismatch.
+fn sum_matches(dir: &[u8; BLOCK_SIZE], slot: usize, sum: u64) -> Option<bool> {
+    match le64(dir, slot * SLOT + E_FLAGS) {
+        F_USED => None,
+        f => Some(f == F_USED | F_SUM | (sum << SUM_SHIFT)),
+    }
+}
+
+/// Fill `slot` with a live entry. The one place an entry is written, so none lacks its checksum.
+fn put_entry(dir: &mut [u8; BLOCK_SIZE], slot: usize, name: &str, start: usize, data: &[u8]) {
+    let off = slot * SLOT;
+    dir[off..off + SLOT].fill(0);
+    dir[off + E_NAME..off + E_NAME + name.len()].copy_from_slice(name.as_bytes());
+    put64(dir, off + E_START, start as u64);
+    put64(dir, off + E_LEN, data.len() as u64);
+    let sum = fnv1a(sum_start(dir, slot), data);
+    put64(dir, off + E_FLAGS, F_USED | F_SUM | (sum << SUM_SHIFT));
+}
+
+/// Whether an extent lies inside the data area the bitmap tracks, without overflowing on an entry
+/// that holds nonsense.
+fn extent_ok<D: BlockDevice>(dev: &D, start: usize, len: usize) -> bool {
+    start.checked_sub(FILE_DATA_START).is_some_and(|first| {
+        first
+            .checked_add(len.div_ceil(BLOCK_SIZE))
+            .is_some_and(|end| end <= Filesystem::data_capacity(dev))
+    })
+}
+
+/// One thing [`Filesystem::fsck`] found wrong. Names objects, never their contents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Problem {
+    /// The directory header is not this format's.
+    Header,
+    /// A live slot whose name field no writer produces.
+    Name { slot: usize },
+    /// Two live slots hold one name.
+    Duplicate(ObjectName),
+    /// An entry's extent does not lie in the data area.
+    Extent(ObjectName),
+    /// Two objects claim a block.
+    Overlap(ObjectName, ObjectName),
+    /// An object's blocks are marked free.
+    Unallocated(ObjectName),
+    /// Data blocks `first..=last` (device indexes) are marked used and no object owns them.
+    Leaked { first: usize, last: usize },
+    /// The object's bytes or name do not match its checksum.
+    Damaged(ObjectName),
+    /// The device would not return the object's blocks.
+    Unreadable(ObjectName),
+}
+
+impl core::fmt::Display for Problem {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Problem::Header => write!(f, "the directory header is damaged"),
+            Problem::Name { slot } => write!(f, "slot {slot}: bad name"),
+            Problem::Duplicate(n) => write!(f, "{}: the name is used twice", n.as_str()),
+            Problem::Extent(n) => write!(f, "{}: extent outside the data area", n.as_str()),
+            Problem::Overlap(a, b) => {
+                write!(f, "{}: shares blocks with {}", b.as_str(), a.as_str())
+            }
+            Problem::Unallocated(n) => write!(f, "{}: its blocks are marked free", n.as_str()),
+            Problem::Leaked { first, last } => {
+                write!(
+                    f,
+                    "blocks {first}..={last}: marked used, owned by no object"
+                )
+            }
+            Problem::Damaged(n) => write!(f, "{}: damaged (checksum mismatch)", n.as_str()),
+            Problem::Unreadable(n) => write!(f, "{}: the device cannot read it", n.as_str()),
+        }
+    }
+}
+
+/// What an [`Filesystem::fsck`] pass counted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FsckSummary {
+    pub objects: usize,
+    /// Objects written before checksums: readable, not verifiable. Not a problem.
+    pub unchecked: usize,
+    pub problems: usize,
 }
 
 impl From<StorageError> for FsError {
@@ -394,13 +532,7 @@ impl Filesystem {
             updates.push((FILE_DATA_START + first + i, blk));
             Self::set_bit(&mut bitmap, first + i, true);
         }
-        // The directory entry.
-        let off = slot * SLOT;
-        dir[off..off + SLOT].fill(0);
-        dir[off + E_NAME..off + E_NAME + name.len()].copy_from_slice(name.as_bytes());
-        put64(&mut dir, off + E_START, (FILE_DATA_START + first) as u64);
-        put64(&mut dir, off + E_LEN, data.len() as u64);
-        put64(&mut dir, off + E_FLAGS, F_USED);
+        put_entry(&mut dir, slot, name, FILE_DATA_START + first, data);
 
         updates.push((BITMAP_BLOCK, bitmap));
         updates.push((DIR_BLOCK, dir));
@@ -436,7 +568,7 @@ impl Filesystem {
         };
         let (old_start, old_len) = Self::slot_extent(&dir, slot).ok_or(FsError::Corrupt)?;
         let old_blocks = old_len.div_ceil(BLOCK_SIZE);
-        if old_start < FILE_DATA_START || old_start + old_blocks > dev.num_blocks() {
+        if !extent_ok(dev, old_start, old_len) {
             return Err(FsError::Corrupt);
         }
         let new_blocks = data.len().div_ceil(BLOCK_SIZE);
@@ -475,12 +607,7 @@ impl Filesystem {
             updates.push((FILE_DATA_START + first + i, blk));
             Self::set_bit(&mut bitmap, first + i, true);
         }
-        let off = slot * SLOT;
-        dir[off..off + SLOT].fill(0);
-        dir[off + E_NAME..off + E_NAME + name.len()].copy_from_slice(name.as_bytes());
-        put64(&mut dir, off + E_START, (FILE_DATA_START + first) as u64);
-        put64(&mut dir, off + E_LEN, data.len() as u64);
-        put64(&mut dir, off + E_FLAGS, F_USED);
+        put_entry(&mut dir, slot, name, FILE_DATA_START + first, data);
 
         updates.push((BITMAP_BLOCK, bitmap));
         updates.push((DIR_BLOCK, dir));
@@ -489,26 +616,34 @@ impl Filesystem {
     }
 
     /// Read `name`'s contents. Refuses an entry whose extent does not lie on the device (`Corrupt`)
-    /// rather than reading whatever is at that offset.
+    /// rather than reading whatever is at that offset, and bytes that do not match the entry's
+    /// checksum (`Damaged`).
     pub fn read<D: BlockDevice>(&self, dev: &D, name: &str) -> Result<Vec<u8>, FsError> {
-        let e = self.stat(dev, name)?;
-        let nblocks = e.blocks();
-        if e.start < FILE_DATA_START || e.start + nblocks > dev.num_blocks() {
+        if !valid_name(name) {
+            return Err(FsError::BadName);
+        }
+        let dir = self.dir(dev)?;
+        let slot = Self::find_slot(&dir, name).ok_or(FsError::NotFound)?;
+        let (start, len) = Self::slot_extent(&dir, slot).ok_or(FsError::Corrupt)?;
+        if !extent_ok(dev, start, len) {
             return Err(FsError::Corrupt);
         }
         // The extent is contiguous, so its whole blocks are one run read (ADR-248): a device that
         // moves several blocks per request answers in a few requests instead of one per block. The
         // vector is exactly the object's size (a command that returns data costs its data,
         // ADR-089); the last, partial block comes through a stack buffer.
-        let mut out = Vec::with_capacity(e.len);
-        let whole = e.len / BLOCK_SIZE;
+        let mut out = Vec::with_capacity(len);
+        let whole = len / BLOCK_SIZE;
         out.resize(whole * BLOCK_SIZE, 0);
         if whole > 0 {
-            self.journal.read_run(dev, e.start, &mut out)?;
+            self.journal.read_run(dev, start, &mut out)?;
         }
-        if whole < nblocks {
-            let blk = self.journal.read(dev, e.start + whole)?;
-            out.extend_from_slice(&blk[..e.len - whole * BLOCK_SIZE]);
+        if whole < len.div_ceil(BLOCK_SIZE) {
+            let blk = self.journal.read(dev, start + whole)?;
+            out.extend_from_slice(&blk[..len - whole * BLOCK_SIZE]);
+        }
+        if sum_matches(&dir, slot, fnv1a(sum_start(&dir, slot), &out)) == Some(false) {
+            return Err(FsError::Damaged(name.into()));
         }
         Ok(out)
     }
@@ -517,6 +652,9 @@ impl Filesystem {
     /// slot in place (no `DirEntry` and its `String`), and the data blocks stream into `out`.
     /// Returns the object's FULL length; when that exceeds `out`, only `out.len()` bytes were
     /// copied, so a caller always learns that it was cut and by how much.
+    ///
+    /// The whole object is read and verified even when `out` takes only its start (ADR-288), so
+    /// what a caller gets is a prefix of an object that matched. A damaged one leaves zeros.
     pub fn read_into<D: BlockDevice>(
         &self,
         dev: &D,
@@ -529,22 +667,139 @@ impl Filesystem {
         let dir = self.dir(dev)?;
         let slot = Self::find_slot(&dir, name).ok_or(FsError::NotFound)?;
         let (start, len) = Self::slot_extent(&dir, slot).ok_or(FsError::Corrupt)?;
-        let nblocks = len.div_ceil(BLOCK_SIZE);
-        if start < FILE_DATA_START || start + nblocks > dev.num_blocks() {
+        if !extent_ok(dev, start, len) {
             return Err(FsError::Corrupt);
         }
         let want = core::cmp::min(len, out.len());
-        let mut copied = 0;
-        for i in 0..nblocks {
-            if copied >= want {
-                break;
+        let walked = self.walk(dev, start, len, sum_start(&dir, slot), |off, bytes| {
+            if off < want {
+                let take = core::cmp::min(bytes.len(), want - off);
+                out[off..off + take].copy_from_slice(&bytes[..take]);
             }
-            let blk = self.journal.read(dev, start + i)?;
-            let take = core::cmp::min(BLOCK_SIZE, want - copied);
-            out[copied..copied + take].copy_from_slice(&blk[..take]);
-            copied += take;
+        });
+        // Nothing unverified stays in the caller's buffer, whether the device or the sum failed.
+        let verdict = walked.and_then(|sum| match sum_matches(&dir, slot, sum) {
+            Some(false) => Err(FsError::Damaged(name.into())),
+            _ => Ok(len),
+        });
+        if verdict.is_err() {
+            out[..want].fill(0);
         }
-        Ok(len)
+        verdict
+    }
+
+    /// Stream an extent's `len` bytes block by block, giving each piece and its offset to `f`, and
+    /// return `sum` carried over all of them. The extent must have passed [`extent_ok`].
+    fn walk<D: BlockDevice>(
+        &self,
+        dev: &D,
+        start: usize,
+        len: usize,
+        mut sum: u64,
+        mut f: impl FnMut(usize, &[u8]),
+    ) -> Result<u64, FsError> {
+        for i in 0..len.div_ceil(BLOCK_SIZE) {
+            let blk = self.journal.read(dev, start + i)?;
+            let off = i * BLOCK_SIZE;
+            let bytes = &blk[..core::cmp::min(BLOCK_SIZE, len - off)];
+            sum = fnv1a(sum, bytes);
+            f(off, bytes);
+        }
+        Ok(sum)
+    }
+
+    /// Check the whole namespace and report each problem, changing nothing and allocating nothing
+    /// (ADR-288): the header, every live entry's name, extent and checksum, extents that overlap,
+    /// and the bitmap against the extents in both directions.
+    pub fn fsck<D: BlockDevice>(
+        &self,
+        dev: &D,
+        mut report: impl FnMut(Problem),
+    ) -> Result<FsckSummary, FsError> {
+        let dir = self.dir(dev)?;
+        let bitmap = self.bitmap(dev)?;
+        let mut owned = [0u8; BLOCK_SIZE];
+        let mut sum = FsckSummary::default();
+        let mut found = |p: Problem| {
+            sum.problems += 1;
+            report(p);
+        };
+        let (mut objects, mut unchecked) = (0, 0);
+        if le64(&dir, 0) != FS_MAGIC || le64(&dir, 8) != FS_VERSION {
+            found(Problem::Header);
+        }
+        let field = |slot: usize| -> ObjectName {
+            let mut n = [0u8; MAX_NAME];
+            n.copy_from_slice(&dir[slot * SLOT + E_NAME..slot * SLOT + E_NAME + MAX_NAME]);
+            ObjectName(n)
+        };
+        for slot in 1..=MAX_FILES {
+            let Some((start, len)) = Self::slot_extent(&dir, slot) else {
+                continue;
+            };
+            objects += 1;
+            let name = field(slot);
+            let end = name.0.iter().position(|&b| b == 0).unwrap_or(MAX_NAME);
+            let named = core::str::from_utf8(&name.0[..end]).is_ok_and(valid_name)
+                && name.0[end..].iter().all(|&b| b == 0);
+            if !named {
+                found(Problem::Name { slot });
+            }
+            let earlier = || (1..slot).filter(|&s| Self::slot_used(&dir, s));
+            if earlier().any(|s| field(s) == name) {
+                found(Problem::Duplicate(name));
+            }
+            if !extent_ok(dev, start, len) {
+                found(Problem::Extent(name));
+                continue;
+            }
+            let (first, blocks) = (start - FILE_DATA_START, len.div_ceil(BLOCK_SIZE));
+            // An empty object owns no block, so it can overlap nothing.
+            if let Some(other) = earlier().find(|&s| {
+                Self::slot_extent(&dir, s).is_some_and(|(o, l)| {
+                    blocks > 0
+                        && l > 0
+                        && extent_ok(dev, o, l)
+                        && o < start + blocks
+                        && start < o + l.div_ceil(BLOCK_SIZE)
+                })
+            }) {
+                found(Problem::Overlap(field(other), name));
+            }
+            if (first..first + blocks).any(|b| !Self::bit(&bitmap, b)) {
+                found(Problem::Unallocated(name));
+            }
+            for b in first..first + blocks {
+                Self::set_bit(&mut owned, b, true);
+            }
+            match self.walk(dev, start, len, sum_start(&dir, slot), |_, _| {}) {
+                Ok(s) => match sum_matches(&dir, slot, s) {
+                    None => unchecked += 1,
+                    Some(true) => {}
+                    Some(false) => found(Problem::Damaged(name)),
+                },
+                Err(_) => found(Problem::Unreadable(name)),
+            }
+        }
+        let leaked = |b: usize| Self::bit(&bitmap, b) && !Self::bit(&owned, b);
+        let mut b = 0;
+        while b < MAX_DATA_BLOCKS {
+            if !leaked(b) {
+                b += 1;
+                continue;
+            }
+            let first = b;
+            while b < MAX_DATA_BLOCKS && leaked(b) {
+                b += 1;
+            }
+            found(Problem::Leaked {
+                first: FILE_DATA_START + first,
+                last: FILE_DATA_START + b - 1,
+            });
+        }
+        sum.objects = objects;
+        sum.unchecked = unchecked;
+        Ok(sum)
     }
 
     /// Remove `name`, as ONE transaction: its data blocks are overwritten with zeros (erase on
@@ -558,7 +813,7 @@ impl Filesystem {
         let slot = Self::find_slot(&dir, name).ok_or(FsError::NotFound)?;
         let (e_start, e_len) = Self::slot_extent(&dir, slot).ok_or(FsError::Corrupt)?;
         let nblocks = e_len.div_ceil(BLOCK_SIZE);
-        if e_start < FILE_DATA_START || e_start + nblocks > dev.num_blocks() {
+        if !extent_ok(dev, e_start, e_len) {
             return Err(FsError::Corrupt);
         }
         let mut bitmap = self.bitmap(dev)?;

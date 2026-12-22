@@ -326,6 +326,10 @@ print("ok" if wall >= 9 and mono >= 0.8 * wall else "rtc %ds, uptime %.2fs" % (w
       && grep -Eq "job [0-9]+ \(hello\) ended:" <<<"$log" \
       || { echo "  FAIL [$label/second] the autostart program was not started at boot"; bad=1; }
   fi
+  # ADR-288: in both sessions the namespace checks clean. "0 unchecked" on a disk this gate formatted
+  # says every write path (seed, shell, program, account, settings) recorded a checksum.
+  grep -Eq "^fsck: clean, [1-9][0-9]* object\(s\), 0 unchecked" <<<"$log" \
+    || { echo "  FAIL [$label/$phase] fsck did not report a clean, fully checked namespace"; bad=1; }
   [ "$bad" -eq 0 ] || fail=1
   return $bad
 }
@@ -388,14 +392,14 @@ mmio_leg() {
   echo "--> session 1: an operator writes an object through the console"
   drive_session "$log" 180 "help" "ver" "arch" "mem" "lsblk" "net" "write manifesto $BODY" "cat manifesto" \
     "append manifesto and work in" "wc manifesto" "grep work manifesto" "cp manifesto copy" \
-    "mv copy backup" "touch marker" "find man" "hexdump marker" "history" "ls" "input" "mem" "tasks" "tasks" "run hello" "run hello" "run trap" "run trap" "run spin" "run hello" "run hello to the world" "run show manifesto" "run counter manifesto" "cp manifesto sorted" "run sort sorted" "cat sorted" "run manifesto" "run nosuch" "together spin hello trap" "start spin" "start hello" "+1" "mem" "+2" "mem" "jobs" "kill spin" "jobs" "start spin" "start spin" "weight spin 1" "jobs" "+2" "jobs" "kill spin" "kill spin" "start draw" "+2" "input" "kill draw" "input" "refresh 120" "refresh" "persona macos" "persona" "autostart add hello" "autostart" "mem" "together trap trap trap" "+2" "mlstat" "date" "uptime" "+10" "date" "uptime" "passwd ada" "Sesame-42" "Sesame-42" "sync" "lsblk" "halt"
+    "mv copy backup" "touch marker" "find man" "hexdump marker" "history" "ls" "input" "mem" "tasks" "tasks" "run hello" "run hello" "run trap" "run trap" "run spin" "run hello" "run hello to the world" "run show manifesto" "run counter manifesto" "cp manifesto sorted" "run sort sorted" "cat sorted" "run manifesto" "run nosuch" "together spin hello trap" "start spin" "start hello" "+1" "mem" "+2" "mem" "jobs" "kill spin" "jobs" "start spin" "start spin" "weight spin 1" "jobs" "+2" "jobs" "kill spin" "kill spin" "start draw" "+2" "input" "kill draw" "input" "refresh 120" "refresh" "persona macos" "persona" "autostart add hello" "autostart" "mem" "together trap trap trap" "+2" "mlstat" "date" "uptime" "+10" "date" "uptime" "passwd ada" "Sesame-42" "Sesame-42" "sync" "lsblk" "fsck" "halt"
   sed -n '/interactive console/,$p' "$log"
   check_session "$label" "$CONSOLE_RC" 0 "$(cat "$log")" first
   local s1=$?
   local r1; r1="$(grep -a 'completions:' "$log" | tail -1)"
 
   echo "--> session 2: a SECOND boot must still hold what the operator typed"
-  drive_session "$log" 180 "cat manifesto" "login ada" "wrong-guess" "login ada" "Sesame-42" "whoami" "cat .users" "ls" "cat manifesto" "cat backup" "grep work manifesto" "refresh" "persona" "+2" "lsblk" "halt"
+  drive_session "$log" 180 "cat manifesto" "login ada" "wrong-guess" "login ada" "Sesame-42" "whoami" "cat .users" "ls" "cat manifesto" "cat backup" "grep work manifesto" "fsck" "refresh" "persona" "+2" "lsblk" "halt"
   sed -n '/interactive console/,$p' "$log"
   check_session "$label" "$CONSOLE_RC" 0 "$(cat "$log")" second
   local s2=$?
@@ -469,7 +473,7 @@ x86_leg() {
   echo "--> session 1: an operator writes an object through the console"
   drive_session "$log" 180 "help" "ver" "arch" "mem" "lsblk" "net" "write manifesto $BODY" "cat manifesto" \
     "append manifesto and work in" "wc manifesto" "grep work manifesto" "cp manifesto copy" \
-    "mv copy backup" "touch marker" "find man" "hexdump marker" "history" "ls" "input" "mem" "tasks" "tasks" "run hello" "run hello" "run trap" "run trap" "run spin" "run hello" "run hello to the world" "run show manifesto" "run counter manifesto" "cp manifesto sorted" "run sort sorted" "cat sorted" "run manifesto" "run nosuch" "together spin hello trap" "start spin" "start hello" "+1" "mem" "+2" "mem" "jobs" "kill spin" "jobs" "start spin" "start spin" "weight spin 1" "jobs" "+2" "jobs" "kill spin" "kill spin" "start draw" "+2" "input" "kill draw" "input" "refresh 120" "refresh" "persona macos" "persona" "autostart add hello" "autostart" "mem" "together trap trap trap" "+2" "mlstat" "date" "uptime" "+10" "date" "uptime" "passwd ada" "Sesame-42" "Sesame-42" "sync" "lsblk" "halt"
+    "mv copy backup" "touch marker" "find man" "hexdump marker" "history" "ls" "input" "mem" "tasks" "tasks" "run hello" "run hello" "run trap" "run trap" "run spin" "run hello" "run hello to the world" "run show manifesto" "run counter manifesto" "cp manifesto sorted" "run sort sorted" "cat sorted" "run manifesto" "run nosuch" "together spin hello trap" "start spin" "start hello" "+1" "mem" "+2" "mem" "jobs" "kill spin" "jobs" "start spin" "start spin" "weight spin 1" "jobs" "+2" "jobs" "kill spin" "kill spin" "start draw" "+2" "input" "kill draw" "input" "refresh 120" "refresh" "persona macos" "persona" "autostart add hello" "autostart" "mem" "together trap trap trap" "+2" "mlstat" "date" "uptime" "+10" "date" "uptime" "passwd ada" "Sesame-42" "Sesame-42" "sync" "lsblk" "fsck" "halt"
   sed -n '/interactive console/,$p' "$log"
   check_session "$label" "$CONSOLE_RC" 33 "$(cat "$log")" first
   local s1=$?
@@ -477,7 +481,7 @@ x86_leg() {
 
   echo "--> session 2: a SECOND boot must still hold what the operator typed"
   cp "$vars" "$work/vars.fd"
-  drive_session "$log" 180 "cat manifesto" "login ada" "wrong-guess" "login ada" "Sesame-42" "whoami" "cat .users" "ls" "cat manifesto" "cat backup" "grep work manifesto" "refresh" "persona" "+2" "lsblk" "halt"
+  drive_session "$log" 180 "cat manifesto" "login ada" "wrong-guess" "login ada" "Sesame-42" "whoami" "cat .users" "ls" "cat manifesto" "cat backup" "grep work manifesto" "fsck" "refresh" "persona" "+2" "lsblk" "halt"
   sed -n '/interactive console/,$p' "$log"
   check_session "$label" "$CONSOLE_RC" 33 "$(cat "$log")" second
   local s2=$?

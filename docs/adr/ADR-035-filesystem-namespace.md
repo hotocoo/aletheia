@@ -79,6 +79,7 @@ exists.
   removed whole); no per-object integrity beyond the journal's commit checksum, so post-commit bit rot
   in a home block is not detected on read (the named follow-on from ADR-024); no encryption at rest;
   no quota, no timestamps, no permission bits — authority is capabilities, not mode bits.
+  (Per-object checksums and `fsck` since ADR-288.)
 
 ## Alternatives considered
 

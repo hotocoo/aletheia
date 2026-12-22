@@ -7,7 +7,8 @@
 extern crate alloc;
 
 use kernel_core::fs::{
-    DirEntry, FaultDevice, Filesystem, FsError, FILE_DATA_START, MAX_FILES, MAX_FILE_BYTES,
+    DirEntry, FaultDevice, Filesystem, FsError, FsckSummary, Problem, BITMAP_BLOCK, DIR_BLOCK,
+    FILE_DATA_START, MAX_FILES, MAX_FILE_BYTES,
 };
 use kernel_core::storage::{BlockDevice, MemBlockDevice, BLOCK_SIZE};
 
@@ -456,4 +457,151 @@ fn read_into_matches_read_and_reports_truncation() {
         Err(kernel_core::fs::FsError::BadName)
     );
     assert_eq!(fs.read(&dev, "big").unwrap(), big);
+}
+
+/// Flip `mask` in one byte of a block, as a disk that returns wrong bytes later would.
+fn flip(dev: &mut MemBlockDevice, block: usize, byte: usize, mask: u8) {
+    let mut b = [0u8; BLOCK_SIZE];
+    dev.read_block(block, &mut b).unwrap();
+    b[byte] ^= mask;
+    dev.write_block(block, &b).unwrap();
+}
+
+fn problems(fs: &Filesystem, dev: &MemBlockDevice) -> (FsckSummary, Vec<Problem>) {
+    let mut seen = Vec::new();
+    let sum = fs.fsck(dev, |p| seen.push(p)).unwrap();
+    assert_eq!(sum.problems, seen.len());
+    (sum, seen)
+}
+
+/// Two objects in slots 1 and 2: `big` (two blocks, partial tail) and `two`.
+fn checked_pair() -> (MemBlockDevice, Filesystem) {
+    let mut dev = fresh(64);
+    let mut fs = Filesystem::mount(&mut dev).unwrap();
+    fs.create(&mut dev, "big", &vec![7u8; BLOCK_SIZE + 100])
+        .unwrap();
+    fs.create(&mut dev, "two", b"second").unwrap();
+    (dev, fs)
+}
+
+const SLOT_BYTES: usize = 64;
+
+#[test]
+fn a_flipped_data_bit_is_refused_by_name_on_every_read_path() {
+    let (mut dev, fs) = checked_pair();
+    let e = fs.stat(&dev, "big").unwrap();
+    // The last byte of the object, in its second block.
+    flip(&mut dev, e.start + 1, 99, 0x01);
+    let damaged = FsError::Damaged("big".into());
+    assert_eq!(fs.read(&dev, "big"), Err(damaged));
+    // A buffer that stops before the damaged byte is refused too, and keeps nothing.
+    let mut short = [0xEEu8; 16];
+    assert_eq!(fs.read_into(&dev, "big", &mut short), Err(damaged));
+    assert_eq!(short, [0u8; 16]);
+    assert_eq!(fs.read(&dev, "two").as_deref(), Ok(&b"second"[..]));
+    assert_eq!(problems(&fs, &dev).1, [Problem::Damaged("big".into())]);
+}
+
+#[test]
+fn a_flipped_entry_bit_is_found() {
+    // Name ("big" becomes "cig"), length, checksum, and the flag that says there is a checksum.
+    for (byte, mask, name) in [
+        (0, 0x01, "cig"),
+        (48, 0x01, "big"),
+        (60, 0x10, "big"),
+        (56, 0x02, "big"),
+    ] {
+        let (mut dev, fs) = checked_pair();
+        flip(&mut dev, DIR_BLOCK, SLOT_BYTES + byte, mask);
+        assert_eq!(
+            fs.read(&dev, name),
+            Err(FsError::Damaged(name.into())),
+            "byte {byte}"
+        );
+        assert!(
+            problems(&fs, &dev)
+                .1
+                .contains(&Problem::Damaged(name.into())),
+            "byte {byte}"
+        );
+    }
+    // A start that leaves the data area, including one that would overflow the arithmetic.
+    let (mut dev, mut fs) = checked_pair();
+    flip(&mut dev, DIR_BLOCK, SLOT_BYTES + 47, 0xFF);
+    assert_eq!(fs.read(&dev, "big"), Err(FsError::Corrupt));
+    assert_eq!(fs.remove(&mut dev, "big"), Err(FsError::Corrupt));
+    assert_eq!(problems(&fs, &dev).1[0], Problem::Extent("big".into()));
+    // The flag that says the slot is live: the object is gone and its blocks belong to nobody.
+    let (mut dev, fs) = checked_pair();
+    let e = fs.stat(&dev, "big").unwrap();
+    flip(&mut dev, DIR_BLOCK, SLOT_BYTES + 56, 0x01);
+    assert_eq!(
+        problems(&fs, &dev).1,
+        [Problem::Leaked {
+            first: e.start,
+            last: e.start + 1
+        }]
+    );
+}
+
+#[test]
+fn fsck_compares_the_bitmap_and_the_extents_both_ways() {
+    let (mut dev, fs) = checked_pair();
+    assert_eq!(
+        problems(&fs, &dev),
+        (
+            FsckSummary {
+                objects: 2,
+                unchecked: 0,
+                problems: 0
+            },
+            Vec::new()
+        )
+    );
+    // Data block 0 belongs to `big`; data block 40 to nobody.
+    flip(&mut dev, BITMAP_BLOCK, 0, 0x01);
+    flip(&mut dev, BITMAP_BLOCK, 5, 0x01);
+    assert_eq!(
+        problems(&fs, &dev).1,
+        [
+            Problem::Unallocated("big".into()),
+            Problem::Leaked {
+                first: FILE_DATA_START + 40,
+                last: FILE_DATA_START + 40
+            }
+        ]
+    );
+    // `two`'s start moved onto `big`, and its name onto `big`'s.
+    let (mut dev, fs) = checked_pair();
+    let big = fs.stat(&dev, "big").unwrap();
+    let mut dir = [0u8; BLOCK_SIZE];
+    dev.read_block(DIR_BLOCK, &mut dir).unwrap();
+    dir[2 * SLOT_BYTES + 40..][..8].copy_from_slice(&(big.start as u64).to_le_bytes());
+    dir[2 * SLOT_BYTES..][..3].copy_from_slice(b"big");
+    dev.write_block(DIR_BLOCK, &dir).unwrap();
+    let found = problems(&fs, &dev).1;
+    assert!(
+        found.contains(&Problem::Duplicate("big".into())),
+        "{found:?}"
+    );
+    assert!(
+        found.contains(&Problem::Overlap("big".into(), "big".into())),
+        "{found:?}"
+    );
+}
+
+/// An entry written before checksums (flags exactly "used") reads as it did, is counted, and
+/// gains a checksum when next written.
+#[test]
+fn an_entry_without_a_checksum_is_unchecked_until_written() {
+    let (mut dev, mut fs) = checked_pair();
+    let mut dir = [0u8; BLOCK_SIZE];
+    dev.read_block(DIR_BLOCK, &mut dir).unwrap();
+    dir[SLOT_BYTES + 56..][..8].copy_from_slice(&1u64.to_le_bytes());
+    dev.write_block(DIR_BLOCK, &dir).unwrap();
+    assert_eq!(fs.read(&dev, "big").map(|b| b.len()), Ok(BLOCK_SIZE + 100));
+    let (sum, found) = problems(&fs, &dev);
+    assert_eq!((sum.unchecked, found.len()), (1, 0));
+    fs.replace(&mut dev, "big", b"new").unwrap();
+    assert_eq!(problems(&fs, &dev).0.unchecked, 0);
 }

@@ -10,7 +10,7 @@ use kernel_core::shell::{
     self, Edit, LineEditor, Outcome, Session, ShellAction, ShellHost, COMMANDS, MAX_LINE,
 };
 use kernel_core::spine::{CapEngine, Constraints, Scope};
-use kernel_core::storage::MemBlockDevice;
+use kernel_core::storage::{BlockDevice, MemBlockDevice};
 
 /// A host stand-in for a target's facts. Fixed values, so an assertion about output is about the
 /// dispatcher's formatting rather than about the machine it ran on.
@@ -2098,4 +2098,35 @@ fn a_run_hands_out_writing_only_where_the_console_may_write() {
         let holds = if want { &b"new"[..] } else { b"old" };
         assert_eq!(fs.read(&dev, "note").unwrap(), holds, "{line}");
     }
+}
+
+/// `fsck` and every command that reads say which object is damaged (ADR-288).
+#[test]
+fn fsck_and_cat_name_a_damaged_object() {
+    let mut dev = device();
+    Filesystem::format(&mut dev).unwrap();
+    let mut fs = Filesystem::mount(&mut dev).unwrap();
+    fs.create(&mut dev, "plan", b"ship it\n").unwrap();
+    assert!(drive("fsck\r", &mut fs, &mut dev).contains("fsck: clean, 1 object(s), 0 unchecked"));
+    let start = fs.stat(&dev, "plan").unwrap().start;
+    let mut blk = [0u8; kernel_core::storage::BLOCK_SIZE];
+    dev.read_block(start, &mut blk).unwrap();
+    blk[0] ^= 0x20;
+    dev.write_block(start, &blk).unwrap();
+    let log = drive(
+        "cat plan\rcp plan other\rrun plan\rfsck\r",
+        &mut fs,
+        &mut dev,
+    );
+    assert!(!log.contains("Ship it"), "{log}");
+    assert_eq!(log.matches("plan: damaged (contents").count(), 3, "{log}");
+    assert!(
+        log.contains("fsck: plan: damaged (checksum mismatch)"),
+        "{log}"
+    );
+    assert!(
+        log.contains("fsck: 1 problem(s), 1 object(s), 0 unchecked"),
+        "{log}"
+    );
+    assert!(fs.stat(&dev, "other").is_err());
 }
