@@ -53,13 +53,13 @@ fn the_shared_suite_proves_seventeen_invariants_over_a_device() {
         "group 6 should be the filesystem: {}",
         seen[5].1
     );
-    assert!(seen[19].1.starts_with("fs: "));
+    assert!(seen[21].1.starts_with("fs: "));
     assert!(
-        seen[20]
+        seen[22]
             .1
             .contains("a run read answers what block reads answer")
-            && seen[21].1.contains("runs in flight behind one doorbell")
-            && seen[22].1.contains("capability-gated I/O")
+            && seen[23].1.contains("runs in flight behind one doorbell")
+            && seen[24].1.contains("capability-gated I/O")
     );
 }
 
