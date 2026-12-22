@@ -1288,6 +1288,10 @@ pub const COMMANDS: &[(&str, &str)] = &[
         "fsck-repair",
         "rebuild the block map from the live entries; refused if they cannot be trusted",
     ),
+    (
+        "fsck-drop SLOT",
+        "remove one directory entry that `fsck` judges damaged; frees and erases no block",
+    ),
     ("cat NAME", "an object's contents"),
     ("head NAME [N]", "the first N lines (default 10)"),
     ("wc NAME", "lines, words and bytes"),
@@ -3678,6 +3682,71 @@ pub fn execute_as<H: ShellHost, D: BlockDevice>(
                 Err(e) => out(&fs_error(e)),
             }
         }
+        "fsck-drop" => {
+            if !authorize(host, role, ShellAction::Write, out) {
+                return Outcome::Continue;
+            }
+            let slot = rest.trim().parse::<usize>().ok();
+            let Some(slot) = slot.filter(|s| (1..=crate::fs::MAX_FILES).contains(s)) else {
+                outf!(
+                    out,
+                    "usage: fsck-drop SLOT (a directory slot, 1..{}, that `fsck` judges damaged)",
+                    crate::fs::MAX_FILES
+                );
+                return Outcome::Continue;
+            };
+            match fs.slot_name(dev, slot) {
+                // Without its record the console opens to anyone, or every object loses its
+                // owner: neither is removed from here, however damaged (ADR-304).
+                Ok(Some(n)) if crate::login::is_private(n.as_str()) => {
+                    outf!(
+                        out,
+                        "refused: slot {} holds {}, a machine record; removing it would weaken authority",
+                        slot,
+                        n.as_str()
+                    );
+                    return Outcome::Continue;
+                }
+                Ok(Some(n)) if !owners.may_change(fs, dev, n.as_str(), out) => {
+                    return Outcome::Continue;
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    out(&fs_error(e));
+                    return Outcome::Continue;
+                }
+            }
+            match fs.drop_damaged(dev, slot) {
+                Ok(crate::fs::Dropped::Refused) => outf!(
+                    out,
+                    "fsck-drop: refused, nothing written: `fsck` does not judge slot {} damaged",
+                    slot
+                ),
+                Ok(crate::fs::Dropped::Done {
+                    name,
+                    start,
+                    len,
+                    live,
+                }) => {
+                    // A damaged name field may hold anything: only printable text is echoed.
+                    let name = Some(name.as_str())
+                        .filter(|n| {
+                            !n.is_empty() && n.bytes().all(|b| b.is_ascii_graphic() || b == b' ')
+                        })
+                        .unwrap_or("(unprintable name)");
+                    outf!(
+                        out,
+                        "fsck-drop: slot {} removed{}: {}, {} byte(s) at device block {} as the entry said; no block freed or erased, see `fsck-repair`",
+                        slot,
+                        if live { "" } else { " (it was not live)" },
+                        name,
+                        len,
+                        start
+                    );
+                }
+                Err(e) => out(&fs_error(e)),
+            }
+        }
         "fsck" => {
             if !authorize(host, role, ShellAction::Inspect, out) {
                 return Outcome::Continue;
@@ -3686,7 +3755,25 @@ pub fn execute_as<H: ShellHost, D: BlockDevice>(
                 out("usage: fsck");
                 return Outcome::Continue;
             }
-            match fs.fsck(dev, |p| outf!(out, "fsck: {}", p)) {
+            let checked = fs.fsck(dev, |p| outf!(out, "fsck: {}", p));
+            if let Ok(s) = checked {
+                for slot in (1..=crate::fs::MAX_FILES).filter(|&n| s.damaged & (1 << n) != 0) {
+                    match fs.slot_name(dev, slot) {
+                        Ok(Some(n)) if crate::login::is_private(n.as_str()) => outf!(
+                            out,
+                            "fsck: slot {} is damaged: a machine record, kept",
+                            slot
+                        ),
+                        _ => outf!(
+                            out,
+                            "fsck: slot {} is damaged: `fsck-drop {}` removes its entry",
+                            slot,
+                            slot
+                        ),
+                    }
+                }
+            }
+            match checked {
                 Ok(s) if s.problems == 0 => outf!(
                     out,
                     "fsck: clean, {} object(s), {} unchecked",

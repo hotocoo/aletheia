@@ -40,7 +40,7 @@
 //! One flat namespace (no directories), one bitmap block (so at most [`MAX_DATA_BLOCKS`] data blocks),
 //! contiguous extents only (a create can fail with [`FsError::NoSpace`] on fragmentation even when the
 //! total free count would fit), no repair of a damaged object ([`Filesystem::repair`] rebuilds the
-//! block map only, ADR-294), and no
+//! block map only, ADR-294, and [`Filesystem::drop_damaged`] removes one damaged entry, ADR-304), and no
 //! capability gating *inside* this module — authority is applied by wrapping the device in
 //! [`crate::device::DeviceGuard`], so the namespace is a mechanism and the policy stays in the
 //! capability engine.
@@ -244,6 +244,33 @@ pub struct FsckSummary {
     /// Objects written before checksums: readable, not verifiable. Not a problem.
     pub unchecked: usize,
     pub problems: usize,
+    /// Bit `n`: directory slot `n` is judged damaged, so [`Filesystem::drop_damaged`] takes it
+    /// (ADR-304). Slot 0 is the header and is never set.
+    pub damaged: u64,
+}
+
+/// How far an entry's own checksum vouches for it, to tell which of two conflicting entries is
+/// at fault (ADR-304).
+const TRUST_NONE: u8 = 0;
+const TRUST_UNCHECKED: u8 = 1;
+const TRUST_VERIFIED: u8 = 2;
+
+/// The damaged mask is one `u64`, a bit per slot.
+const _: () = assert!(MAX_FILES < 64);
+
+/// What [`Filesystem::drop_damaged`] did (ADR-304).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dropped {
+    /// Nothing was written: `fsck` does not judge that slot damaged.
+    Refused,
+    /// The slot is now all zeros. `name`, `start` and `len` are what it held, unverified; `live`
+    /// is false for a slot that was not marked used.
+    Done {
+        name: ObjectName,
+        start: u64,
+        len: u64,
+        live: bool,
+    },
 }
 
 /// What [`Filesystem::repair`] did (ADR-294).
@@ -808,6 +835,51 @@ impl Filesystem {
         Ok(Repair::Done { freed, claimed })
     }
 
+    /// The name field of an entry slot, live or not, damaged or not (ADR-304).
+    pub fn slot_name<D: BlockDevice>(
+        &self,
+        dev: &D,
+        slot: usize,
+    ) -> Result<Option<ObjectName>, FsError> {
+        let dir = self.dir(dev)?;
+        Ok((1..=MAX_FILES)
+            .contains(&slot)
+            .then(|| Self::field(&dir, slot)))
+    }
+
+    /// Remove one damaged directory entry, by slot, in ONE transaction of one block (ADR-304).
+    /// The slot must be one this call's own `fsck` pass judges damaged. Only the directory is
+    /// written: the entry's extent is what may be wrong, so no block is freed or erased on its
+    /// word. [`repair`](Self::repair) returns the blocks once nothing else blocks it.
+    pub fn drop_damaged<D: BlockDevice>(
+        &mut self,
+        dev: &mut D,
+        slot: usize,
+    ) -> Result<Dropped, FsError> {
+        let (sum, _) = self.check(dev, |_| {})?;
+        if !(1..=MAX_FILES).contains(&slot) || sum.damaged & (1 << slot) == 0 {
+            return Ok(Dropped::Refused);
+        }
+        let mut dir = self.dir(dev)?;
+        let off = slot * SLOT;
+        let done = Dropped::Done {
+            name: Self::field(&dir, slot),
+            start: le64(&dir, off + E_START),
+            len: le64(&dir, off + E_LEN),
+            live: Self::slot_used(&dir, slot),
+        };
+        dir[off..off + SLOT].fill(0);
+        self.journal.commit(dev, &[(DIR_BLOCK, dir)])?;
+        Ok(done)
+    }
+
+    /// A slot's name field, as it is on the device.
+    fn field(dir: &[u8; BLOCK_SIZE], slot: usize) -> ObjectName {
+        let mut n = [0u8; MAX_NAME];
+        n.copy_from_slice(&dir[slot * SLOT + E_NAME..slot * SLOT + E_NAME + MAX_NAME]);
+        ObjectName(n)
+    }
+
     /// The pass behind `fsck` and `repair`: the summary, and the block map the live entries claim.
     fn check<D: BlockDevice>(
         &self,
@@ -826,15 +898,14 @@ impl Filesystem {
         if le64(&dir, 0) != FS_MAGIC || le64(&dir, 8) != FS_VERSION {
             found(Problem::Header);
         }
-        let field = |slot: usize| -> ObjectName {
-            let mut n = [0u8; MAX_NAME];
-            n.copy_from_slice(&dir[slot * SLOT + E_NAME..slot * SLOT + E_NAME + MAX_NAME]);
-            ObjectName(n)
-        };
+        let field = |slot: usize| Self::field(&dir, slot);
+        let mut damaged = 0u64;
+        let mut trust = [TRUST_NONE; MAX_FILES + 1];
         for slot in 1..=MAX_FILES {
             let Some((start, len)) = Self::slot_extent(&dir, slot) else {
                 if dir[slot * SLOT..(slot + 1) * SLOT].iter().any(|&b| b != 0) {
                     found(Problem::Residue { slot });
+                    damaged |= 1 << slot;
                 }
                 continue;
             };
@@ -845,6 +916,7 @@ impl Filesystem {
                 && name.0[end..].iter().all(|&b| b == 0);
             if !named {
                 found(Problem::Name { slot });
+                damaged |= 1 << slot;
             }
             let earlier = || (1..slot).filter(|&s| Self::slot_used(&dir, s));
             if earlier().any(|s| field(s) == name) {
@@ -852,6 +924,7 @@ impl Filesystem {
             }
             if !extent_ok(dev, start, len) {
                 found(Problem::Extent(name));
+                damaged |= 1 << slot;
                 continue;
             }
             let (first, blocks) = (start - FILE_DATA_START, len.div_ceil(BLOCK_SIZE));
@@ -875,11 +948,20 @@ impl Filesystem {
             }
             match self.walk(dev, start, len, sum_start(&dir, slot), |_, _| {}) {
                 Ok(s) => match sum_matches(&dir, slot, s) {
-                    None => unchecked += 1,
-                    Some(true) => {}
-                    Some(false) => found(Problem::Damaged(name)),
+                    None => {
+                        unchecked += 1;
+                        trust[slot] = TRUST_UNCHECKED;
+                    }
+                    Some(true) => trust[slot] = TRUST_VERIFIED,
+                    Some(false) => {
+                        found(Problem::Damaged(name));
+                        damaged |= 1 << slot;
+                    }
                 },
-                Err(_) => found(Problem::Unreadable(name)),
+                Err(_) => {
+                    found(Problem::Unreadable(name));
+                    damaged |= 1 << slot;
+                }
             }
         }
         let leaked = |b: usize| Self::bit(&bitmap, b) && !Self::bit(&owned, b);
@@ -900,6 +982,34 @@ impl Filesystem {
         }
         sum.objects = objects;
         sum.unchecked = unchecked;
+        // Two entries that share a name or a block: the fault is the less trusted one's, and
+        // either's when they are trusted alike (ADR-304).
+        let live = |s: &usize| Self::slot_used(&dir, *s);
+        for b in (1..=MAX_FILES).filter(live) {
+            for a in (1..b).filter(live) {
+                let shared = field(a) == field(b)
+                    || match (Self::slot_extent(&dir, a), Self::slot_extent(&dir, b)) {
+                        (Some((s, l)), Some((o, m))) => {
+                            l > 0
+                                && m > 0
+                                && extent_ok(dev, s, l)
+                                && extent_ok(dev, o, m)
+                                && s < o + m.div_ceil(BLOCK_SIZE)
+                                && o < s + l.div_ceil(BLOCK_SIZE)
+                        }
+                        _ => false,
+                    };
+                if shared {
+                    if trust[a] <= trust[b] {
+                        damaged |= 1 << a;
+                    }
+                    if trust[b] <= trust[a] {
+                        damaged |= 1 << b;
+                    }
+                }
+            }
+        }
+        sum.damaged = damaged;
         Ok((sum, owned))
     }
 

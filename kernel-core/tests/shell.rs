@@ -1703,17 +1703,17 @@ fn roles_limit_what_an_account_may_do() {
     let log = feed_as(
         &host,
         &mut viewer,
-        "login eye\rc\rwhoami\rls\rwrite note hi\rfsck-repair\rhalt\rpasswd op\rpasswd eye admin\rpasswd eye\rd\rd\r",
+        "login eye\rc\rwhoami\rls\rwrite note hi\rfsck-repair\rfsck-drop 1\rhalt\rpasswd op\rpasswd eye admin\rpasswd eye\rd\rd\r",
         &mut fs,
         &mut dev,
     );
     assert!(log.contains("welcome, eye (viewer)"), "{log}");
     assert!(log.contains("\r\neye (viewer)\r\n"), "{log}");
-    // `write` and `fsck-repair` (ADR-294).
+    // `write`, `fsck-repair` (ADR-294) and `fsck-drop` (ADR-304).
     assert_eq!(
         log.matches("permission denied: console.write (not for the viewer role)")
             .count(),
-        2,
+        3,
         "{log}"
     );
     assert!(
@@ -2160,4 +2160,95 @@ fn fsck_repair_rebuilds_the_map_only_when_asked() {
     );
     assert!(log.contains("fsck: clean, 1 object(s)"), "{log}");
     assert!(log.contains("fsck: nothing to repair"), "{log}");
+}
+
+use kernel_core::login::Role;
+
+/// `fsck` names the damaged slot and `fsck-drop` takes it and no other; then the map repairs
+/// (ADR-304).
+#[test]
+fn fsck_drop_removes_the_slot_fsck_names() {
+    let mut dev = device();
+    Filesystem::format(&mut dev).unwrap();
+    let mut fs = Filesystem::mount(&mut dev).unwrap();
+    fs.create(&mut dev, "plan", b"ship it\n").unwrap();
+    fs.create(&mut dev, "keep", b"safe\n").unwrap();
+    damage_start(&mut dev, 1);
+    let log = drive(
+        "fsck\rfsck-repair\rfsck-drop\rfsck-drop 0\rfsck-drop 64\rfsck-drop 2\rfsck-drop 1\rfsck-repair\rfsck\r",
+        &mut fs,
+        &mut dev,
+    );
+    for line in [
+        "fsck: slot 1 is damaged: `fsck-drop 1` removes its entry",
+        "fsck: repair refused",
+        "does not judge slot 2 damaged",
+        "fsck-drop: slot 1 removed: plan, 8 byte(s)",
+        "fsck: repaired, 1 block(s) returned to free",
+        "fsck: clean, 1 object(s), 0 unchecked",
+    ] {
+        assert!(log.contains(line), "{line}: {log}");
+    }
+    assert_eq!(log.matches("usage: fsck-drop SLOT").count(), 3, "{log}");
+    assert_eq!(fs.read(&dev, "keep").as_deref(), Ok(&b"safe\n"[..]));
+}
+
+/// The account and ownership records are never dropped, and an operator cannot drop another's
+/// damaged object (ADR-304).
+#[test]
+fn fsck_drop_keeps_authority() {
+    let mut dev = device();
+    Filesystem::format(&mut dev).unwrap();
+    let mut fs = Filesystem::mount(&mut dev).unwrap();
+    fs.create(&mut dev, ".users", b"x\n").unwrap();
+    fs.create(&mut dev, ".owners", b"plan:bob\n").unwrap();
+    fs.create(&mut dev, "plan", b"ship it\n").unwrap();
+    for slot in [1, 3] {
+        damage_start(&mut dev, slot);
+    }
+    // Run past the session's lock, as a logged-in admin and then as the operator `eve`.
+    let mut out = String::new();
+    let mut nav = kernel_core::browser::Navigator::new();
+    for (line, role, user) in [
+        ("fsck", Role::Admin, "ada"),
+        ("fsck-drop 1", Role::Admin, "ada"),
+        ("fsck-drop 2", Role::Operator, "eve"),
+        ("fsck-drop 3", Role::Operator, "eve"),
+    ] {
+        shell::execute_as(
+            line,
+            &TestHost,
+            &mut fs,
+            &mut dev,
+            &[],
+            &mut nav,
+            role,
+            Some(user),
+            &mut |s| out.push_str(s),
+        );
+    }
+    assert!(
+        out.contains("slot 1 is damaged: a machine record, kept"),
+        "{out}"
+    );
+    assert!(
+        out.contains("slot 1 holds .users, a machine record"),
+        "{out}"
+    );
+    assert!(out.contains("slot 2 holds .owners"), "{out}");
+    assert!(out.contains("plan belongs to bob"), "{out}");
+    for name in [".users", ".owners", "plan"] {
+        assert!(fs.stat(&dev, name).is_ok(), "{name}");
+    }
+}
+
+/// Put a directory slot's start block off the device, with no commit record left to replay.
+fn damage_start(dev: &mut MemBlockDevice, slot: usize) {
+    use kernel_core::storage::BLOCK_SIZE;
+    dev.write_block(0, &[0u8; BLOCK_SIZE]).unwrap();
+    let mut dir = [0u8; BLOCK_SIZE];
+    dev.read_block(kernel_core::fs::DIR_BLOCK, &mut dir)
+        .unwrap();
+    dir[slot * 64 + 40..][..8].fill(0xFF);
+    dev.write_block(kernel_core::fs::DIR_BLOCK, &dir).unwrap();
 }

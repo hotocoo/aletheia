@@ -109,6 +109,8 @@ fn risk_of(name: &str) -> Risk {
         // `listen` opens this machine to whoever dials it, and answers them (ADR-276).
         // `fsck-repair` rewrites the block map (ADR-294).
         "fsck-repair" => Risk::Destructive,
+        // `fsck-drop` removes a directory entry (ADR-304).
+        "fsck-drop" => Risk::Destructive,
         "write" | "append" | "touch" | "cp" | "mv" | "rm" | "reboot" | "halt" | "tcp" | "tls"
         | "https" | "resolve" | "nameserver" | "listen" => Risk::Destructive,
         // `oc` moves silicon — into the overclock band when asked — so a human answers for it
@@ -335,6 +337,7 @@ mod tests {
                     | "mv"
                     | "rm"
                     | "fsck-repair"
+                    | "fsck-drop"
                     | "reboot"
                     | "halt"
                     | "tcp"

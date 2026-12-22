@@ -7,8 +7,8 @@
 extern crate alloc;
 
 use kernel_core::fs::{
-    DirEntry, FaultDevice, Filesystem, FsError, FsckSummary, Problem, Repair, BITMAP_BLOCK,
-    DIR_BLOCK, FILE_DATA_START, MAX_FILES, MAX_FILE_BYTES,
+    DirEntry, Dropped, FaultDevice, Filesystem, FsError, FsckSummary, Problem, Repair,
+    BITMAP_BLOCK, DIR_BLOCK, FILE_DATA_START, MAX_FILES, MAX_FILE_BYTES,
 };
 use kernel_core::storage::{BlockDevice, MemBlockDevice, BLOCK_SIZE};
 
@@ -556,7 +556,8 @@ fn fsck_compares_the_bitmap_and_the_extents_both_ways() {
             FsckSummary {
                 objects: 2,
                 unchecked: 0,
-                problems: 0
+                problems: 0,
+                damaged: 0
             },
             Vec::new()
         )
@@ -766,5 +767,102 @@ fn an_owned_block_marked_free_is_never_allocated() {
         }
         assert_eq!(fs.read(&dev, "big"), Ok(vec![7u8; BLOCK_SIZE + 100]));
         assert_eq!(problems(&fs, &dev).0.problems, 0, "overwrite {overwrite}");
+    }
+}
+
+/// Put `value` into an entry field of `slot`, with no commit record left to replay over it.
+fn damage_slot(dev: &mut MemBlockDevice, slot: usize, field: usize, value: &[u8]) {
+    dev.write_block(0, &[0u8; BLOCK_SIZE]).unwrap();
+    let mut dir = [0u8; BLOCK_SIZE];
+    dev.read_block(DIR_BLOCK, &mut dir).unwrap();
+    dir[slot * SLOT_BYTES + field..][..value.len()].copy_from_slice(value);
+    dev.write_block(DIR_BLOCK, &dir).unwrap();
+}
+
+/// Refused slots write nothing.
+fn refused(fs: &mut Filesystem, dev: &mut MemBlockDevice, slot: usize) {
+    let mut counting = FaultDevice::new(dev, usize::MAX);
+    assert_eq!(fs.drop_damaged(&mut counting, slot), Ok(Dropped::Refused));
+    assert_eq!(counting.used(), 0, "slot {slot}");
+}
+
+/// Every way `fsck` blames a slot: that slot alone is taken, only the directory changes, and then
+/// `fsck` finds nothing but leaks and `repair` returns them (ADR-304).
+#[test]
+fn a_damaged_entry_is_dropped_and_then_the_map_repairs() {
+    let (d, f) = checked_pair();
+    let two = f.stat(&d, "two").unwrap();
+    let far = u64::MAX.to_le_bytes();
+    let onto_two = (two.start as u64).to_le_bytes();
+    // (entry field of `big` in slot 1, bytes): start off the device, start on the neighbour,
+    // length into the neighbour, a bad name, the neighbour's name, a lost "used" flag, rot.
+    let cases: [(usize, &[u8]); 7] = [
+        (40, &far),
+        (40, &onto_two),
+        (48, &(3 * BLOCK_SIZE as u64).to_le_bytes()),
+        (0, b"/"),
+        (0, b"two"),
+        (56, &[0]),
+        (60, &[0xAA]),
+    ];
+    for (field, value) in cases {
+        let (mut dev, mut fs) = checked_pair();
+        damage_slot(&mut dev, 1, field, value);
+        assert_eq!(problems(&fs, &dev).0.damaged, 1 << 1, "field {field}");
+        for healthy in [0, 2, 3, MAX_FILES, MAX_FILES + 1] {
+            refused(&mut fs, &mut dev, healthy);
+        }
+        let map_before = map(&dev);
+        let mut counting = FaultDevice::new(&mut dev, usize::MAX);
+        assert!(matches!(
+            fs.drop_damaged(&mut counting, 1),
+            Ok(Dropped::Done { .. })
+        ));
+        // One journalled block.
+        assert_eq!(counting.used(), 6);
+        assert_eq!(map(&dev), map_before);
+        assert_eq!(fs.read(&dev, "two").as_deref(), Ok(&b"second"[..]));
+        let found = problems(&fs, &dev).1;
+        assert!(
+            found.iter().all(|p| matches!(p, Problem::Leaked { .. })),
+            "field {field}: {found:?}"
+        );
+        assert!(matches!(
+            fs.repair(&mut dev, |_| {}),
+            Ok(Repair::Done { .. })
+        ));
+        assert_eq!(problems(&fs, &dev).0.problems, 0);
+        assert_eq!(fs.read(&dev, "two").as_deref(), Ok(&b"second"[..]));
+    }
+}
+
+/// Entries trusted alike that conflict are both offered; a fault at any point of the drop leaves
+/// the directory wholly old or wholly new.
+#[test]
+fn an_undecidable_conflict_offers_both_and_the_drop_is_one_transaction() {
+    let (mut dev, fs) = checked_pair();
+    for slot in [1, 2] {
+        damage_slot(&mut dev, slot, 56, &1u64.to_le_bytes());
+    }
+    damage_slot(&mut dev, 2, 0, b"big");
+    assert_eq!(problems(&fs, &dev).0.damaged, 0b110);
+
+    let dir_of = |dev: &MemBlockDevice| {
+        let mut b = [0u8; BLOCK_SIZE];
+        dev.read_block(DIR_BLOCK, &mut b).unwrap();
+        b
+    };
+    let (mut dev, _) = checked_pair();
+    damage_slot(&mut dev, 1, 40, &u64::MAX.to_le_bytes());
+    let (start, old) = (dev.snapshot(), dir_of(&dev));
+    let mut new = old;
+    new[SLOT_BYTES..2 * SLOT_BYTES].fill(0);
+    for allow in 0..=6 {
+        dev.restore(&start);
+        let mut fs = Filesystem::mount(&mut dev).unwrap();
+        let _ = fs.drop_damaged(&mut FaultDevice::new(&mut dev, allow), 1);
+        Filesystem::mount(&mut dev).unwrap();
+        let now = dir_of(&dev);
+        assert!(now == old || now == new, "allow {allow}");
     }
 }

@@ -368,6 +368,38 @@ print("ok" if wall >= 9 and mono >= 0.8 * wall else "rtc %ds, uptime %.2fs" % (w
   return $bad
 }
 
+# ADR-304: between the two boots, damage the persistent disk as a bad disk would: a directory entry
+# whose extent starts far off the data area (in the last slot, which these sessions never reach), one
+# leaked bit in the block map, and no commit record left for the mount to replay over either.
+damage_disk() {
+  python3 - "$1" <<'PY'
+import struct, sys
+BLOCK, SLOT, DATA_START = 4096, 64, 65
+with open(sys.argv[1], "r+b") as disk:
+    disk.write(bytes(BLOCK))
+    disk.seek(DATA_START * BLOCK + 63 * SLOT)
+    disk.write(struct.pack("<40sQQQ", b"bogus", 1 << 40, 1, 1))
+    at = (DATA_START + 1) * BLOCK + 20
+    disk.seek(at)
+    leak = disk.read(1)[0]
+    assert not leak & 1, "the block to leak is in use"
+    disk.seek(at)
+    disk.write(bytes([leak | 1]))
+PY
+}
+
+# What the second boot says of it: the healthy slot refused, the repair blocked, then the entry
+# named by `fsck` removed and the repair done. The later `fsck` is checked clean with every session.
+check_damage() {
+  local label="$1" log="$2" line
+  for line in "fsck: slot 63 is damaged: \`fsck-drop 63\` removes its entry" \
+    "does not judge slot 1 damaged" "fsck: repair refused, nothing written" \
+    "fsck-drop: slot 63 removed: bogus" "fsck: repaired, 1 block(s) returned to free"; do
+    grep -qF "$line" <<<"$log" || { echo "  FAIL [$label/second] damaged entry: no '$line'"; return 1; }
+  done
+  echo "  [pass] $label: the damaged entry was removed by slot and the block map repaired"
+}
+
 hr() { printf '========================================================================\n'; }
 
 # ---------------------------------------------------------------------------------------------
@@ -433,10 +465,12 @@ mmio_leg() {
   local r1; r1="$(grep -a 'completions:' "$log" | tail -1)"
 
   echo "--> session 2: a SECOND boot must still hold what the operator typed"
-  drive_session "$log" 180 "cat manifesto" "login ada" "wrong-guess" "login ada" "Sesame-42" "whoami" "cat .users" "ls" "cat manifesto" "cat backup" "grep work manifesto" "fsck" "refresh" "persona" "+2" "lsblk" "halt"
+  damage_disk "$pimg" || { echo "  FAIL [$label] could not damage the disk"; fail=1; return 1; }
+  drive_session "$log" 180 "cat manifesto" "login ada" "wrong-guess" "login ada" "Sesame-42" "whoami" "cat .users" "ls" "cat manifesto" "cat backup" "grep work manifesto" "fsck" "fsck-drop 1" "fsck-repair" "fsck-drop 63" "fsck-repair" "fsck" "refresh" "persona" "+2" "lsblk" "halt"
   sed -n '/interactive console/,$p' "$log"
   check_session "$label" "$CONSOLE_RC" 0 "$(cat "$log")" second
   local s2=$?
+  check_damage "$label" "$(cat "$log")" || { s2=$((s2 + 1)); fail=1; }
   # Block reads slept until the virtio-mmio interrupt (ADR-261).
   completion_proof "$label" "$r1" "$(grep -a 'completions:' "$log" | tail -1)" || { s2=$((s2 + 1)); fail=1; }
 
@@ -515,10 +549,12 @@ x86_leg() {
 
   echo "--> session 2: a SECOND boot must still hold what the operator typed"
   cp "$vars" "$work/vars.fd"
-  drive_session "$log" 180 "cat manifesto" "login ada" "wrong-guess" "login ada" "Sesame-42" "whoami" "cat .users" "ls" "cat manifesto" "cat backup" "grep work manifesto" "fsck" "refresh" "persona" "+2" "lsblk" "halt"
+  damage_disk "$persist" || { echo "  FAIL [$label] could not damage the disk"; fail=1; return 1; }
+  drive_session "$log" 180 "cat manifesto" "login ada" "wrong-guess" "login ada" "Sesame-42" "whoami" "cat .users" "ls" "cat manifesto" "cat backup" "grep work manifesto" "fsck" "fsck-drop 1" "fsck-repair" "fsck-drop 63" "fsck-repair" "fsck" "refresh" "persona" "+2" "lsblk" "halt"
   sed -n '/interactive console/,$p' "$log"
   check_session "$label" "$CONSOLE_RC" 33 "$(cat "$log")" second
   local s2=$?
+  check_damage "$label" "$(cat "$log")" || { s2=$((s2 + 1)); fail=1; }
   # The console's reads after boot slept until the device's completion interrupt woke the CPU, and
   # the bounding timer never had to (ADR-260): every sleep ended by a completion.
   completion_proof "$label" "$r1" "$(grep -a 'completions:' "$log" | tail -1)" || { s2=$((s2 + 1)); fail=1; }
