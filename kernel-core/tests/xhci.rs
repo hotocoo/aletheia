@@ -46,7 +46,6 @@ const RTS: usize = 0x1000;
 const DB: usize = 0x2000;
 const PORTS: usize = 8;
 const KBD_PORT: usize = 1;
-const SLOT: u8 = 1;
 
 /// Named ways the simulated controller or keyboard misbehaves.
 #[derive(Clone, Default)]
@@ -75,6 +74,18 @@ struct Faults {
     unplug_after_transfers: Option<u32>,
     /// The device is pulled out as this command reaches the controller.
     unplug_on_command: Option<u32>,
+    /// The device on [`HUB_ROOT`] is a hub of [`HUB_PORTS`] ports, at this speed.
+    hub: Option<u32>,
+    /// The hub descriptor, when it is to lie.
+    hub_desc: Option<Vec<u8>>,
+    /// GET_STATUS answers two bytes.
+    short_hub_status: bool,
+    /// A port reset never completes.
+    hub_reset_hangs: bool,
+    /// The device behind the hub says it is a hub.
+    child_is_hub: bool,
+    /// The keyboard sends this report while the next hub request is being answered.
+    press_during_hub_request: Option<[u8; 8]>,
 }
 
 #[derive(Default)]
@@ -135,21 +146,42 @@ struct Sim {
     seg_size: u32,
     enq: u32,
     pcs: bool,
-    ep0: Ring,
-    intr: Ring,
-    intr_dci: u8,
-    pending: Option<(u64, u64, u32)>,
     reports: VecDeque<[u8; 8]>,
-    setup: Option<(u64, [u8; 8])>,
-    data: Option<(u64, u64, u32)>,
     commands: Vec<u32>,
     config_value: u8,
     protocol: Option<u16>,
     mps0: u16,
     /// Device slots enabled and not yet disabled.
     slots: u32,
-    /// The root port index of the device last addressed.
-    dev: usize,
+    /// Per slot id, what the controller holds for it.
+    dev: [Dev; 8],
+    /// The hub's ports: (wPortStatus, wPortChange).
+    hub_ports: [(u16, u16); HUB_PORTS],
+    /// Slot Context dwords 0..3 as given to each Address Device and Configure Endpoint.
+    addressed: Vec<[u32; 3]>,
+    configured: Vec<[u32; 3]>,
+}
+
+const HUB_PORTS: usize = 4;
+/// The root port index the simulated hub is on.
+const HUB_ROOT: usize = 1;
+
+/// One device slot: where its device is and its two rings.
+#[derive(Default)]
+struct Dev {
+    used: bool,
+    root: usize,
+    route: u32,
+    ep0: Ring,
+    intr: Ring,
+    intr_dci: u8,
+    pending: Option<(u64, u64, u32)>,
+    setup: Option<(u64, [u8; 8])>,
+    data: Option<(u64, u64, u32)>,
+}
+
+fn slot_context(ictx: usize, csz: usize) -> [u32; 3] {
+    [0, 4, 8].map(|o| rd32(ictx + csz + o))
 }
 
 impl Sim {
@@ -158,6 +190,9 @@ impl Sim {
         let mut s = Sim::default();
         if !f.no_device {
             s.portsc[KBD_PORT - 1] = 1 | 1 << 9 | speed << 10;
+        }
+        if let Some(speed) = f.hub {
+            s.portsc[HUB_ROOT] = 1 | 1 << 9 | speed << 10;
         }
         s.f = f;
         s
@@ -200,17 +235,111 @@ impl Sim {
     }
 
     fn unplug(&mut self, i: usize) {
-        if i == self.dev {
-            self.pending = None;
+        for d in self.dev.iter_mut().filter(|d| d.used && d.root == i) {
+            d.pending = None;
             self.reports.clear();
         }
         self.port_change(i, 0);
     }
 
-    fn device_desc(&self) -> Vec<u8> {
+    /// The slot of the hub, and of the device behind it, if enabled.
+    fn slot_at(&self, hub: bool) -> Option<usize> {
+        (1..8).find(|&n| self.dev[n].used && self.is_hub(n) == hub)
+    }
+
+    fn is_hub(&self, n: usize) -> bool {
+        self.f.hub.is_some() && self.dev[n].root == HUB_ROOT && self.dev[n].route == 0
+    }
+
+    /// Something plugged into hub port `p` (1-based) with these `wPortStatus` speed bits.
+    fn plug_child(&mut self, p: usize, speed_bits: u16) {
+        self.hub_ports[p - 1].0 = 1 | 1 << 8 | speed_bits;
+        self.hub_ports[p - 1].1 |= 1;
+        self.hub_deliver();
+    }
+
+    fn unplug_child(&mut self, p: usize) {
+        for d in self
+            .dev
+            .iter_mut()
+            .filter(|d| d.used && d.route == p as u32)
+        {
+            d.pending = None;
+            self.reports.clear();
+        }
+        self.hub_ports[p - 1].0 = 1 << 8;
+        self.hub_ports[p - 1].1 |= 1;
+        self.hub_deliver();
+    }
+
+    fn hub_deliver(&mut self) {
+        let Some(n) = self.slot_at(true) else {
+            return;
+        };
+        let d = &mut self.dev[n];
+        if d.pending.is_none() {
+            if let Some((at, param, status, _)) = d.intr.next() {
+                d.pending = Some((at, param, status & 0x1FFFF));
+            }
+        }
+        let bitmap = (0..HUB_PORTS)
+            .filter(|&i| self.hub_ports[i].1 != 0)
+            .fold(0u8, |b, i| b | 1 << (i + 1));
+        if bitmap == 0 {
+            return;
+        }
+        if let Some((at, buf, len)) = self.dev[n].pending.take() {
+            unsafe { (buf as usize as *mut u8).write_volatile(bitmap) };
+            let dci = self.dev[n].intr_dci;
+            self.xfer_event(n, at, len - 1, CC_SUCCESS, dci);
+        }
+    }
+
+    /// The hub's answer to a request, `None` for a stall.
+    fn hub_request(&mut self, req: [u8; 8]) -> Option<Vec<u8>> {
+        let value = u16::from_le_bytes([req[2], req[3]]);
+        let port = req[4] as usize;
+        if let Some(r) = self.f.press_during_hub_request.take() {
+            self.reports.push_back(r);
+            self.deliver();
+        }
+        match (req[0], req[1]) {
+            // Think time 16 FS bit times (wHubCharacteristics bits 6:5 = 2).
+            (0xA0, 6) => Some(
+                self.f
+                    .hub_desc
+                    .clone()
+                    .unwrap_or_else(|| vec![9, 0x29, HUB_PORTS as u8, 0x40, 0, 1, 0, 0, 0xFF]),
+            ),
+            (0xA0, 0) => Some(vec![0; 4]),
+            (0xA3, 0) => {
+                let (status, change) = self.hub_ports[port - 1];
+                let mut v = [status.to_le_bytes(), change.to_le_bytes()].concat();
+                if self.f.short_hub_status {
+                    v.truncate(2);
+                }
+                Some(v)
+            }
+            (0x23, 3) => {
+                let p = &mut self.hub_ports[port - 1];
+                if value == 4 && p.0 & 1 != 0 && !self.f.hub_reset_hangs {
+                    p.0 |= 2;
+                    p.1 |= 1 << 4;
+                }
+                Some(vec![])
+            }
+            (0x23, 1) => {
+                self.hub_ports[port - 1].1 &= !(1 << (value - 16));
+                Some(vec![])
+            }
+            _ => None,
+        }
+    }
+
+    fn device_desc(&self, class: u8) -> Vec<u8> {
         let mps0 = self.f.full_speed_mps0.unwrap_or(64);
         let mut d = vec![
-            18, 1, 0x00, 0x02, 0, 0, 0, mps0, 0x27, 0x06, 0x01, 0x00, 0, 0, 1, 2, 3, 1,
+            18, 1, 0x00, 0x02, class, 0, 0, mps0, 0x27, 0x06, 0x01, 0x00, 0, 0, 1, 2, 3, 1,
         ];
         if self.f.short_device_desc {
             d.truncate(10);
@@ -218,7 +347,12 @@ impl Sim {
         d
     }
 
-    fn config_desc(&self) -> Vec<u8> {
+    fn config_desc(&self, hub: bool) -> Vec<u8> {
+        if hub {
+            return vec![
+                9, 2, 25, 0, 1, 1, 0, 0xE0, 0, 9, 4, 0, 0, 1, 9, 0, 0, 0, 7, 5, 0x81, 3, 2, 0, 12,
+            ];
+        }
         let protocol = if self.f.mouse { 2 } else { 1 };
         let mut c = vec![9, 2, 0, 0, 1, 1, 0, 0xA0, 50];
         c.extend_from_slice(&[9, 4, 0, 0, 1, 3, 1, protocol, 0]);
@@ -235,6 +369,8 @@ impl Sim {
             self.commands.push(kind);
             let csz = self.csz();
             let mut code = 1u8;
+            let mut slot = (control >> 24) as u8;
+            let n = slot as usize;
             match kind {
                 TRB_ENABLE_SLOT => {
                     // SLOTS_WANT in the driver: a slot never given back runs out.
@@ -242,6 +378,12 @@ impl Sim {
                         code = 9;
                     } else {
                         self.slots += 1;
+                        let n = (1..8).find(|&n| !self.dev[n].used).unwrap();
+                        self.dev[n] = Dev {
+                            used: true,
+                            ..Dev::default()
+                        };
+                        slot = n as u8;
                     }
                 }
                 TRB_DISABLE_SLOT => {
@@ -249,23 +391,26 @@ impl Sim {
                         code = 11;
                     } else {
                         self.slots -= 1;
-                        self.pending = None;
+                        self.dev[n] = Dev::default();
                     }
                 }
                 TRB_ADDRESS_DEVICE => {
                     let ictx = param as usize;
-                    self.dev = (rd32(ictx + csz + 4) >> 16) as usize - 1;
+                    let ctx = slot_context(ictx, csz);
+                    self.addressed.push(ctx);
+                    self.dev[n].root = (ctx[1] >> 16 & 0xFF) as usize - 1;
+                    self.dev[n].route = ctx[0] & 0xF_FFFF;
                     if rd32(ictx + 4) != 0b11 {
                         code = 5;
                     } else {
                         let ep0 = ictx + 2 * csz;
                         let dq = rd64(ep0 + 8);
-                        self.ep0 = Ring {
+                        self.dev[n].ep0 = Ring {
                             deq: dq & !0xF,
                             ccs: dq & 1 != 0,
                         };
                         self.mps0 = (rd32(ep0 + 4) >> 16) as u16;
-                        let octx = rd64(self.dcbaa as usize + 8 * SLOT as usize) as usize;
+                        let octx = rd64(self.dcbaa as usize + 8 * n) as usize;
                         if !self.f.state_lie {
                             wr32(octx + 12, 2 << 27 | 1);
                         }
@@ -284,12 +429,13 @@ impl Sim {
                     } else {
                         let ep = ictx + (dci as usize + 1) * csz;
                         let dq = rd64(ep + 8);
-                        self.intr = Ring {
+                        self.configured.push(slot_context(ictx, csz));
+                        self.dev[n].intr = Ring {
                             deq: dq & !0xF,
                             ccs: dq & 1 != 0,
                         };
-                        self.intr_dci = dci as u8;
-                        let octx = rd64(self.dcbaa as usize + 8 * SLOT as usize) as usize;
+                        self.dev[n].intr_dci = dci as u8;
+                        let octx = rd64(self.dcbaa as usize + 8 * n) as usize;
                         wr32(octx + dci as usize * csz, 1);
                     }
                 }
@@ -297,11 +443,12 @@ impl Sim {
             }
             if self.f.unplug_on_command == Some(kind) {
                 self.f.unplug_on_command = None;
-                self.unplug(self.dev);
+                self.unplug(self.dev[n.max(slot as usize)].root);
                 code = 4;
                 // A command that fails enables nothing.
                 if kind == TRB_ENABLE_SLOT {
                     self.slots -= 1;
+                    self.dev[slot as usize] = Dev::default();
                 }
             }
             if let Some((k, c)) = self.f.cmd_code {
@@ -313,13 +460,13 @@ impl Sim {
             self.event(
                 ptr,
                 (code as u32) << 24,
-                TRB_COMMAND_COMPLETION << 10 | (SLOT as u32) << 24,
+                TRB_COMMAND_COMPLETION << 10 | (slot as u32) << 24,
             );
         }
     }
 
-    fn xfer_event(&mut self, ptr: u64, residual: u32, code: u8, dci: u8) {
-        let slot = if self.f.xfer_slot_lie { SLOT + 1 } else { SLOT };
+    fn xfer_event(&mut self, n: usize, ptr: u64, residual: u32, code: u8, dci: u8) {
+        let slot = n as u8 + if self.f.xfer_slot_lie { 1 } else { 0 };
         self.event(
             ptr,
             (code as u32) << 24 | residual,
@@ -327,33 +474,41 @@ impl Sim {
         );
     }
 
-    fn control(&mut self) {
-        while let Some((at, param, status, control)) = self.ep0.next() {
+    fn control(&mut self, n: usize) {
+        while let Some((at, param, status, control)) = self.dev[n].ep0.next() {
             match (control >> 10) & 0x3F {
                 TRB_SETUP => {
-                    self.setup = Some((at, param.to_le_bytes()));
-                    self.data = None;
+                    self.dev[n].setup = Some((at, param.to_le_bytes()));
+                    self.dev[n].data = None;
                 }
-                TRB_DATA => self.data = Some((at, param, status & 0x1FFFF)),
+                TRB_DATA => self.dev[n].data = Some((at, param, status & 0x1FFFF)),
                 TRB_STATUS => {
                     match self.f.unplug_after_transfers {
                         Some(0) => {
                             self.f.unplug_after_transfers = None;
-                            self.unplug(self.dev);
+                            self.unplug(self.dev[n].root);
                             return;
                         }
                         Some(n) => self.f.unplug_after_transfers = Some(n - 1),
                         None => {}
                     }
-                    let Some((s_at, req)) = self.setup.take() else {
+                    let Some((s_at, req)) = self.dev[n].setup.take() else {
                         continue;
                     };
                     let (rt, rq) = (req[0], req[1]);
                     let value = u16::from_le_bytes([req[2], req[3]]);
+                    let hub = self.is_hub(n);
+                    let behind = self.dev[n].route != 0;
                     let reply: Option<Vec<u8>> = match (rt, rq) {
                         (0x80, 6) => match value >> 8 {
-                            1 => Some(self.device_desc()),
-                            2 => Some(self.config_desc()),
+                            1 => {
+                                Some(self.device_desc(if hub || (behind && self.f.child_is_hub) {
+                                    9
+                                } else {
+                                    0
+                                }))
+                            }
+                            2 => Some(self.config_desc(hub)),
                             _ => None,
                         },
                         (0x00, 9) => {
@@ -364,25 +519,26 @@ impl Sim {
                             self.protocol = Some(value);
                             Some(vec![])
                         }
+                        _ if hub => self.hub_request(req),
                         _ => None,
                     };
                     let Some(reply) = reply else {
-                        self.xfer_event(s_at, 0, CC_STALL, 1);
+                        self.xfer_event(n, s_at, 0, CC_STALL, 1);
                         continue;
                     };
-                    if let Some((d_at, buf, len)) = self.data.take() {
-                        let n = reply.len().min(len as usize);
-                        for (i, b) in reply[..n].iter().enumerate() {
+                    if let Some((d_at, buf, len)) = self.dev[n].data.take() {
+                        let m = reply.len().min(len as usize);
+                        for (i, b) in reply[..m].iter().enumerate() {
                             unsafe { ((buf as usize + i) as *mut u8).write_volatile(*b) };
                         }
-                        let code = if n < len as usize {
+                        let code = if m < len as usize {
                             CC_SHORT_PACKET
                         } else {
                             CC_SUCCESS
                         };
-                        self.xfer_event(d_at, len - n as u32, code, 1);
+                        self.xfer_event(n, d_at, len - m as u32, code, 1);
                     }
-                    self.xfer_event(at, 0, CC_SUCCESS, 1);
+                    self.xfer_event(n, at, 0, CC_SUCCESS, 1);
                 }
                 _ => {}
             }
@@ -390,18 +546,23 @@ impl Sim {
     }
 
     fn deliver(&mut self) {
-        if self.pending.is_none() {
-            if let Some((at, param, status, _control)) = self.intr.next() {
-                self.pending = Some((at, param, status & 0x1FFFF));
+        let Some(n) = self.slot_at(false) else {
+            return;
+        };
+        let d = &mut self.dev[n];
+        if d.pending.is_none() {
+            if let Some((at, param, status, _control)) = d.intr.next() {
+                d.pending = Some((at, param, status & 0x1FFFF));
             }
         }
-        if let (Some((at, buf, len)), Some(r)) = (self.pending, self.reports.front().copied()) {
+        if let (Some((at, buf, len)), Some(r)) = (d.pending, self.reports.front().copied()) {
             self.reports.pop_front();
-            self.pending = None;
+            self.dev[n].pending = None;
             for (i, b) in r.iter().enumerate() {
                 unsafe { ((buf as usize + i) as *mut u8).write_volatile(*b) };
             }
-            self.xfer_event(at, len - 8, CC_SUCCESS, self.intr_dci);
+            let dci = self.dev[n].intr_dci;
+            self.xfer_event(n, at, len - 8, CC_SUCCESS, dci);
         }
     }
 }
@@ -446,7 +607,7 @@ impl NvmeRegs for SimRegs {
                     s.running = false;
                     s.in_reset = s.f.never_leaves_reset;
                     s.seg = 0;
-                    s.pending = None;
+                    s.dev.iter_mut().for_each(|d| d.pending = None);
                 } else {
                     s.running = v & 1 != 0;
                 }
@@ -467,6 +628,13 @@ impl NvmeRegs for SimRegs {
                 if v & (1 << 4) != 0 {
                     if s.portsc[i] & 1 != 0 {
                         s.portsc[i] |= 1 << 1 | 1 << 21;
+                        // A reset hub reports whatever is on its ports anew.
+                        if s.f.hub.is_some() && i == HUB_ROOT {
+                            for p in s.hub_ports.iter_mut().filter(|p| p.0 & 1 != 0) {
+                                p.0 &= !2;
+                                p.1 = 1;
+                            }
+                        }
                         let port = (i as u64 + 1) << 24;
                         s.event(port, 1 << 24, TRB_PORT_STATUS_CHANGE << 10);
                     }
@@ -486,11 +654,16 @@ impl NvmeRegs for SimRegs {
                 assert_eq!(s.erstsz, 1, "one segment programmed before ERSTBA");
             }
             x if x == DB => s.command(),
-            x if x == DB + 4 * SLOT as usize => {
+            x if x > DB && x < DB + 32 => {
+                let n = (x - DB) / 4;
                 if v == 1 {
-                    s.control();
-                } else if v as u8 == s.intr_dci {
-                    s.deliver();
+                    s.control(n);
+                } else if v as u8 == s.dev[n].intr_dci {
+                    if s.is_hub(n) {
+                        s.hub_deliver();
+                    } else {
+                        s.deliver();
+                    }
                 }
             }
             _ => {}
@@ -633,8 +806,8 @@ fn scratchpad_pages_are_provided_and_registered() {
         scratchpads: 3,
         ..Default::default()
     });
-    // dcbaa, 3 scratchpads, command ring, event ring, then the five device frames.
-    assert_eq!(x.dma_regions(), 11);
+    // dcbaa, 3 scratchpads, command ring, event ring, then five device frames and five hub frames.
+    assert_eq!(x.dma_regions(), 16);
     assert!(x.dma_gate_refuses_unregistered());
 }
 
@@ -756,7 +929,10 @@ fn a_mouse_is_not_taken_for_a_keyboard() {
 
 #[test]
 fn a_configuration_whose_lengths_do_not_tile_is_refused() {
-    let good = SimRegs::new(Faults::default()).0.borrow().config_desc();
+    let good = SimRegs::new(Faults::default())
+        .0
+        .borrow()
+        .config_desc(false);
     assert!(parse_boot_keyboard(&good).is_ok());
     let mut zero = good.clone();
     zero[9] = 0; // interface descriptor claims length 0
@@ -861,7 +1037,13 @@ fn a_keyboard_plugged_in_after_start_types() {
     let (mut input, regs) = empty(Faults::default());
     assert_eq!(settle(&mut input), (vec![], vec![]));
     regs.0.borrow_mut().plug(2);
-    assert_eq!(settle(&mut input).1, [UsbNotice::Attached { port: 3 }]);
+    assert_eq!(
+        settle(&mut input).1,
+        [UsbNotice::Attached {
+            port: 3,
+            hub_port: 0
+        }]
+    );
     regs.press(B);
     assert_eq!(settle(&mut input).0, b"b");
 }
@@ -890,7 +1072,13 @@ fn a_keyboard_pulled_out_mid_report_releases_its_keys() {
         .collect();
     assert_eq!(down, [42, 30], "the report already in the ring is heard");
     assert_eq!(up, [30, 42], "and nothing stays held");
-    assert_eq!(input.take_notice(), Some(UsbNotice::Detached { port: 1 }));
+    assert_eq!(
+        input.take_notice(),
+        Some(UsbNotice::Detached {
+            port: 1,
+            hub_port: 0
+        })
+    );
     assert_eq!(regs.0.borrow().slots, 0);
 }
 
@@ -915,7 +1103,13 @@ fn a_device_pulled_out_mid_enumeration_is_given_up_by_name() {
         assert_eq!(input.failed(), None, "the controller stays up");
         assert_eq!(regs.0.borrow().slots, 0, "the slot is given back");
         regs.0.borrow_mut().plug(0);
-        assert_eq!(settle(&mut input).1, [UsbNotice::Attached { port: 1 }]);
+        assert_eq!(
+            settle(&mut input).1,
+            [UsbNotice::Attached {
+                port: 1,
+                hub_port: 0
+            }]
+        );
     }
 }
 
@@ -929,6 +1123,7 @@ fn a_hundred_attach_detach_cycles_leave_the_counts_equal() {
         regs.0.borrow_mut().plug(port);
         let attached = UsbNotice::Attached {
             port: port as u8 + 1,
+            hub_port: 0,
         };
         assert_eq!(settle(&mut input).1, [attached], "cycle {i}");
         regs.press(B);
@@ -956,7 +1151,13 @@ fn a_chattering_port_is_left_alone_until_it_settles() {
         "nothing was enumerated"
     );
     regs.0.borrow_mut().plug(0);
-    assert_eq!(settle(&mut input).1, [UsbNotice::Attached { port: 1 }]);
+    assert_eq!(
+        settle(&mut input).1,
+        [UsbNotice::Attached {
+            port: 1,
+            hub_port: 0
+        }]
+    );
 }
 
 #[test]
@@ -970,8 +1171,236 @@ fn a_second_keyboard_is_taken_when_the_first_leaves() {
     assert_eq!(
         settle(&mut input).1,
         [
-            UsbNotice::Detached { port: 1 },
-            UsbNotice::Attached { port: 5 }
+            UsbNotice::Detached {
+                port: 1,
+                hub_port: 0
+            },
+            UsbNotice::Attached {
+                port: 5,
+                hub_port: 0
+            }
         ]
     );
+}
+
+// --- One hub tier (ADR-298) ----------------------------------------------------------------------
+
+/// `wPortStatus` speed bits.
+const FULL: u16 = 0;
+const LOW: u16 = 1 << 9;
+const HIGH: u16 = 1 << 10;
+
+fn hub(speed: u32) -> Faults {
+    Faults {
+        no_device: true,
+        hub: Some(speed),
+        ..Default::default()
+    }
+}
+
+/// A kept controller with the hub already set up and nothing behind it.
+fn hubbed(f: Faults) -> (Input, SimRegs) {
+    let (mut x, regs) = up(f);
+    assert!(matches!(unsafe { x.bind_keyboard() }, Ok(None)));
+    (KeyboardInput::new(x, None), regs)
+}
+
+const BEHIND: UsbNotice = UsbNotice::Attached {
+    port: 2,
+    hub_port: 3,
+};
+const BEHIND_GONE: UsbNotice = UsbNotice::Detached {
+    port: 2,
+    hub_port: 3,
+};
+
+#[test]
+fn a_keyboard_behind_a_full_speed_hub_is_found_at_boot_and_types() {
+    let (mut x, regs) = up(hub(1));
+    regs.0.borrow_mut().plug_child(3, FULL);
+    let kb = unsafe { x.bind_keyboard() }.expect("bound").expect("found");
+    assert_eq!((kb.dev.port, kb.dev.hub_port, kb.dev.slot), (2, 3, 2));
+    {
+        let s = regs.0.borrow();
+        // xHCI 6.2.2: route 3, full speed, one context; root hub port 2; no TT.
+        assert_eq!(s.addressed[1], [0x0810_0003, 0x0002_0000, 0]);
+        // The hub: Hub bit, contexts up to endpoint 3, four ports, no think time below HS.
+        assert_eq!(s.configured[0], [0x1C10_0000, 0x0402_0000, 0]);
+    }
+    let mut input = KeyboardInput::new(x, Some(kb));
+    regs.press(B);
+    assert_eq!(settle(&mut input), (b"b".to_vec(), vec![]));
+}
+
+#[test]
+fn a_slow_keyboard_behind_a_high_speed_hub_is_told_its_translator() {
+    let (mut input, regs) = hubbed(hub(3));
+    regs.0.borrow_mut().plug_child(3, LOW);
+    assert_eq!(settle(&mut input).1, [BEHIND]);
+    let s = regs.0.borrow();
+    // TT hub slot 1, TT port 3 (dword 2); the hub says think time 2 (bits 17:16).
+    assert_eq!(s.addressed[1], [0x0820_0003, 0x0002_0000, 0x0301]);
+    assert_eq!(s.configured[0], [0x1C30_0000, 0x0402_0000, 0x0002_0000]);
+    drop(s);
+    regs.0.borrow_mut().unplug_child(3);
+    settle(&mut input);
+    regs.0.borrow_mut().plug_child(3, HIGH);
+    assert_eq!(settle(&mut input).1, [BEHIND]);
+    assert_eq!(regs.0.borrow().addressed[2][2], 0, "high speed needs none");
+}
+
+#[test]
+fn cycles_behind_a_hub_and_of_the_hub_leak_no_slot_or_frame() {
+    let (mut input, regs) = hubbed(hub(1));
+    let frames = || FRAMES.with(|c| c.load(Ordering::Relaxed));
+    let before = (frames(), input.dma_regions());
+    for i in 0..100 {
+        regs.0.borrow_mut().plug_child(3, FULL);
+        assert_eq!(settle(&mut input).1, [BEHIND], "cycle {i}");
+        regs.press(B);
+        assert_eq!(settle(&mut input).0, b"b", "cycle {i}");
+        assert_eq!(regs.0.borrow().slots, 2);
+        regs.0.borrow_mut().unplug_child(3);
+        assert_eq!(settle(&mut input).1, [BEHIND_GONE]);
+        assert_eq!(regs.0.borrow().slots, 1, "the hub alone");
+    }
+    for i in 0..100 {
+        regs.0.borrow_mut().plug_child(3, FULL);
+        assert_eq!(settle(&mut input).1, [BEHIND], "cycle {i}");
+        regs.press(HELD_A);
+        assert_eq!(settle(&mut input).0, b"A");
+        regs.0.borrow_mut().unplug(HUB_ROOT);
+        assert_eq!(
+            settle(&mut input).1,
+            [BEHIND_GONE, UsbNotice::HubDetached { port: 2 }]
+        );
+        assert_eq!(regs.0.borrow().slots, 0);
+        regs.0.borrow_mut().hub_ports = Default::default();
+        regs.0.borrow_mut().plug(HUB_ROOT);
+        assert_eq!(
+            settle(&mut input).1,
+            [UsbNotice::HubAttached { port: 2, ports: 4 }]
+        );
+        assert_eq!(regs.0.borrow().slots, 1);
+    }
+    assert_eq!((frames(), input.dma_regions()), before);
+    assert_eq!(input.failed(), None);
+}
+
+#[test]
+fn a_keystroke_during_a_hub_request_is_kept() {
+    let (mut input, regs) = hubbed(hub(1));
+    regs.0.borrow_mut().plug_child(3, FULL);
+    settle(&mut input);
+    regs.0.borrow_mut().f.press_during_hub_request = Some(B);
+    regs.0.borrow_mut().plug_child(1, FULL);
+    assert_eq!(settle(&mut input), (b"b".to_vec(), vec![]));
+    regs.press(HELD_A);
+    assert_eq!(settle(&mut input).0, b"A", "and the next one is posted");
+    assert_eq!(input.failed(), None);
+    // The second keyboard is taken when the first leaves.
+    regs.0.borrow_mut().unplug_child(3);
+    let second = UsbNotice::Attached {
+        port: 2,
+        hub_port: 1,
+    };
+    assert_eq!(settle(&mut input).1, [BEHIND_GONE, second]);
+}
+
+#[test]
+fn a_hub_that_lies_is_given_up_and_holds_no_slot() {
+    let desc = |d: &[u8]| Faults {
+        hub_desc: Some(d.to_vec()),
+        ..hub(1)
+    };
+    let bad = [
+        desc(&[9, 0x29, 0, 0, 0, 1, 0, 0, 0xFF]),
+        desc(&[9, 0x29, 16, 0, 0, 1, 0, 0, 0xFF]),
+        desc(&[9, 0x29, 255, 0, 0, 1, 0, 0, 0xFF]),
+        desc(&[200, 0x29, 4, 0, 0, 1, 0, 0, 0xFF]),
+        desc(&[9, 0x02, 4, 0, 0, 1, 0, 0, 0xFF]),
+        desc(&[3, 0x29, 4]),
+        Faults {
+            short_hub_status: true,
+            ..hub(1)
+        },
+        hub(4),
+    ];
+    for (i, f) in bad.into_iter().enumerate() {
+        let (mut x, regs) = up(f);
+        assert!(unsafe { x.bind_keyboard() }.is_err(), "case {i}");
+        assert_eq!(regs.0.borrow().slots, 0, "case {i}");
+        let mut input = KeyboardInput::new(x, None);
+        let speed = regs.0.borrow().f.hub.unwrap();
+        regs.0.borrow_mut().port_change(HUB_ROOT, 1 | speed << 10);
+        let notices = settle(&mut input).1;
+        assert!(
+            matches!(notices[..], [UsbNotice::GaveUp { port: 2, .. }]),
+            "case {i}: {notices:?}"
+        );
+        assert_eq!(regs.0.borrow().slots, 0, "case {i}");
+        assert_eq!(input.failed(), None, "case {i}");
+    }
+}
+
+#[test]
+fn a_port_that_never_resets_costs_the_device_not_the_hub() {
+    let (mut input, regs) = hubbed(Faults {
+        hub_reset_hangs: true,
+        ..hub(1)
+    });
+    regs.0.borrow_mut().plug_child(3, FULL);
+    let notices = settle(&mut input).1;
+    assert!(
+        matches!(
+            notices[..],
+            [UsbNotice::GaveUp {
+                port: 2,
+                hub_port: 3,
+                error: XhciError::Timeout,
+                ..
+            }]
+        ),
+        "{notices:?}"
+    );
+    assert_eq!(regs.0.borrow().slots, 1);
+}
+
+#[test]
+fn a_second_tier_and_a_second_hub_are_refused_by_name() {
+    let (mut input, regs) = hubbed(Faults {
+        child_is_hub: true,
+        ..hub(1)
+    });
+    regs.0.borrow_mut().plug_child(3, FULL);
+    let notices = settle(&mut input).1;
+    assert!(
+        matches!(
+            notices[..],
+            [UsbNotice::GaveUp {
+                hub_port: 3,
+                error: XhciError::HubTier,
+                ..
+            }]
+        ),
+        "{notices:?}"
+    );
+    assert_eq!(regs.0.borrow().slots, 1);
+}
+
+#[test]
+fn a_hub_that_turns_bad_takes_its_keyboard_with_it_and_is_not_retried() {
+    let (mut input, regs) = hubbed(hub(1));
+    regs.0.borrow_mut().plug_child(3, FULL);
+    settle(&mut input);
+    regs.press(HELD_A);
+    assert_eq!(settle(&mut input).0, b"A");
+    regs.0.borrow_mut().f.short_hub_status = true;
+    regs.0.borrow_mut().plug_child(1, FULL);
+    assert_eq!(
+        settle(&mut input).1,
+        [BEHIND_GONE, UsbNotice::HubDetached { port: 2 }]
+    );
+    assert_eq!(regs.0.borrow().slots, 0);
+    assert_eq!(input.failed(), None);
 }

@@ -16,6 +16,10 @@
 # PS/2 controller, so nothing else could carry a key. A third leg boots with a live desktop: the
 # USB keys are routed by it, as the virtio keyboard's are (Alt+Tab takes focus off the terminal).
 #
+# A hub leg per machine (ADR-298) boots with the keyboard behind a `usb-hub`: it types, the
+# keyboard is pulled from its hub port and put back, then the hub is pulled with the keyboard behind
+# it and both are put back, and after each the new keyboard types.
+#
 # In every leg the serial line is a FILE with no writer. A keystroke that reaches the
 # console can only have come through the xHCI controller, its interrupt-IN endpoint, the boot
 # report decoder and the console's USB poll.
@@ -75,6 +79,7 @@ qmp_path, log_path = sys.argv[1], sys.argv[2]
 display = None if sys.argv[3] == 'plain' else sys.argv[3]   # the display the keyboard is bound to
 empty = sys.argv[4] == 'empty'   # booted with the controller only
 desktop = sys.argv[4] == 'desktop'
+hub = sys.argv[4] == 'hub'   # booted with the keyboard behind a hub on root port 1
 
 def log_text():
     try:
@@ -162,6 +167,51 @@ def qmp(execute, **arguments):
 
 keyboards = [] if empty else ['usbkbd0']
 
+def wait_new(mark, needle):
+    end = time.time() + 60
+    while time.time() < end and needle not in log_text()[mark:]:
+        time.sleep(0.25)
+    return needle in log_text()[mark:]
+
+def add(driver, ident, port):
+    bound = {'display': display} if display and driver == 'usb-kbd' else {}
+    qmp('device_add', driver=driver, bus='xhci.0', id=ident, port=port, **bound)
+
+def behind_hub(ident):
+    # A keyboard on hub port 2: the line must name the hub port, so a root keyboard cannot pass.
+    mark = len(log_text())
+    add('usb-kbd', ident, '1.2')
+    check(wait_new(mark, 'keyboard attached on port') and wait_new(mark, ', hub port 2'),
+          'hub: a keyboard added behind the hub is bound')
+
+def hub_leg():
+    check('USB keyboard kept as console input' in text, 'hub: the keyboard behind the hub was found at boot')
+    echoes('Hubbed', 'hub: the keyboard behind the hub types')
+    mark = len(log_text())
+    qmp('device_del', id='usbkbd0')
+    check(wait_new(mark, 'keyboard detached from port') and wait_new(mark, ', hub port 2'),
+          'hub: a keyboard removed from the hub is let go')
+    for i in range(3):
+        behind_hub('k%d' % i)
+        echoes('Back%d' % i, 'hub: the replugged keyboard types (%d)' % i)
+        mark = len(log_text())
+        # The hub goes with the keyboard on it: QEMU removes both.
+        qmp('device_del', id='hub0' if i == 0 else 'hub%d' % i)
+        check(wait_new(mark, 'keyboard detached from port') and wait_new(mark, 'hub detached from port'),
+              'hub: a removed hub takes its keyboard with it (%d)' % i)
+        time.sleep(1)
+        mark = len(log_text())
+        add('usb-hub', 'hub%d' % (i + 1), '1')
+        check(wait_new(mark, 'hub attached on port'), 'hub: the replugged hub is set up (%d)' % i)
+    behind_hub('last')
+    echoes('Last', 'hub: and the keyboard behind the third new hub types')
+    mark = len(log_text())
+    add('usb-hub', 'deep', '1.3')
+    qmp('device_del', id='last')
+    check(wait_new(mark, 'HubTier'), 'hub: a hub behind the hub is refused by name')
+    behind_hub('end')   # aarch64 has no other keyboard to type `halt` on
+    echoes('Still', 'hub: and the first hub still works after refusing it')
+
 def plug(port):
     ident = 'hot%s' % port
     mark = len(log_text())
@@ -224,6 +274,8 @@ if desktop:
             break
     echoes('Home', 'desktop: Alt+Tab comes round to the terminal again')
     unplug()
+elif hub:
+    hub_leg()
 elif not empty:
     mark = len(log_text())
     typed('echo Usb')
@@ -247,11 +299,12 @@ elif not empty:
 
     unplug()
 
-plug('3')
-echoes('Again', 'usb: the added keyboard types')
-unplug()
-plug('2')
-echoes('Third', 'usb: and so does the one added after it, on another port')
+if not hub:
+    plug('3')
+    echoes('Again', 'usb: the added keyboard types')
+    unplug()
+    plug('2')
+    echoes('Third', 'usb: and so does the one added after it, on another port')
 
 typed('halt')
 try:
@@ -268,10 +321,12 @@ print('every keystroke travelled usb-kbd -> xHCI interrupt-IN -> boot report -> 
 sys.exit(0)
 PYEOF
 
-x86_leg() {  # kept | empty | desktop
+x86_leg() {  # kept | empty | desktop | hub
   local kbd=(-device usb-kbd,bus=xhci.0,id=usbkbd0,display=vga0) machine=q35
   if [ "$1" = empty ]; then kbd=(); machine=q35,i8042=off; fi
   # The display comes first: a keyboard naming it before it exists is bound to nothing.
+  [ "$1" = hub ] && kbd=(-device usb-hub,bus=xhci.0,port=1,id=hub0
+                        -device usb-kbd,bus=xhci.0,port=1.2,id=usbkbd0,display=vga0)
   local gui=()
   [ "$1" = desktop ] && gui=(-device virtio-gpu-pci -device virtio-keyboard-pci -device virtio-tablet-pci)
   hr; echo "==> x86-64 ($1): booting; the operator types on a USB keyboard behind qemu-xhci"; hr
@@ -299,6 +354,7 @@ rc=0
 x86_leg kept || rc=1
 x86_leg empty || rc=1
 x86_leg desktop || rc=1
+x86_leg hub || rc=1
 echo "  x86-64 : $([ "$rc" -eq 0 ] && echo PASS || echo FAIL)"
 
 a_rc=0
@@ -314,9 +370,11 @@ if command -v qemu-system-aarch64 >/dev/null 2>&1; then
       -machine dumpdtb="$DTBRAW" >/dev/null 2>&1
     set -- $(od -An -tu1 -j4 -N4 "$DTBRAW")
     head -c $(( $1 << 24 | $2 << 16 | $3 << 8 | $4 )) "$DTBRAW" > "$DTBT"
-    for mode in kept empty desktop; do
+    for mode in kept empty desktop hub; do
       kbd=(-device usb-kbd,bus=xhci.0,id=usbkbd0)
       [ "$mode" = empty ] && kbd=()
+      [ "$mode" = hub ] && kbd=(-device usb-hub,bus=xhci.0,port=1,id=hub0
+                                -device usb-kbd,bus=xhci.0,port=1.2,id=usbkbd0)
       gui=(); route=plain
       if [ "$mode" = desktop ]; then
         kbd=(-device usb-kbd,bus=xhci.0,id=usbkbd0,display=gpu0); route=gpu0

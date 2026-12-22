@@ -6,7 +6,7 @@
 //!
 //! Register offsets, bit positions, TRB layouts and context layouts follow the eXtensible Host
 //! Controller Interface specification, revision 1.2 (section named per constant); USB requests and
-//! descriptors follow USB 2.0 chapter 9 and the HID 1.11 boot protocol (appendix B). The VM gates
+//! descriptors follow USB 2.0 chapter 9 and the HID 1.11 boot protocol (appendix B). One hub tier is driven (USB 2.0 chapter 11, ADR-298). The VM gates
 //! drive QEMU's `qemu-xhci` with a `usb-kbd` attached.
 //!
 //! The driver is generic over [`NvmeRegs`] (32/64-bit register access to a BAR; the same seam the
@@ -129,6 +129,55 @@ const SLOT_STATE_ADDRESSED: u32 = 2;
 const EP_STATE_RUNNING: u32 = 1;
 const EP_TYPE_CONTROL: u32 = 4;
 const EP_TYPE_INTERRUPT_IN: u32 = 7;
+/// Slot Context dword 0 (§6.2.2): Route String, Speed, Hub and Context Entries.
+const SLOT_ROUTE_SPEED_SHIFT: u32 = 20;
+const SLOT_HUB: u32 = 1 << 26;
+const SLOT_ENTRIES_SHIFT: u32 = 27;
+/// Slot Context dword 1: Root Hub Port Number, and a hub's Number of Ports.
+const SLOT_ROOT_PORT_SHIFT: u32 = 16;
+const SLOT_PORTS_SHIFT: u32 = 24;
+/// Slot Context dword 2: TT Hub Slot ID (bits 7:0), TT Port Number (15:8), TT Think Time (17:16).
+const SLOT_TT_PORT_SHIFT: u32 = 8;
+const SLOT_TTT_SHIFT: u32 = 16;
+
+// --- Hubs (USB 2.0 chapter 11) -------------------------------------------------------------------
+/// bDeviceClass and bInterfaceClass of a hub (§11.23.1).
+const CLASS_HUB: u8 = 9;
+/// A route string names a downstream port in four bits (USB 3.2 §8.9), so a hub with more ports
+/// than this is refused.
+pub const HUB_MAX_PORTS: u8 = 15;
+/// Class requests (§11.24.2): bmRequestType for the hub and for one of its ports, and bRequest.
+const RT_HUB_IN: u8 = 0xA0;
+const RT_HUB_OUT: u8 = 0x20;
+const RT_PORT_IN: u8 = 0xA3;
+const RT_PORT_OUT: u8 = 0x23;
+const REQ_GET_STATUS: u8 = 0;
+const REQ_CLEAR_FEATURE: u8 = 1;
+const REQ_SET_FEATURE: u8 = 3;
+const REQ_GET_DESCRIPTOR: u8 = 6;
+/// Hub descriptor type (§11.23.2.1), its fixed bytes, and the most one of 255 ports would be.
+const DESC_HUB: u8 = 0x29;
+const HUB_DESC_MIN: usize = 7;
+const HUB_DESC_MAX: u16 = 71;
+/// Port feature selectors (table 11-17).
+pub const PORT_RESET: u16 = 4;
+pub const PORT_POWER: u16 = 8;
+/// C_PORT_CONNECTION: the first change selector; `wPortChange` bit `n` is cleared by `16 + n`.
+pub const C_PORT_CONNECTION: u16 = 16;
+/// Change bits of `wPortChange`: connection, enable, suspend, over-current, reset.
+const PORT_CHANGE_BITS: u16 = 5;
+/// Hub change bits (local power, over-current) and their selectors, which equal the bit numbers.
+const HUB_CHANGE_BITS: u16 = 2;
+/// `wPortStatus` bits (table 11-21).
+const HUB_PORT_CONNECTION: u16 = 1 << 0;
+const HUB_PORT_ENABLE: u16 = 1 << 1;
+const HUB_PORT_LOW_SPEED: u16 = 1 << 9;
+const HUB_PORT_HIGH_SPEED: u16 = 1 << 10;
+/// `wPortChange` bits.
+const HUB_C_CONNECTION: u16 = 1 << 0;
+const HUB_C_RESET: u16 = 1 << 4;
+/// Reset recovery a device behind a hub port is given (§7.1.7.5, TRSTRCY).
+pub const RESET_RECOVERY_NS: u64 = 10_000_000;
 
 /// Scratchpad pages this driver will provide. A controller asking for more is refused by name.
 pub const MAX_SCRATCHPADS: usize = 64;
@@ -179,6 +228,12 @@ pub enum XhciError {
     NotKeyboard,
     /// The output context does not show the state the command promised.
     State,
+    /// A hub behind a hub: only one tier is driven.
+    HubTier,
+    /// Another hub is already held: only one is driven.
+    SecondHub,
+    /// A hub the driver does not drive: SuperSpeed, or no port or more than [`HUB_MAX_PORTS`].
+    UnsupportedHub,
 }
 
 /// What init observed, for the caller's log line.
@@ -263,7 +318,10 @@ impl Ring {
 #[derive(Debug)]
 pub struct UsbDevice {
     pub slot: u8,
+    /// The root port it is reached through.
     pub port: u8,
+    /// The port of the held hub it is on, or 0 when it is on the root port itself.
+    pub hub_port: u8,
     pub speed: u8,
     pub max_packet0: u16,
     ictx: usize,
@@ -303,6 +361,36 @@ pub struct Keyboard {
     pending: u64,
 }
 
+/// The one hub held: its device, its status-change endpoint and what its ports last showed.
+#[derive(Debug)]
+struct Hub {
+    dev: UsbDevice,
+    ports: u8,
+    dci: u8,
+    /// The status-change transfer in flight, or 0.
+    pending: u64,
+    /// The hub reported a change and its ports have not been read since.
+    rescan: bool,
+    /// Ports with a device, one bit per port number, as last read.
+    connected: u16,
+    /// Per port: when it last changed, or 0 once dealt with.
+    settle: [u64; HUB_MAX_PORTS as usize],
+}
+
+impl Hub {
+    fn settle_connected(&mut self, except: u8, now: u64) {
+        for p in 1..=self.ports {
+            if p != except && self.connected & 1 << p != 0 {
+                self.settle[p as usize - 1] = now;
+            }
+        }
+    }
+}
+
+/// Frame and slot banks: the keyboard (or the device being enumerated), and the hub.
+const DEV: usize = 0;
+const HUB: usize = 1;
+
 /// A live xHCI controller.
 pub struct Xhci<H: VirtioHal, R: NvmeRegs> {
     regs: R,
@@ -323,11 +411,16 @@ pub struct Xhci<H: VirtioHal, R: NvmeRegs> {
     port_events: u64,
     /// A Port Status Change event was seen and the ports have not been read since.
     rescan: bool,
-    /// The one device's input context, output context, EP0 ring, interrupt ring and buffer,
+    /// Per bank: input context, output context, EP0 ring, interrupt ring and buffer,
     /// allocated at bring-up so a later attach needs no new frame and no wider IOMMU grant.
-    frames: [usize; 5],
-    /// The device slot that is enabled, or 0.
-    slot: u8,
+    frames: [[usize; 5]; 2],
+    /// Per bank: the device slot enabled, or 0.
+    slot: [u8; 2],
+    hub: Option<Hub>,
+    /// Per bank: the slot and endpoint of its interrupt transfer, and its completion when that
+    /// arrived while something else was being waited for. One transfer is in flight per endpoint.
+    watch: [(u8, u8); 2],
+    held: [Option<Trb>; 2],
     /// The root port last addressed, so a wait on its transfers ends when it is unplugged.
     enum_port: u8,
     _hal: PhantomData<H>,
@@ -399,8 +492,11 @@ impl<H: VirtioHal, R: NvmeRegs> Xhci<H, R> {
             budget_ns: BUDGET_NS,
             port_events: 0,
             rescan: false,
-            frames: [0; 5],
-            slot: 0,
+            frames: [[0; 5]; 2],
+            slot: [0; 2],
+            hub: None,
+            watch: [(0, 0); 2],
+            held: [None; 2],
             enum_port: 0,
             _hal: PhantomData,
         };
@@ -436,10 +532,13 @@ impl<H: VirtioHal, R: NvmeRegs> Xhci<H, R> {
             "xhci.intr",
             "xhci.buf",
         ];
-        for (i, owner) in owners.into_iter().enumerate() {
-            x.frames[i] = frame::<H>(&mut x.dma, owner)?;
+        for bank in [DEV, HUB] {
+            for (i, owner) in owners.into_iter().enumerate() {
+                x.frames[bank][i] = frame::<H>(&mut x.dma, owner)?;
+            }
         }
-        for a in [x.dcbaa, x.cmd.base, x.evt].into_iter().chain(x.frames) {
+        let banks = x.frames.into_iter().flatten();
+        for a in [x.dcbaa, x.cmd.base, x.evt].into_iter().chain(banks) {
             x.check_addr(a)?;
         }
 
@@ -566,6 +665,26 @@ impl<H: VirtioHal, R: NvmeRegs> Xhci<H, R> {
         }
     }
 
+    /// Keep `ev` if it completes a watched interrupt transfer.
+    fn hold(&mut self, ev: Trb) -> bool {
+        let at = (ev.slot(), ((ev.control >> 16) & 0x1F) as u8);
+        for i in [DEV, HUB] {
+            if at.0 != 0 && self.watch[i] == at && self.held[i].is_none() {
+                self.held[i] = Some(ev);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// An interrupt completion kept while something else was waited for, else the next event.
+    fn next_event(&mut self) -> Option<Trb> {
+        self.held
+            .iter_mut()
+            .find_map(Option::take)
+            .or_else(|| self.poll_event())
+    }
+
     /// The next event of `kind`, noting Port Status Change events on the way. While a command is
     /// awaited, a transfer event is a dying device's last word and is dropped; any other event is
     /// refused. The budget is checked on every turn, so a flood of events cannot extend it.
@@ -574,6 +693,7 @@ impl<H: VirtioHal, R: NvmeRegs> Xhci<H, R> {
         loop {
             match self.poll_event() {
                 Some(ev) if ev.kind() == TRB_PORT_STATUS_CHANGE => self.note_port_change(),
+                Some(ev) if ev.kind() == TRB_TRANSFER_EVENT && self.hold(ev) => {}
                 Some(ev) if ev.kind() == kind => return Ok(ev),
                 Some(ev) if kind == TRB_COMMAND_COMPLETION && ev.kind() == TRB_TRANSFER_EVENT => {}
                 Some(_) => return Err(XhciError::Unexpected),
@@ -609,19 +729,33 @@ impl<H: VirtioHal, R: NvmeRegs> Xhci<H, R> {
         );
     }
 
-    /// Disable the enabled slot, if any, and forget its context. On success the controller no
-    /// longer touches the device frames; on failure it may, and the caller halts it.
+    /// Disable the enabled device slot, if any, and forget its context. On success the controller
+    /// no longer touches the device frames; on failure it may, and the caller halts it. A held
+    /// hub keeps its own slot ([`Self::release_hub`]).
     pub fn release(&mut self) -> Result<(), XhciError> {
-        if self.slot == 0 {
+        self.release_bank(DEV)
+    }
+
+    /// Forget the held hub and disable its slot. Whatever is behind it is released first.
+    pub fn release_hub(&mut self) -> Result<(), XhciError> {
+        self.release_bank(DEV)?;
+        self.hub = None;
+        self.release_bank(HUB)
+    }
+
+    fn release_bank(&mut self, bank: usize) -> Result<(), XhciError> {
+        self.watch[bank] = (0, 0);
+        self.held[bank] = None;
+        let slot = self.slot[bank];
+        if slot == 0 {
             return Ok(());
         }
-        let slot = self.slot;
         // SAFETY: a slot is enabled, so the controller is running; `slot` was range-checked.
         unsafe {
             self.command(0, TRB_DISABLE_SLOT << 10 | (slot as u32) << 24)?;
             write_volatile((self.dcbaa + 8 * slot as usize) as *mut u64, 0);
         }
-        self.slot = 0;
+        self.slot[bank] = 0;
         Ok(())
     }
 
@@ -670,28 +804,40 @@ impl<H: VirtioHal, R: NvmeRegs> Xhci<H, R> {
             return Err(XhciError::Port);
         }
         let speed = ((sc >> PORTSC_SPEED_SHIFT) & 0xF) as u8;
+        self.enumerate(port, speed, 0, 0)
+    }
+
+    /// Enable a slot and address the device that was just reset: on root port `port` when
+    /// `hub_port` is 0, else on that port of the hub there (`tt`: Slot Context dword 2).
+    unsafe fn enumerate(
+        &mut self,
+        port: u8,
+        speed: u8,
+        hub_port: u8,
+        tt: u32,
+    ) -> Result<UsbDevice, XhciError> {
         let max_packet0 = match speed {
             1 | 2 => 8,
             3 => 64,
             4 | 5 => 512,
             _ => return Err(XhciError::Port),
         };
-
         let ev = self.command(0, TRB_ENABLE_SLOT << 10)?;
         let slot = ev.slot();
-        if slot == 0 || slot > self.slots_en {
+        if slot == 0 || slot > self.slots_en || self.slot.contains(&slot) {
             return Err(XhciError::Unexpected);
         }
-        self.slot = slot;
+        self.slot[DEV] = slot;
         // No slot was enabled, so nothing reads the frames: a new ring must not show the
         // controller the last device's TRBs.
-        for f in self.frames {
+        for f in self.frames[DEV] {
             write_bytes(f as *mut u8, 0, crate::dma::PAGE);
         }
-        let [ictx, octx, ep0, intr, buf] = self.frames;
+        let [ictx, octx, ep0, intr, buf] = self.frames[DEV];
         let mut dev = UsbDevice {
             slot,
             port,
+            hub_port,
             speed,
             max_packet0,
             ictx,
@@ -710,8 +856,13 @@ impl<H: VirtioHal, R: NvmeRegs> Xhci<H, R> {
         write_volatile(icc, 0);
         write_volatile(icc.add(1), 0b11);
         let sc0 = self.ctx(dev.ictx, 1);
-        write_volatile(sc0, (speed as u32) << 20 | 1 << 27);
-        write_volatile(sc0.add(1), (port as u32) << 16);
+        // One tier, so the route string is the hub's downstream port number alone.
+        write_volatile(
+            sc0,
+            hub_port as u32 | (speed as u32) << SLOT_ROUTE_SPEED_SHIFT | 1 << SLOT_ENTRIES_SHIFT,
+        );
+        write_volatile(sc0.add(1), (port as u32) << SLOT_ROOT_PORT_SHIFT);
+        write_volatile(sc0.add(2), tt);
         self.write_ep0(&dev);
         H::barrier();
         self.command(
@@ -786,6 +937,7 @@ impl<H: VirtioHal, R: NvmeRegs> Xhci<H, R> {
         if len as usize > CTRL_BUF || !self.dma.visible(dev.buf, CTRL_BUF) {
             return Err(XhciError::Memory);
         }
+        self.enum_port = dev.port;
         let dir_in = req_type & 0x80 != 0;
         let setup = req_type as u64
             | (request as u64) << 8
@@ -858,10 +1010,21 @@ impl<H: VirtioHal, R: NvmeRegs> Xhci<H, R> {
         &mut self,
         dev: &mut UsbDevice,
     ) -> Result<BootKeyboardDesc, XhciError> {
+        self.device_class(dev)?;
+        parse_boot_keyboard(self.configuration(dev)?)
+    }
+
+    /// The device descriptor's bDeviceClass.
+    unsafe fn device_class(&mut self, dev: &mut UsbDevice) -> Result<u8, XhciError> {
         let d = self.descriptor(dev, 1, 18)?;
         if d.len() != 18 || d[0] != 18 || d[1] != 1 {
             return Err(XhciError::Descriptor);
         }
+        Ok(d[4])
+    }
+
+    /// The first configuration descriptor, whole.
+    unsafe fn configuration(&mut self, dev: &mut UsbDevice) -> Result<&[u8], XhciError> {
         let head = self.descriptor(dev, 2, 9)?;
         if head.len() != 9 || head[1] != 2 {
             return Err(XhciError::Descriptor);
@@ -874,7 +1037,7 @@ impl<H: VirtioHal, R: NvmeRegs> Xhci<H, R> {
         if all.len() != total as usize {
             return Err(XhciError::Descriptor);
         }
-        parse_boot_keyboard(all)
+        Ok(all)
     }
 
     /// SET_CONFIGURATION, SET_PROTOCOL(boot), then Configure Endpoint for the keyboard's
@@ -890,13 +1053,39 @@ impl<H: VirtioHal, R: NvmeRegs> Xhci<H, R> {
         self.control(&mut dev, 0x00, 9, desc.config_value as u16, 0, 0)?;
         self.control(&mut dev, 0x21, 0x0B, 0, desc.interface as u16, 0)?;
 
+        let dci = self.configure_interrupt_in(&dev, &desc, 0, 0, 0)?;
+        self.watch[DEV] = (dev.slot, dci);
+        let mut kb = Keyboard {
+            dev,
+            desc,
+            dci,
+            pending: 0,
+        };
+        self.post_report(&mut kb);
+        Ok(kb)
+    }
+
+    /// Configure Endpoint for `desc`'s interrupt-IN endpoint. The Slot Context keeps what Address
+    /// Device was told (route, speed, root port, TT); `hub`, `ports` and `ttt` mark a hub.
+    unsafe fn configure_interrupt_in(
+        &mut self,
+        dev: &UsbDevice,
+        desc: &BootKeyboardDesc,
+        hub: u32,
+        ports: u8,
+        ttt: u32,
+    ) -> Result<u8, XhciError> {
         let dci = (desc.endpoint & 0x0F) * 2 + 1;
         let icc = self.ctx(dev.ictx, 0);
         write_volatile(icc, 0);
         write_volatile(icc.add(1), 1 | 1 << dci);
         let sc0 = self.ctx(dev.ictx, 1);
-        write_volatile(sc0, (dev.speed as u32) << 20 | (dci as u32) << 27);
-        write_volatile(sc0.add(1), (dev.port as u32) << 16);
+        let kept = read_volatile(sc0) & !(0x1F << SLOT_ENTRIES_SHIFT);
+        write_volatile(sc0, kept | hub | (dci as u32) << SLOT_ENTRIES_SHIFT);
+        let kept = read_volatile(sc0.add(1));
+        write_volatile(sc0.add(1), kept | (ports as u32) << SLOT_PORTS_SHIFT);
+        let kept = read_volatile(sc0.add(2));
+        write_volatile(sc0.add(2), kept | ttt << SLOT_TTT_SHIFT);
         let ep = self.ctx(dev.ictx, dci as usize + 1);
         write_volatile(ep, (xhci_interval(dev.speed, desc.interval) as u32) << 16);
         write_volatile(
@@ -913,14 +1102,7 @@ impl<H: VirtioHal, R: NvmeRegs> Xhci<H, R> {
         if read_volatile(self.ctx(dev.octx, dci as usize)) & 0x7 != EP_STATE_RUNNING {
             return Err(XhciError::State);
         }
-        let mut kb = Keyboard {
-            dev,
-            desc,
-            dci,
-            pending: 0,
-        };
-        self.post_report(&mut kb);
-        Ok(kb)
+        Ok(dci)
     }
 
     unsafe fn post_report(&mut self, kb: &mut Keyboard) {
@@ -938,9 +1120,10 @@ impl<H: VirtioHal, R: NvmeRegs> Xhci<H, R> {
     /// exactly eight bytes, or an event that is not the pending transfer's, is an error.
     pub fn poll_report(&mut self, kb: &mut Keyboard) -> Result<Option<[u8; 8]>, XhciError> {
         let ev = loop {
-            match self.poll_event() {
+            match self.next_event() {
                 None => return Ok(None),
                 Some(ev) if ev.kind() == TRB_PORT_STATUS_CHANGE => self.note_port_change(),
+                Some(ev) if self.is_hub_event(ev) => self.hub_event(ev)?,
                 Some(ev) => break ev,
             }
         };
@@ -973,24 +1156,297 @@ impl<H: VirtioHal, R: NvmeRegs> Xhci<H, R> {
         Ok(r)
     }
 
-    /// Address the device on `port` and configure it as a boot keyboard. After an error the slot
-    /// may still be enabled; [`Self::release`] ends it.
+    /// Address the device on root port `port` and configure it as a boot keyboard, or as a hub that
+    /// is held (`Ok(None)`). After an error the slot may still be enabled;
+    /// [`Self::release`] ends it.
     ///
     /// # Safety
     /// The controller must be running (after [`Self::init`]).
-    pub unsafe fn try_port(&mut self, port: u8) -> Result<Keyboard, (BindStage, XhciError)> {
+    pub unsafe fn try_port(
+        &mut self,
+        port: u8,
+    ) -> Result<Option<Keyboard>, (BindStage, XhciError)> {
         let mut dev = self.address(port).map_err(|e| (BindStage::Address, e))?;
+        let class = self
+            .device_class(&mut dev)
+            .map_err(|e| (BindStage::Describe, e))?;
+        if class == CLASS_HUB {
+            if self.hub.is_some() {
+                return Err((BindStage::Describe, XhciError::SecondHub));
+            }
+            self.setup_hub(dev)?;
+            return Ok(None);
+        }
+        self.keyboard_on(dev).map(Some)
+    }
+
+    unsafe fn keyboard_on(
+        &mut self,
+        mut dev: UsbDevice,
+    ) -> Result<Keyboard, (BindStage, XhciError)> {
         let desc = self
-            .find_boot_keyboard(&mut dev)
+            .configuration(&mut dev)
+            .and_then(parse_boot_keyboard)
             .map_err(|e| (BindStage::Describe, e))?;
         self.configure_keyboard(dev, desc)
             .map_err(|e| (BindStage::Configure, e))
     }
 
+    /// One class request to the hub or to one of its ports, with no data.
+    unsafe fn hub_set(
+        &mut self,
+        dev: &mut UsbDevice,
+        req_type: u8,
+        request: u8,
+        feature: u16,
+        port: u8,
+    ) -> Result<(), XhciError> {
+        self.control(dev, req_type, request, feature, port as u16, 0)
+            .map(|_| ())
+    }
+
+    /// GET_STATUS of port `port`, or of the hub (`port` 0): the status and change words.
+    unsafe fn hub_status(
+        &mut self,
+        dev: &mut UsbDevice,
+        port: u8,
+    ) -> Result<(u16, u16), XhciError> {
+        let rt = if port == 0 { RT_HUB_IN } else { RT_PORT_IN };
+        if self.control(dev, rt, REQ_GET_STATUS, 0, port as u16, 4)? != 4 {
+            return Err(XhciError::Descriptor);
+        }
+        let v = u32::from_le(read_volatile(dev.buf as *const u32));
+        Ok((v as u16, (v >> 16) as u16))
+    }
+
+    /// Make the class 9 device just addressed the held hub (USB 2.0 §11, xHCI §4.6.6): configure
+    /// it, mark its slot a hub, power its ports and note which have a device. Every number it
+    /// reports is bounded before use.
+    unsafe fn setup_hub(&mut self, mut dev: UsbDevice) -> Result<(), (BindStage, XhciError)> {
+        let describe = |e| (BindStage::Describe, e);
+        let configure = |e| (BindStage::Configure, e);
+        // A SuperSpeed hub has another descriptor, other status words and a depth to be set.
+        if dev.speed >= 4 {
+            return Err(describe(XhciError::UnsupportedHub));
+        }
+        let desc = self
+            .configuration(&mut dev)
+            .and_then(parse_hub)
+            .map_err(describe)?;
+        self.control(&mut dev, 0x00, 9, desc.config_value as u16, 0, 0)
+            .map_err(configure)?;
+        let got = self
+            .control(
+                &mut dev,
+                RT_HUB_IN,
+                REQ_GET_DESCRIPTOR,
+                (DESC_HUB as u16) << 8,
+                0,
+                HUB_DESC_MAX,
+            )
+            .map_err(describe)?;
+        let mut d = [0u8; HUB_DESC_MIN];
+        for (i, b) in d.iter_mut().enumerate() {
+            *b = read_volatile((dev.buf + i) as *const u8);
+        }
+        let length = d[0] as usize;
+        if got < HUB_DESC_MIN || length < HUB_DESC_MIN || length > got || d[1] != DESC_HUB {
+            return Err(describe(XhciError::Descriptor));
+        }
+        let ports = d[2];
+        if ports == 0 || ports > HUB_MAX_PORTS {
+            return Err(describe(XhciError::UnsupportedHub));
+        }
+        // Think time exists only in a high-speed hub's transaction translator.
+        let ttt = if dev.speed == 3 {
+            (d[3] as u32 >> 5) & 0x3
+        } else {
+            0
+        };
+        // bPwrOn2PwrGood counts 2 ms units.
+        let power_ns = d[5] as u64 * 2_000_000;
+        let dci = self
+            .configure_interrupt_in(&dev, &desc, SLOT_HUB, ports, ttt)
+            .map_err(configure)?;
+        for port in 1..=ports {
+            self.hub_set(&mut dev, RT_PORT_OUT, REQ_SET_FEATURE, PORT_POWER, port)
+                .map_err(configure)?;
+        }
+        pause::<H>(power_ns);
+        // The hub moves to its own bank, leaving the device bank free for what is behind it.
+        self.frames.swap(DEV, HUB);
+        self.slot.swap(DEV, HUB);
+        self.watch[HUB] = (dev.slot, dci);
+        let mut hub = Hub {
+            dev,
+            ports,
+            dci,
+            pending: 0,
+            rescan: false,
+            connected: 0,
+            settle: [0; HUB_MAX_PORTS as usize],
+        };
+        let scanned = self.scan_hub(&mut hub);
+        let now = H::now_ns().max(1);
+        hub.settle_connected(0, now);
+        self.hub = Some(hub);
+        if let Err(e) = scanned {
+            // A hub that cannot be read is not held.
+            self.release_hub().map_err(configure)?;
+            return Err(configure(e));
+        }
+        Ok(())
+    }
+
+    /// Read every hub port, clear what changed and post the next status-change transfer. Returns
+    /// the ports whose connection changed and the ports enabled with a device, as bit masks.
+    unsafe fn scan_hub(&mut self, hub: &mut Hub) -> Result<(u16, u16), XhciError> {
+        let (_, hub_change) = self.hub_status(&mut hub.dev, 0)?;
+        for bit in 0..HUB_CHANGE_BITS {
+            if hub_change & 1 << bit != 0 {
+                self.hub_set(&mut hub.dev, RT_HUB_OUT, REQ_CLEAR_FEATURE, bit, 0)?;
+            }
+        }
+        let (mut changed, mut enabled, mut connected) = (0u16, 0u16, 0u16);
+        for port in 1..=hub.ports {
+            let (status, change) = self.hub_status(&mut hub.dev, port)?;
+            for bit in 0..PORT_CHANGE_BITS {
+                if change & 1 << bit != 0 {
+                    let feature = C_PORT_CONNECTION + bit;
+                    self.hub_set(&mut hub.dev, RT_PORT_OUT, REQ_CLEAR_FEATURE, feature, port)?;
+                }
+            }
+            if change & HUB_C_CONNECTION != 0 {
+                changed |= 1 << port;
+            }
+            if status & HUB_PORT_CONNECTION != 0 {
+                connected |= 1 << port;
+                if status & HUB_PORT_ENABLE != 0 {
+                    enabled |= 1 << port;
+                }
+            }
+        }
+        hub.connected = connected;
+        if hub.pending == 0 {
+            // One bit for the hub and one per port.
+            let len = (hub.ports as u32 + 1).div_ceil(8);
+            let buf = hub.dev.buf + REPORT_OFF;
+            hub.pending =
+                hub.dev
+                    .intr
+                    .push::<H>(buf as u64, len, TRB_NORMAL << 10 | TRB_IOC | TRB_ISP);
+            self.ring_doorbell(hub.dev.slot, hub.dci as u32);
+        }
+        Ok((changed, enabled))
+    }
+
+    fn is_hub_event(&self, ev: Trb) -> bool {
+        ev.kind() == TRB_TRANSFER_EVENT
+            && self.hub.as_ref().is_some_and(|h| {
+                ev.slot() == h.dev.slot && (ev.control >> 16) & 0x1F == h.dci as u32
+            })
+    }
+
+    /// The status-change transfer completed. Which bits it set is not trusted: every port is read.
+    fn hub_event(&mut self, ev: Trb) -> Result<(), XhciError> {
+        let Some(hub) = self.hub.as_mut() else {
+            return Ok(());
+        };
+        if !matches!(ev.code(), CC_SUCCESS | CC_SHORT_PACKET) {
+            return Err(XhciError::Transfer(ev.code()));
+        }
+        if ev.param != hub.pending {
+            return Err(XhciError::Unexpected);
+        }
+        hub.pending = 0;
+        hub.rescan = true;
+        Ok(())
+    }
+
+    /// Reset port `port` of the held hub and configure the boot keyboard on it (§11.5.1.5,
+    /// §4.3). After an error the device slot may still be enabled; [`Self::release`] ends it.
+    unsafe fn try_hub_port(&mut self, port: u8) -> Result<Keyboard, (BindStage, XhciError)> {
+        let address = |e| (BindStage::Address, e);
+        let mut hub = self.hub.take().ok_or(address(XhciError::Port))?;
+        let reset = self.reset_hub_port(&mut hub.dev, port);
+        let (root, hub_speed, hub_slot) = (hub.dev.port, hub.dev.speed, hub.dev.slot);
+        self.hub = Some(hub);
+        let speed = reset.map_err(address)?;
+        self.release().map_err(address)?;
+        // A low- or full-speed device behind a high-speed hub is reached through its TT.
+        let tt = if hub_speed == 3 && speed < 3 {
+            hub_slot as u32 | (port as u32) << SLOT_TT_PORT_SHIFT
+        } else {
+            0
+        };
+        let mut dev = self.enumerate(root, speed, port, tt).map_err(address)?;
+        let class = self
+            .device_class(&mut dev)
+            .map_err(|e| (BindStage::Describe, e))?;
+        if class == CLASS_HUB {
+            return Err((BindStage::Describe, XhciError::HubTier));
+        }
+        self.keyboard_on(dev)
+    }
+
+    /// Reset a hub port and return the speed of what came out of it enabled.
+    unsafe fn reset_hub_port(&mut self, hub: &mut UsbDevice, port: u8) -> Result<u8, XhciError> {
+        self.hub_set(hub, RT_PORT_OUT, REQ_SET_FEATURE, PORT_RESET, port)?;
+        let started = H::now_ns();
+        let status = loop {
+            let (status, change) = self.hub_status(hub, port)?;
+            if change & HUB_C_RESET != 0 {
+                break status;
+            }
+            if H::now_ns().wrapping_sub(started) > self.budget_ns {
+                return Err(XhciError::Timeout);
+            }
+        };
+        // wPortChange bit 4 is C_PORT_RESET.
+        let done = C_PORT_CONNECTION + 4;
+        self.hub_set(hub, RT_PORT_OUT, REQ_CLEAR_FEATURE, done, port)?;
+        if status & (HUB_PORT_CONNECTION | HUB_PORT_ENABLE) != HUB_PORT_CONNECTION | HUB_PORT_ENABLE
+        {
+            return Err(XhciError::Port);
+        }
+        pause::<H>(RESET_RECOVERY_NS);
+        Ok(if status & HUB_PORT_LOW_SPEED != 0 {
+            2
+        } else if status & HUB_PORT_HIGH_SPEED != 0 {
+            3
+        } else {
+            1
+        })
+    }
+
+    /// The boot-time walk of a hub just found: the first boot keyboard behind it.
+    unsafe fn bind_behind_hub(&mut self) -> Result<Option<Keyboard>, (BindStage, XhciError)> {
+        let Some(hub) = self.hub.as_mut() else {
+            return Ok(None);
+        };
+        let (ports, connected) = (hub.ports, hub.connected);
+        hub.settle = [0; HUB_MAX_PORTS as usize];
+        pause::<H>(DEBOUNCE_NS);
+        let mut refused = None;
+        for port in (1..=ports).filter(|p| connected & 1 << p != 0) {
+            match self.try_hub_port(port) {
+                Ok(kb) => return Ok(Some(kb)),
+                Err((stage, e)) => {
+                    self.release().map_err(|e| (BindStage::Address, e))?;
+                    if !passed_over(e) {
+                        refused.get_or_insert((stage, e));
+                    }
+                }
+            }
+        }
+        refused.map_or(Ok(None), Err)
+    }
+
     /// Try each connected root port in turn and configure the first HID boot keyboard found. A
-    /// device that is not a boot keyboard (a mouse, a hub, a disk) is passed over, not failed:
-    /// this runs on machines that are not gates (ADR-228). One that refuses is released and does
-    /// not stop the search. `Ok(None)` = no keyboard connected; an error names the first stage
+    /// device that is not a boot keyboard (a mouse, a hub, a disk) is passed over, not failed: this
+    /// runs on machines that are not our gates (ADR-228). One that refuses is released and does
+    /// not stop the search. The first hub is held, and the ports behind it are searched.
+    /// `Ok(None)` = no keyboard connected; an error names the first stage
     /// that refused, when no later port held a keyboard.
     ///
     /// # Safety
@@ -1001,12 +1457,16 @@ impl<H: VirtioHal, R: NvmeRegs> Xhci<H, R> {
             if self.portsc(port) & PORTSC_CCS == 0 {
                 continue;
             }
-            let found = self.try_port(port);
+            let found = match self.try_port(port) {
+                Ok(None) => self.bind_behind_hub(),
+                found => found,
+            };
             match found {
-                Ok(kb) => return Ok(Some(kb)),
+                Ok(Some(kb)) => return Ok(Some(kb)),
+                Ok(None) => {}
                 Err((stage, e)) => {
                     self.release().map_err(|e| (BindStage::Address, e))?;
-                    if e != XhciError::NotKeyboard {
+                    if !passed_over(e) {
                         refused.get_or_insert((stage, e));
                     }
                 }
@@ -1041,6 +1501,22 @@ impl<H: VirtioHal, R: NvmeRegs> Drop for Xhci<H, R> {
     }
 }
 
+/// A device that is not for this driver, as opposed to one that refused.
+fn passed_over(e: XhciError) -> bool {
+    matches!(
+        e,
+        XhciError::NotKeyboard | XhciError::HubTier | XhciError::SecondHub
+    )
+}
+
+/// Wait `ns` on the clock.
+fn pause<H: VirtioHal>(ns: u64) {
+    let started = H::now_ns();
+    while H::now_ns().wrapping_sub(started) < ns {
+        core::hint::spin_loop();
+    }
+}
+
 /// The xHCI Interval field for an interrupt endpoint (§6.2.3.6): periods of 2^Interval x 125 us.
 /// Full and low speed give bInterval in frames (1 ms); high and super speed give 2^(bInterval-1)
 /// microframes.
@@ -1057,6 +1533,20 @@ pub fn xhci_interval(speed: u8, b_interval: u8) -> u8 {
 /// (class 3, subclass 1, protocol 1) with an interrupt-IN endpoint. A descriptor whose lengths do
 /// not tile the buffer is refused rather than read past.
 pub fn parse_boot_keyboard(cfg: &[u8]) -> Result<BootKeyboardDesc, XhciError> {
+    parse_interrupt_in(cfg, |d| d[5] == 3 && d[6] == 1 && d[7] == 1)?.ok_or(XhciError::NotKeyboard)
+}
+
+/// A hub's status-change endpoint: alternate setting 0 of its hub-class interface (§11.23.1),
+/// which on a multi-TT hub is the single-TT one.
+pub fn parse_hub(cfg: &[u8]) -> Result<BootKeyboardDesc, XhciError> {
+    parse_interrupt_in(cfg, |d| d[3] == 0 && d[5] == CLASS_HUB)?.ok_or(XhciError::Descriptor)
+}
+
+/// The first interrupt-IN endpoint of an interface `wanted` accepts (its 9-byte descriptor).
+fn parse_interrupt_in(
+    cfg: &[u8],
+    wanted: fn(&[u8]) -> bool,
+) -> Result<Option<BootKeyboardDesc>, XhciError> {
     if cfg.len() < 9 || cfg[1] != 2 {
         return Err(XhciError::Descriptor);
     }
@@ -1071,7 +1561,7 @@ pub fn parse_boot_keyboard(cfg: &[u8]) -> Result<BootKeyboardDesc, XhciError> {
         let d = &cfg[at..at + len];
         match d[1] {
             4 if len >= 9 => {
-                kbd_iface = (d[5] == 3 && d[6] == 1 && d[7] == 1).then_some(d[2]);
+                kbd_iface = wanted(d).then_some(d[2]);
             }
             5 if len >= 7 => {
                 if let Some(interface) = kbd_iface {
@@ -1080,13 +1570,13 @@ pub fn parse_boot_keyboard(cfg: &[u8]) -> Result<BootKeyboardDesc, XhciError> {
                         if max_packet == 0 {
                             return Err(XhciError::Descriptor);
                         }
-                        return Ok(BootKeyboardDesc {
+                        return Ok(Some(BootKeyboardDesc {
                             config_value,
                             interface,
                             endpoint: d[2],
                             max_packet,
                             interval: d[6],
-                        });
+                        }));
                     }
                 }
             }
@@ -1094,7 +1584,7 @@ pub fn parse_boot_keyboard(cfg: &[u8]) -> Result<BootKeyboardDesc, XhciError> {
         }
         at += len;
     }
-    Err(XhciError::NotKeyboard)
+    Ok(None)
 }
 
 /// HID keyboard usage (HID Usage Tables §10) to the evdev key code the console's decoder speaks
@@ -1278,13 +1768,24 @@ pub unsafe fn device_suite<H: VirtioHal, R: NvmeRegs, F: FnMut(usize, bool, &str
 pub enum UsbNotice {
     Attached {
         port: u8,
+        /// The hub port it is on, or 0.
+        hub_port: u8,
     },
     Detached {
+        port: u8,
+        hub_port: u8,
+    },
+    HubAttached {
+        port: u8,
+        ports: u8,
+    },
+    HubDetached {
         port: u8,
     },
     /// The device on `port` was released at `stage`; the next change on the port tries again.
     GaveUp {
         port: u8,
+        hub_port: u8,
         stage: BindStage,
         error: XhciError,
     },
@@ -1297,12 +1798,32 @@ pub enum UsbNotice {
 impl core::fmt::Display for UsbNotice {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match *self {
-            Self::Attached { port } => write!(f, "keyboard attached on port {port}"),
-            Self::Detached { port } => write!(f, "keyboard detached from port {port}"),
-            Self::GaveUp { port, stage, error } => write!(
-                f,
-                "port {port}: device not bound, {stage:?} refused ({error:?})"
-            ),
+            Self::Attached { port, hub_port: 0 } => write!(f, "keyboard attached on port {port}"),
+            Self::Attached { port, hub_port } => {
+                write!(f, "keyboard attached on port {port}, hub port {hub_port}")
+            }
+            Self::Detached { port, hub_port: 0 } => {
+                write!(f, "keyboard detached from port {port}")
+            }
+            Self::Detached { port, hub_port } => {
+                write!(f, "keyboard detached from port {port}, hub port {hub_port}")
+            }
+            Self::HubAttached { port, ports } => {
+                write!(f, "hub attached on port {port} ({ports} ports)")
+            }
+            Self::HubDetached { port } => write!(f, "hub detached from port {port}"),
+            Self::GaveUp {
+                port,
+                hub_port,
+                stage,
+                error,
+            } => {
+                write!(f, "port {port}")?;
+                if hub_port != 0 {
+                    write!(f, ", hub port {hub_port}")?;
+                }
+                write!(f, ": device not bound, {stage:?} refused ({error:?})")
+            }
             Self::Halted { error } => write!(f, "controller halted ({error:?})"),
         }
     }
@@ -1324,7 +1845,7 @@ pub struct KeyboardInput<H: VirtioHal, R: NvmeRegs> {
     at: usize,
     /// Per root port: when it last changed, or 0 once dealt with.
     settle: Vec<u64>,
-    notice: Option<UsbNotice>,
+    notices: VecDeque<UsbNotice>,
     failed: Option<XhciError>,
 }
 
@@ -1333,6 +1854,8 @@ const REPORTS_PER_POLL: usize = 8;
 /// Key events one report can mean: eight modifiers, six releases and six presses.
 const EVENTS_PER_REPORT: usize = 20;
 /// The queue's fixed size: a full poll of reports, then the releases of a detach.
+/// Notices kept until the caller takes them; one poll makes at most two.
+const NOTICES: usize = 4;
 const EVENT_QUEUE: usize = (REPORTS_PER_POLL + 1) * EVENTS_PER_REPORT;
 
 impl<H: VirtioHal, R: NvmeRegs> KeyboardInput<H, R> {
@@ -1350,7 +1873,7 @@ impl<H: VirtioHal, R: NvmeRegs> KeyboardInput<H, R> {
             keys: Keys::EMPTY,
             at: 0,
             settle,
-            notice: None,
+            notices: VecDeque::with_capacity(NOTICES),
             failed: None,
         }
     }
@@ -1383,11 +1906,16 @@ impl<H: VirtioHal, R: NvmeRegs> KeyboardInput<H, R> {
             return;
         }
         for _ in 0..REPORTS_PER_POLL {
-            let Some(ev) = self.x.poll_event() else {
+            let Some(ev) = self.x.next_event() else {
                 break;
             };
             match (ev.kind(), &mut self.kb) {
                 (TRB_PORT_STATUS_CHANGE, _) => self.x.note_port_change(),
+                _ if self.x.is_hub_event(ev) => match self.x.hub_event(ev) {
+                    Ok(()) => {}
+                    Err(XhciError::Transfer(_)) => self.fail_hub(),
+                    Err(e) => return self.fail(e),
+                },
                 (TRB_TRANSFER_EVENT, Some(kb)) if ev.slot() == kb.dev.slot => {
                     match self.x.report(kb, ev) {
                         Ok(r) => self.decode(&r),
@@ -1422,59 +1950,165 @@ impl<H: VirtioHal, R: NvmeRegs> KeyboardInput<H, R> {
                 if gone && self.kb.as_ref().is_some_and(|k| k.dev.port == port) {
                     self.detach();
                 }
+                if gone && self.hub_root() == Some(port) {
+                    self.drop_hub();
+                }
             }
         }
-        if self.kb.is_some() || self.failed.is_some() || self.settle.iter().all(|&t| t == 0) {
+        self.hub_ports();
+        if self.kb.is_some() || self.failed.is_some() {
             return;
         }
         let now = H::now_ns();
-        let due = self
-            .settle
-            .iter()
-            .position(|&t| t != 0 && now.wrapping_sub(t) >= DEBOUNCE_NS);
-        let Some(i) = due else {
-            return;
+        let due = |settle: &[u64]| {
+            settle
+                .iter()
+                .position(|&t| t != 0 && now.wrapping_sub(t) >= DEBOUNCE_NS)
         };
-        self.settle[i] = 0;
-        let port = i as u8 + 1;
-        if self.x.portsc(port) & PORTSC_CCS != 0 {
-            self.attach(port);
+        if let Some(i) = due(&self.settle) {
+            self.settle[i] = 0;
+            let port = i as u8 + 1;
+            // The held hub's own port is left alone: addressing it again would lose the hub.
+            if self.x.portsc(port) & PORTSC_CCS != 0 && self.hub_root() != Some(port) {
+                self.attach(port, 0);
+            }
+        } else if let Some(hub) = self.x.hub.as_mut() {
+            if let Some(i) = due(&hub.settle) {
+                hub.settle[i] = 0;
+                let (root, port) = (hub.dev.port, i as u8 + 1);
+                if hub.connected & 1 << port != 0 {
+                    self.attach(root, port);
+                }
+            }
         }
     }
 
-    fn attach(&mut self, port: u8) {
+    fn hub_root(&self) -> Option<u8> {
+        self.x.hub.as_ref().map(|h| h.dev.port)
+    }
+
+    /// Read the hub's ports if it reported a change.
+    fn hub_ports(&mut self) {
+        if self.failed.is_some() || !self.x.hub.as_ref().is_some_and(|h| h.rescan) {
+            return;
+        }
+        let Some(mut hub) = self.x.hub.take() else {
+            return;
+        };
+        hub.rescan = false;
         // SAFETY: the controller is running: it is halted only by `fail`, and then nothing polls.
-        match unsafe { self.x.try_port(port) } {
-            Ok(kb) => {
+        let scanned = unsafe { self.x.scan_hub(&mut hub) };
+        self.x.hub = Some(hub);
+        match scanned {
+            Ok((changed, enabled)) => {
+                let now = H::now_ns().max(1);
+                if let Some(hub) = self.x.hub.as_mut() {
+                    for p in 1..=hub.ports {
+                        if changed & 1 << p != 0 {
+                            hub.settle[p as usize - 1] = now;
+                        }
+                    }
+                }
+                let gone = self.kb.as_ref().is_some_and(|k| {
+                    let bit = 1u16 << k.dev.hub_port;
+                    k.dev.hub_port != 0 && (changed & bit != 0 || enabled & bit == 0)
+                });
+                if gone {
+                    self.detach();
+                }
+            }
+            Err(e @ XhciError::Unexpected) => self.fail(e),
+            // The hub's doing: let it go and keep the controller.
+            Err(_) => self.fail_hub(),
+        }
+    }
+
+    fn attach(&mut self, port: u8, hub_port: u8) {
+        // SAFETY: the controller is running: it is halted only by `fail`, and then nothing polls.
+        let found = unsafe {
+            if hub_port == 0 {
+                self.x.try_port(port)
+            } else {
+                self.x.try_hub_port(hub_port).map(Some)
+            }
+        };
+        match found {
+            Ok(Some(kb)) => {
                 self.kb = Some(kb);
-                self.notice = Some(UsbNotice::Attached { port });
+                self.note(UsbNotice::Attached { port, hub_port });
+            }
+            Ok(None) => {
+                let ports = self.x.hub.as_ref().map_or(0, |h| h.ports);
+                self.note(UsbNotice::HubAttached { port, ports });
             }
             Err((stage, error)) => {
                 if self.x.release().is_err() {
                     return self.fail(error);
                 }
-                self.notice = Some(UsbNotice::GaveUp { port, stage, error });
+                self.note(UsbNotice::GaveUp {
+                    port,
+                    hub_port,
+                    stage,
+                    error,
+                });
             }
         }
     }
 
-    /// Let the keyboard go: release its held keys, disable its slot, and look again at every
+    /// Let the keyboard go: release held keys, disable its slot, and look again at every
     /// other connected port, where a second keyboard may have been waiting.
     fn detach(&mut self) {
         let Some(kb) = self.kb.take() else {
             return;
         };
-        let port = kb.dev.port;
+        let (port, hub_port) = (kb.dev.port, kb.dev.hub_port);
         self.release_keys();
         if let Err(e) = self.x.release() {
             return self.fail(e);
         }
-        self.notice = Some(UsbNotice::Detached { port });
+        self.note(UsbNotice::Detached { port, hub_port });
         let now = H::now_ns().max(1);
         for p in 1..=self.x.max_ports() {
-            if p != port && self.x.portsc(p) & PORTSC_CCS != 0 {
+            if (hub_port != 0 || p != port) && self.x.portsc(p) & PORTSC_CCS != 0 {
                 self.settle[p as usize - 1] = now;
             }
+        }
+        if let Some(hub) = self.x.hub.as_mut() {
+            hub.settle_connected(hub_port, now);
+        }
+    }
+
+    /// The hub itself answered wrongly: drop it, and do not try it again until its port changes.
+    fn fail_hub(&mut self) {
+        let root = self.hub_root();
+        self.drop_hub();
+        if let Some(port) = root {
+            self.settle[port as usize - 1] = 0;
+        }
+    }
+
+    /// Let the hub go with everything behind it: every slot below it is disabled, then its own.
+    fn drop_hub(&mut self) {
+        let Some(port) = self.hub_root() else {
+            return;
+        };
+        if self.kb.as_ref().is_some_and(|k| k.dev.hub_port != 0) {
+            self.detach();
+        }
+        if self.failed.is_some() {
+            return;
+        }
+        // Not `release_hub`: a keyboard on a root port keeps its slot.
+        self.x.hub = None;
+        if let Err(e) = self.x.release_bank(HUB) {
+            return self.fail(e);
+        }
+        self.note(UsbNotice::HubDetached { port });
+    }
+
+    fn note(&mut self, notice: UsbNotice) {
+        if self.notices.len() < NOTICES {
+            self.notices.push_back(notice);
         }
     }
 
@@ -1493,13 +2127,13 @@ impl<H: VirtioHal, R: NvmeRegs> KeyboardInput<H, R> {
         self.release_keys();
         self.kb = None;
         self.failed = Some(e);
-        self.notice = Some(UsbNotice::Halted { error: e });
+        self.note(UsbNotice::Halted { error: e });
         self.x.halt();
     }
 
-    /// The last attach, detach or refusal, once.
+    /// The oldest attach, detach or refusal not yet taken, once.
     pub fn take_notice(&mut self) -> Option<UsbNotice> {
-        self.notice.take()
+        self.notices.pop_front()
     }
 
     /// Whether a keyboard is bound now.
