@@ -212,6 +212,10 @@ impl ShellHost for Host {
     /// A real TCP conversation with a peer, over the device the boot suite proved (ADR-140). A
     /// machine with no network keeps the trait's default refusal instead of reporting an empty
     /// answer that would read as a silent peer.
+    fn program_net(&self) -> Option<&'static mut dyn kernel_core::progsock::Port> {
+        crate::netstatic::program_net()
+    }
+
     fn tcp_fetch(
         &self,
         ip: [u8; 4],
@@ -343,13 +347,14 @@ fn mount_or_format<D: BlockDevice>(dev: &mut D) -> Option<Filesystem> {
                 ("show", crate::usermode::USERLAND_SHOW),
                 ("sort", crate::usermode::USERLAND_SORT),
                 ("tally", crate::usermode::USERLAND_TALLY),
+                ("dial", crate::usermode::USERLAND_DIAL),
                 ("counter", crate::usermode::USERLAND_COUNTER),
                 ("draw", crate::usermode::USERLAND_DRAW),
                 ("snake", crate::usermode::USERLAND_SNAKE),
             ],
         ) {
             Ok(()) => {
-                kprintln!("[console] new namespace: seeded the programs `hello`, `show`, `sort`, `tally`, `counter`, `draw`, `snake`, `trap` and `spin`")
+                kprintln!("[console] new namespace: seeded the programs `hello`, `show`, `sort`, `tally`, `dial`, `counter`, `draw`, `snake`, `trap` and `spin`")
             }
             Err(e) => kprintln!("[console] could not seed the namespace's programs: {:?}", e),
         }

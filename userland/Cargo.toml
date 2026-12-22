@@ -64,6 +64,12 @@ path = "src/tally.rs"
 test = false
 bench = false
 
+[[bin]]
+name = "dial"
+path = "src/dial.rs"
+test = false
+bench = false
+
 [profile.release]
 opt-level = "s"
 panic = "abort"

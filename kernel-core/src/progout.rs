@@ -19,7 +19,7 @@ const PAGE: u64 = 4096;
 /// way holds no grant and is refused by the same evaluation every syscall effect goes through.
 pub struct Grant {
     engine: CapEngine,
-    tokens: [CapToken; 5],
+    tokens: [CapToken; 6],
 }
 
 /// The action `SYS_WRITE_CONSOLE` is authorized as.
@@ -30,6 +30,9 @@ pub const FS_READ: &str = "fs.read";
 pub const FS_WRITE: &str = "fs.write";
 /// The action `SYS_FS_LIST` is authorized as (ADR-292).
 pub const FS_LIST: &str = "fs.inspect";
+/// The action the three network calls are authorized as (ADR-301). Where a run may connect is
+/// decided by the console, from what the operator typed.
+pub const NET_CONNECT: &str = "net.connect";
 /// The action `SYS_PRESENT` is authorized as (ADR-215).
 pub const PRESENT: &str = "window.present";
 
@@ -41,9 +44,10 @@ impl Grant {
         let write = engine.mint("program:run", FS_WRITE, Scope::All, Constraints::none());
         let list = engine.mint("program:run", FS_LIST, Scope::All, Constraints::none());
         let present = engine.mint("program:run", PRESENT, Scope::All, Constraints::none());
+        let net = engine.mint("program:run", NET_CONNECT, Scope::All, Constraints::none());
         Grant {
             engine,
-            tokens: [output, read, write, list, present],
+            tokens: [output, read, write, list, present, net],
         }
     }
 
@@ -364,17 +368,98 @@ pub fn serve_object_write(
     }
 }
 
-/// A namespace request a trap handler admitted, for the run loop to serve once the program is off
-/// the CPU.
+/// A network call a trap handler admitted (ADR-301).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NetRequest {
+    Connect(crate::progsock::Destination),
+    Send(NetBuf),
+    Recv(NetBuf),
+}
+
+/// A buffer in the stack page or in one data page, as [`place_buf`] places it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NetBuf {
+    pub in_data: bool,
+    pub data_page: usize,
+    pub off: usize,
+    pub len: usize,
+}
+
+/// Admit a network call or refuse it (`None`), touching no memory. A buffer holds 1 to
+/// [`crate::progsock::IO_MAX`] bytes of the stack page or of one data page, never the code page.
+pub fn admit_net(num: u64, grant: Option<&Grant>, a: u64, b: u64, w: Window) -> Option<NetRequest> {
+    if !grant.is_some_and(|g| g.allows(NET_CONNECT)) {
+        return None;
+    }
+    if num == crate::syscall::SYS_NET_CONNECT {
+        let ip = u32::try_from(a).ok()?.to_be_bytes();
+        let port = u16::try_from(b).ok().filter(|&p| p != 0)?;
+        return Some(NetRequest::Connect(crate::progsock::Destination {
+            ip,
+            port,
+        }));
+    }
+    let len = usize::try_from(b)
+        .ok()
+        .filter(|n| (1..=crate::progsock::IO_MAX).contains(n))?;
+    let (in_data, data_page, off) = place_buf(a, len, w)?;
+    let buf = NetBuf {
+        in_data,
+        data_page,
+        off,
+        len,
+    };
+    match num {
+        crate::syscall::SYS_NET_SEND => Some(NetRequest::Send(buf)),
+        crate::syscall::SYS_NET_RECV => Some(NetRequest::Recv(buf)),
+        _ => None,
+    }
+}
+
+/// Serve an admitted network call: what the program finds in its result register.
+pub fn serve_net(
+    req: &NetRequest,
+    services: &mut dyn ProgramServices,
+    stack_page: &mut [u8],
+    data_pages: &mut [&mut [u8]],
+) -> u64 {
+    let (b, send) = match req {
+        NetRequest::Connect(to) => return services.net_connect(*to),
+        NetRequest::Send(b) => (b, true),
+        NetRequest::Recv(b) => (b, false),
+    };
+    let page: &mut [u8] = if b.in_data {
+        match data_pages.get_mut(b.data_page) {
+            Some(p) => p,
+            None => return u64::MAX,
+        }
+    } else {
+        stack_page
+    };
+    match page.get_mut(b.off..b.off + b.len) {
+        Some(bytes) if send => services.net_send(bytes),
+        Some(bytes) => services.net_recv(bytes),
+        None => u64::MAX,
+    }
+}
+
+/// Whether a served request told its program to wait (ADR-301): the run loop then puts it to sleep.
+pub fn must_wait(req: &FsRequest, result: u64) -> bool {
+    matches!(req, FsRequest::Net(_)) && result == crate::progsock::AGAIN
+}
+
+/// A namespace or network request a trap handler admitted, for the run loop to serve once the
+/// program is off the CPU.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FsRequest {
     Read(ReadRequest),
     Write(WriteRequest),
     List(ReadRequest),
+    Net(NetRequest),
 }
 
-/// Admit namespace syscall `num` with its four arguments: [`admit_read`], [`admit_write`] or
-/// [`admit_list`] by number; any other number is refused.
+/// Admit namespace or network syscall `num` with its four arguments: [`admit_read`],
+/// [`admit_write`], [`admit_list`] or [`admit_net`] by number; any other number is refused.
 pub fn admit_fs(num: u64, grant: Option<&Grant>, args: [u64; 4], w: Window) -> Option<FsRequest> {
     let [name, name_len, buf, len] = args;
     match num {
@@ -386,6 +471,11 @@ pub fn admit_fs(num: u64, grant: Option<&Grant>, args: [u64; 4], w: Window) -> O
         }
         crate::syscall::SYS_FS_LIST => {
             admit_list(grant, name, name_len, buf, len, w).map(FsRequest::List)
+        }
+        crate::syscall::SYS_NET_CONNECT
+        | crate::syscall::SYS_NET_SEND
+        | crate::syscall::SYS_NET_RECV => {
+            admit_net(num, grant, name, name_len, w).map(FsRequest::Net)
         }
         _ => None,
     }
@@ -403,6 +493,7 @@ pub fn serve_fs(
         FsRequest::Read(r) => serve_read(r, services, code_page, stack_page, data_pages),
         FsRequest::Write(w) => serve_object_write(w, services, code_page, stack_page, data_pages),
         FsRequest::List(l) => serve_list(l, services, code_page, stack_page, data_pages),
+        FsRequest::Net(n) => serve_net(n, services, stack_page, data_pages),
     }
 }
 
@@ -546,6 +637,16 @@ pub trait ProgramServices {
         _name: &mut [u8; crate::fs::MAX_NAME],
     ) -> Result<Option<(usize, u64)>, crate::fs::FsError> {
         Err(crate::fs::FsError::NotFound)
+    }
+    /// The network calls (ADR-301), refused unless the run was handed a destination.
+    fn net_connect(&mut self, _to: crate::progsock::Destination) -> u64 {
+        u64::MAX
+    }
+    fn net_send(&mut self, _bytes: &[u8]) -> u64 {
+        u64::MAX
+    }
+    fn net_recv(&mut self, _out: &mut [u8]) -> u64 {
+        u64::MAX
     }
 }
 

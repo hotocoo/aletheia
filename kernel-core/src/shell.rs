@@ -1068,6 +1068,11 @@ pub trait ShellHost {
     ) -> Result<crate::persona::ShellPersona, &'static str> {
         Err("this machine has no desktop to restyle")
     }
+    /// The one connection slot a program run may use (ADR-301); `None` on a machine without a
+    /// network. The console's thread is its only user.
+    fn program_net(&self) -> Option<&'static mut dyn crate::progsock::Port> {
+        None
+    }
     /// Where this target places a program (ADR-201). `None` = it cannot start one from the console.
     fn program_target(&self) -> Option<crate::elf::Target> {
         None
@@ -2200,6 +2205,11 @@ pub struct RunServices<'a, D: BlockDevice> {
     dev: &'a mut D,
     owners: Owners<'a>,
     named: &'a str,
+    /// Where this run may connect (ADR-301), and the slot it connects with.
+    net: Option<(
+        crate::progsock::Destination,
+        &'a mut (dyn crate::progsock::Port + 'static),
+    )>,
     /// Objects written so far.
     pub wrote: u32,
 }
@@ -2219,7 +2229,22 @@ impl<'a, D: BlockDevice> RunServices<'a, D> {
             dev,
             owners: Owners { role, user },
             named,
+            net: None,
             wrote: 0,
+        }
+    }
+
+    /// Hand the run the destination its operator typed, the first `ADDR:PORT` word of the command
+    /// line, over `port` (ADR-301). Without both, every network call is refused.
+    pub fn with_net(mut self, port: Option<&'a mut (dyn crate::progsock::Port + 'static)>) -> Self {
+        self.net = destination(self.named).zip(port);
+        self
+    }
+
+    /// The run is over, however it ended: close what it opened.
+    pub fn hang_up(&mut self) {
+        if let Some((_, port)) = self.net.as_mut() {
+            port.close();
         }
     }
 }
@@ -2257,6 +2282,35 @@ impl<D: BlockDevice> crate::progout::ProgramServices for RunServices<'_, D> {
         self.wrote += 1;
         true
     }
+
+    fn net_connect(&mut self, to: crate::progsock::Destination) -> u64 {
+        match self.net.as_mut() {
+            Some((granted, port)) if *granted == to => port.connect(to),
+            _ => u64::MAX,
+        }
+    }
+
+    fn net_send(&mut self, bytes: &[u8]) -> u64 {
+        self.net
+            .as_mut()
+            .map_or(u64::MAX, |(_, port)| port.send(bytes))
+    }
+
+    fn net_recv(&mut self, out: &mut [u8]) -> u64 {
+        self.net
+            .as_mut()
+            .map_or(u64::MAX, |(_, port)| port.recv(out))
+    }
+}
+
+/// The first `ADDR:PORT` word of a command line, port not 0 (ADR-301).
+fn destination(line: &str) -> Option<crate::progsock::Destination> {
+    line.split_whitespace().find_map(|word| {
+        let (addr, port) = word.split_once(':')?;
+        let ip = parse_ipv4_address(addr)?;
+        let port = port.parse::<u16>().ok().filter(|&p| p != 0)?;
+        Some(crate::progsock::Destination { ip, port })
+    })
 }
 
 /// A job named on the console line: a number is a job id; anything else is the name of a running
@@ -2928,8 +2982,10 @@ pub fn execute_as<H: ShellHost, D: BlockDevice>(
                     Ok(bytes) => {
                         let may_write = authorize(host, role, ShellAction::Write, &mut |_| {});
                         let named = if may_write { args } else { "" };
-                        let mut services = RunServices::new(fs, dev, role, user, named);
+                        let mut services = RunServices::new(fs, dev, role, user, named)
+                            .with_net(host.program_net());
                         run_program(host, name, args.as_bytes(), &bytes, &mut services, out);
+                        services.hang_up();
                         if services.wrote > 0 {
                             outf!(out, "run: {} wrote {} time(s)", name, services.wrote);
                         }

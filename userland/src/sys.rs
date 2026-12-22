@@ -12,6 +12,9 @@ pub const SYS_POLL_INPUT: u64 = 14;
 pub const SYS_CLOCK: u64 = 15;
 pub const SYS_BRK: u64 = 16;
 pub const SYS_SLEEP: u64 = 17;
+pub const SYS_NET_CONNECT: u64 = 18;
+pub const SYS_NET_SEND: u64 = 19;
+pub const SYS_NET_RECV: u64 = 20;
 
 #[cfg(target_arch = "aarch64")]
 unsafe fn syscall2(num: u64, a0: u64, a1: u64) -> u64 {
@@ -209,6 +212,38 @@ pub fn clock_ns() -> u64 {
 pub fn sleep_ns(ns: u64) {
     // SAFETY: the call takes no pointers.
     unsafe { syscall2(SYS_SLEEP, ns, 0) };
+}
+
+/// A network call's "nothing yet" (`kernel_core::progsock::AGAIN`).
+const AGAIN: u64 = u64::MAX - 1;
+
+/// Repeat a network call until it has an answer; the kernel puts the program to sleep between
+/// tries (ADR-301) and ends it when its sleep budget runs out.
+fn settled(num: u64, a0: u64, a1: u64) -> Result<usize, ()> {
+    loop {
+        // SAFETY: the kernel validates every argument against this program's own pages.
+        match unsafe { syscall2(num, a0, a1) } {
+            AGAIN => {}
+            u64::MAX => return Err(()),
+            r => return Ok(r as usize),
+        }
+    }
+}
+
+/// Open this program's one TCP connection. Only the address and port its operator typed on the
+/// command line are accepted.
+pub fn connect(ip: [u8; 4], port: u16) -> Result<(), ()> {
+    settled(SYS_NET_CONNECT, u32::from_be_bytes(ip).into(), port.into()).map(|_| ())
+}
+
+/// Send from the stack or writable data, at most 512 bytes a call; the bytes taken.
+pub fn send(bytes: &[u8]) -> Result<usize, ()> {
+    settled(SYS_NET_SEND, bytes.as_ptr() as u64, bytes.len() as u64)
+}
+
+/// Receive into the stack or writable data, at most 512 bytes a call; 0 once the peer has closed.
+pub fn recv(buf: &mut [u8]) -> Result<usize, ()> {
+    settled(SYS_NET_RECV, buf.as_mut_ptr() as u64, buf.len() as u64)
 }
 
 /// Grow writable memory to `top` (ADR-230), in zeroed pages above what the program holds; `0` asks

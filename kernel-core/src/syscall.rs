@@ -56,6 +56,13 @@ pub const SYS_SLEEP: u64 = 17;
 /// The longest one [`SYS_SLEEP`] lasts: one hour, so a deadline is always a time the machine can
 /// reach and no arithmetic on it can wrap.
 pub const MAX_SLEEP_NS: u64 = 3_600_000_000_000;
+/// `SYS_NET_CONNECT(address, port)` (ADR-301): the address as a big-endian integer. 0 connected,
+/// [`crate::progsock::AGAIN`] while connecting.
+pub const SYS_NET_CONNECT: u64 = 18;
+/// `SYS_NET_SEND(buf, len)` (ADR-301): bytes taken from the stack or data pages.
+pub const SYS_NET_SEND: u64 = 19;
+/// `SYS_NET_RECV(buf, len)` (ADR-301): bytes received; 0 once the peer has closed.
+pub const SYS_NET_RECV: u64 = 20;
 /// Upper 32 bits of [`SYS_PROCESS_INFO`] response.
 pub const PROCESS_INFO_TERMINATED_SHIFT: u32 = 32;
 
@@ -92,6 +99,9 @@ pub enum Syscall {
     Clock,
     Brk,
     Sleep,
+    NetConnect,
+    NetSend,
+    NetRecv,
 }
 
 impl Syscall {
@@ -115,6 +125,9 @@ impl Syscall {
             SYS_CLOCK => Some(Self::Clock),
             SYS_BRK => Some(Self::Brk),
             SYS_SLEEP => Some(Self::Sleep),
+            SYS_NET_CONNECT => Some(Self::NetConnect),
+            SYS_NET_SEND => Some(Self::NetSend),
+            SYS_NET_RECV => Some(Self::NetRecv),
             _ => None,
         }
     }
@@ -139,6 +152,9 @@ impl Syscall {
             Self::Clock => SYS_CLOCK,
             Self::Brk => SYS_BRK,
             Self::Sleep => SYS_SLEEP,
+            Self::NetConnect => SYS_NET_CONNECT,
+            Self::NetSend => SYS_NET_SEND,
+            Self::NetRecv => SYS_NET_RECV,
         }
     }
 
@@ -153,6 +169,7 @@ impl Syscall {
             Self::FsWrite => Some("fs.write"),
             Self::FsList => Some("fs.inspect"),
             Self::ProcessKill => Some("process.kill"),
+            Self::NetConnect | Self::NetSend | Self::NetRecv => Some("net.connect"),
             Self::WriteConsole => Some("console.output"),
             Self::Present | Self::PollInput => Some("window.present"),
             // Reading the clock touches no object: like yielding, it needs no authority. Growing
@@ -189,6 +206,9 @@ mod tests {
             Syscall::Clock,
             Syscall::Brk,
             Syscall::Sleep,
+            Syscall::NetConnect,
+            Syscall::NetSend,
+            Syscall::NetRecv,
         ] {
             assert_eq!(Syscall::decode(syscall.number()), Some(syscall));
         }
@@ -196,7 +216,7 @@ mod tests {
 
     #[test]
     fn unknown_numbers_fail_closed() {
-        for number in [0, 18, 99, u64::MAX] {
+        for number in [0, SYS_NET_RECV + 1, 99, u64::MAX] {
             assert_eq!(Syscall::decode(number), None);
         }
     }

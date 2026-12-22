@@ -170,6 +170,40 @@ pub fn fetch(
     }
 }
 
+/// The one connection a console-started program may hold (ADR-301); its buffers are here.
+static mut SOCKET: kernel_core::progsock::Socket<
+    NetLink<'static, crate::virtio::RiscvVirtio, kernel_core::virtioblk::MmioTransport>,
+> = kernel_core::progsock::Socket::new(dial, ActiveHal::timer_ticks);
+
+/// The slot, for a run of the console's.
+pub fn program_net() -> Option<&'static mut dyn kernel_core::progsock::Port> {
+    // SAFETY: main thread only (the console's own thread), which runs one `run` at a time and
+    // drops the reference before the next line.
+    Some(unsafe { &mut *core::ptr::addr_of_mut!(SOCKET) })
+}
+
+/// A link and a closed connection to `to`, numbered as [`fetch`] numbers its own (ADR-265).
+fn dial(
+    to: kernel_core::progsock::Destination,
+) -> Option<
+    kernel_core::progsock::Dialled<
+        NetLink<'static, crate::virtio::RiscvVirtio, kernel_core::virtioblk::MmioTransport>,
+    >,
+> {
+    recover_net();
+    // SAFETY: main thread only (the console's own thread), and the device outlives the machine.
+    let dev = unsafe { (*core::ptr::addr_of!(NET)).as_ref() }?;
+    // SAFETY: the device was brought up by the boot and its queues are live.
+    let link = unsafe { NetLink::resolve(dev, to.ip) }.ok()?;
+    let local = dev.ip();
+    let lport = secret().local_port(local, to.ip, to.port);
+    let hz = ActiveHal::timer_freq_hz().max(1);
+    let conn = Connection::new(local, lport, to.ip, to.port, (hz / 5).max(1));
+    let clock = netguard::iss_clock(ActiveHal::timer_ticks(), hz);
+    let iss = secret().iss(local, lport, to.ip, to.port, clock);
+    Some(kernel_core::progsock::Dialled { link, conn, iss })
+}
+
 /// Wait for one peer to dial `port`, copy its request into `request`, answer `reply` and close
 /// (ADR-276). The initial sequence number is keyed on the peer once it is known (RFC 6528), from
 /// the same secret every outbound conversation uses.

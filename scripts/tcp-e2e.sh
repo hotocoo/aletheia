@@ -20,6 +20,10 @@
 # silent ones keep every slot for as long as the guest waits. They end only when the guest or the
 # gate ends them, so nothing here has to land inside a short window.
 #
+# And a PROGRAM (ADR-301): `run dial ADDR:PORT TEXT` talks to the same peer from user mode, a
+# `start`ed one (handed no destination) is refused, and Ctrl-C ends one waiting on a peer that never
+# answers - after which the next one connects, so the one slot was freed.
+#
 # A guest that cannot reach the peer must FAIL here rather than print a friendly refusal: a console
 # that says "the peer did not answer" when a peer is answering is exactly the bug this gate exists
 # to catch.
@@ -34,6 +38,9 @@ command -v python3 >/dev/null 2>&1 || { echo "TCP-E2E: SKIP (python3 is needed f
 # printed what was typed".
 REQUEST="hello-from-aletheia"
 ANSWER_PREFIX="peer-saw:"
+# What the program sends, and what the peer never answers.
+PROGRAM_REQUEST="program-asks"
+SILENT_REQUEST="say-nothing"
 
 # The inbound leg: the port the guest listens on, what the host client sends, and what the
 # operator answers with. Neither text is the other's echo.
@@ -142,6 +149,14 @@ def serve(conn):
             if data:
                 break
         print("peer received:", data, flush=True)
+        if data.startswith(b"say-nothing"):
+            try:
+                while conn.recv(1024):
+                    pass
+            except ConnectionError:
+                pass
+            print("peer silent: the guest ended the connection", flush=True)
+            return
         conn.sendall(b"peer-saw:" + data + b"\n")
     except Exception as exc:                      # a guest may vanish mid-conversation; say so
         print("peer error:", exc, flush=True)
@@ -219,8 +234,19 @@ drive_session() {
       "listen ${LISTEN_PORT}x1 "*)
       ( sleep 3; python3 "$CROWD_PY" "$HOST_PORT" "$SILENT_CALLERS" "$CROWD_KNOCK" >> "$DIAL_LOG" 2>&1 ) & ;;
     esac
+    local silent_before
+    silent_before="$(grep -c "peer received: b'$SILENT_REQUEST" "$PEER_LOG")"
     printf '%s\r' "$line" >&3
     [ "$line" = "halt" ] && break
+    # Ctrl-C once the peer holds the program's line: from then the run cannot end by the peer.
+    case "$line" in "run dial "*"$SILENT_REQUEST")
+      local asked=0
+      while [ "$(grep -c "peer received: b'$SILENT_REQUEST" "$PEER_LOG")" -le "$silent_before" ] \
+          && kill -0 "$qpid" 2>/dev/null && [ "$asked" -lt 30 ]; do
+        sleep 1; asked=$((asked + 1))
+      done
+      printf '\003' >&3 ;;
+    esac
     local retyped=0
     while : ; do
       cur="$(prompt_count "$log")"
@@ -255,16 +281,21 @@ drive_session() {
 fail=0
 declare -a RESULTS=()
 PEER_SEEN=0
+SILENT_SEEN=0
+PROGRAM_SEEN=0
 DIALS_SEEN=0
 CROWDS_SEEN=0
 SESSION_CMDS=("tcp 10.0.2.2 1 nobody-listens-here" "tcp 10.0.2.2 $PEER_PORT $REQUEST"
+  "start dial 10.0.2.2:$PEER_PORT $PROGRAM_REQUEST"
+  "run dial 10.0.2.2:$PEER_PORT $SILENT_REQUEST"
+  "run dial 10.0.2.2:$PEER_PORT $PROGRAM_REQUEST"
   "listen 0 nothing" "listen ${LISTEN_PORT}x2 $LISTEN_ANSWER" "listen ${LISTEN_PORT}x1 $CROWD_ANSWER" "halt")
 
 check_transcript() {
   local label="$1" log="$2" bad=0
   grep -q "Aletheia interactive console" <<<"$log" || { echo "  FAIL [$label] the console never started"; bad=1; }
   grep -q "byte(s) back"                 <<<"$log" || { echo "  FAIL [$label] the tcp command reported no answer"; bad=1; }
-  grep -q "$ANSWER_PREFIX"               <<<"$log" || { echo "  FAIL [$label] the peer's answer never reached the console"; bad=1; }
+  grep -q "$ANSWER_PREFIX$REQUEST"       <<<"$log" || { echo "  FAIL [$label] the peer's answer never reached the console"; bad=1; }
   grep -q "$REQUEST"                     <<<"$log" || { echo "  FAIL [$label] the request text is missing from the answer"; bad=1; }
   # The refusal path must still be a refusal: a port nobody listens on is answered by name, not by
   # a hang and not by a pretend success.
@@ -275,6 +306,18 @@ check_transcript() {
   # grep would let a later leg pass on an earlier leg's conversation.
   [ "$(grep -c "peer received: b'$REQUEST'" "$PEER_LOG")" -gt "$PEER_SEEN" ] \
     || { echo "  FAIL [$label] the peer never received the request"; bad=1; }
+  # The program (ADR-301): answered through its own syscalls; refused without a destination; ended
+  # by Ctrl-C while the peer said nothing, and the peer saw its connection end.
+  grep -q "$ANSWER_PREFIX$PROGRAM_REQUEST" <<<"$log" \
+    || { echo "  FAIL [$label] the program did not receive the peer's answer"; bad=1; }
+  grep -q "dial: connection refused"     <<<"$log" \
+    || { echo "  FAIL [$label] a started program, handed no destination, was not refused"; bad=1; }
+  grep -q "TERMINATED (interrupted by the operator)" <<<"$log" \
+    || { echo "  FAIL [$label] Ctrl-C did not end the program waiting on a silent peer"; bad=1; }
+  [ "$(grep -c "peer silent: the guest ended" "$PEER_LOG")" -gt "$SILENT_SEEN" ] \
+    || { echo "  FAIL [$label] the silent peer never saw the connection end"; bad=1; }
+  [ "$(grep -c "peer received: b'$PROGRAM_REQUEST" "$PEER_LOG")" -eq $(( PROGRAM_SEEN + 1 )) ] \
+    || { echo "  FAIL [$label] the peer did not receive exactly one program request"; bad=1; }
   # Inbound (ADR-276): the guest names the peer that called (QEMU's forward dials from 10.0.2.2),
   # prints what it sent, and the host client received the operator's text - counted against this
   # leg's own starting point, like the peer's log above.
@@ -322,6 +365,8 @@ mmio_leg() {
 
   # A dead port first (the refusal must be named), then the live peer.
   PEER_SEEN="$(grep -c "peer received: b'$REQUEST'" "$PEER_LOG")"
+  SILENT_SEEN="$(grep -c "peer silent: the guest ended" "$PEER_LOG")"
+  PROGRAM_SEEN="$(grep -c "peer received: b'$PROGRAM_REQUEST" "$PEER_LOG")"
   DIALS_SEEN="$(grep -c "dialer got: b'$LISTEN_ANSWER'" "$DIAL_LOG")"
   CROWDS_SEEN="$(grep -c "crowded dialer got: b'$CROWD_ANSWER'" "$DIAL_LOG")"
   drive_session "$log" 240 "${SESSION_CMDS[@]}"
@@ -372,6 +417,8 @@ x86_leg() {
     -device isa-debug-exit,iobase=0xf4,iosize=0x04 -no-reboot)
   local log="$work/serial.log"
   PEER_SEEN="$(grep -c "peer received: b'$REQUEST'" "$PEER_LOG")"
+  SILENT_SEEN="$(grep -c "peer silent: the guest ended" "$PEER_LOG")"
+  PROGRAM_SEEN="$(grep -c "peer received: b'$PROGRAM_REQUEST" "$PEER_LOG")"
   DIALS_SEEN="$(grep -c "dialer got: b'$LISTEN_ANSWER'" "$DIAL_LOG")"
   CROWDS_SEEN="$(grep -c "crowded dialer got: b'$CROWD_ANSWER'" "$DIAL_LOG")"
   drive_session "$log" 400 "${SESSION_CMDS[@]}"

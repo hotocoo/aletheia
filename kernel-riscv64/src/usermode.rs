@@ -44,8 +44,8 @@ use kernel_core::frameown::Owner;
 use kernel_core::sched::{RoundRobin, TaskId, TaskState};
 use kernel_core::syscall::{
     pack_process_info, Syscall, SYS_BRK, SYS_CLOCK, SYS_EMIT, SYS_EXIT, SYS_FS_LIST, SYS_FS_READ,
-    SYS_FS_WRITE, SYS_POLL_INPUT, SYS_PRESENT, SYS_PROCESS_INFO, SYS_RECV, SYS_SEND, SYS_SLEEP,
-    SYS_WRITE_CONSOLE, SYS_YIELD,
+    SYS_FS_WRITE, SYS_NET_CONNECT, SYS_NET_RECV, SYS_NET_SEND, SYS_POLL_INPUT, SYS_PRESENT,
+    SYS_PROCESS_INFO, SYS_RECV, SYS_SEND, SYS_SLEEP, SYS_WRITE_CONSOLE, SYS_YIELD,
 };
 // REQ-IPC-008: the shared grant-table is the arch-independent authority/lifecycle layer over a
 // shared-memory region; THIS target's Sv39 `vm.rs` performs the real page mapping into each space.
@@ -497,7 +497,15 @@ extern "C" fn _user_trap_rust(frame: *mut TrapFrame) {
                 let arg = (*frame).regs[10]; // a0
                 let ret = if num == SYS_WRITE_CONSOLE {
                     write_console(arg, (*frame).regs[11]) // a0 = address, a1 = length
-                } else if num == SYS_FS_READ || num == SYS_FS_WRITE || num == SYS_FS_LIST {
+                } else if matches!(
+                    num,
+                    SYS_FS_READ
+                        | SYS_FS_WRITE
+                        | SYS_FS_LIST
+                        | SYS_NET_CONNECT
+                        | SYS_NET_SEND
+                        | SYS_NET_RECV
+                ) {
                     // Admitted here, served by the run loop once the program is off the CPU
                     // (ADR-207): a0..a3 = name, name length, buffer, buffer length.
                     match kernel_core::progout::admit_fs(
@@ -1308,6 +1316,9 @@ pub const USERLAND_HELLO: &[u8] = include_bytes!("../../userland/bin/riscv64/hel
 pub const USERLAND_SHOW: &[u8] = include_bytes!("../../userland/bin/riscv64/show.elf");
 /// `sort`, from `userland/` (ADR-286): rewrites the object its operator names.
 pub const USERLAND_SORT: &[u8] = include_bytes!("../../userland/bin/riscv64/sort.elf");
+/// `dial` (ADR-301): one TCP conversation with the address its operator typed.
+#[cfg_attr(not(feature = "interactive"), allow(dead_code))]
+pub const USERLAND_DIAL: &[u8] = include_bytes!("../../userland/bin/riscv64/dial.elf");
 /// `tally` (ADR-292): counts the objects of the namespace and their bytes.
 pub const USERLAND_TALLY: &[u8] = include_bytes!("../../userland/bin/riscv64/tally.elf");
 /// `probe`, from `userland/` (ADR-207): the boot suite's probe of `SYS_FS_READ`; never seeded.
@@ -1632,6 +1643,11 @@ fn run_slice(
                     &mut views[..slot.data.len()],
                 )
             };
+            // Nothing from the peer yet (ADR-301): it sleeps a little and asks again, on the
+            // sleep budget, so a silent peer holds the console no longer than a sleeper.
+            if kernel_core::progout::must_wait(&req, slot.frame.regs[10]) {
+                slot.nap.sleep(now_ns(), kernel_core::progsock::POLL_NAP_NS);
+            }
         }
     }
     // A frame the handler admitted is gathered from THIS program's data frames into its window,

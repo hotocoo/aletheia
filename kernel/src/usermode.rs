@@ -38,8 +38,8 @@ use kernel_core::frameown::Owner;
 use kernel_core::sched::{RoundRobin, TaskId, TaskState};
 use kernel_core::syscall::{
     pack_process_info, Syscall, SYS_BRK, SYS_CLOCK, SYS_EMIT, SYS_EXIT, SYS_FS_LIST, SYS_FS_READ,
-    SYS_FS_WRITE, SYS_POLL_INPUT, SYS_PRESENT, SYS_PROCESS_INFO, SYS_RECV, SYS_SEND, SYS_SLEEP,
-    SYS_WRITE_CONSOLE, SYS_YIELD,
+    SYS_FS_WRITE, SYS_NET_CONNECT, SYS_NET_RECV, SYS_NET_SEND, SYS_POLL_INPUT, SYS_PRESENT,
+    SYS_PROCESS_INFO, SYS_RECV, SYS_SEND, SYS_SLEEP, SYS_WRITE_CONSOLE, SYS_YIELD,
 };
 // REQ-IPC-008: the shared grant-table is the arch-independent authority/lifecycle layer over a
 // shared-memory region; THIS target's `vm.rs` performs the real page mapping into each address space.
@@ -337,7 +337,8 @@ pub extern "C" fn el0_trap(num: u64, arg: u64, frame: *mut TrapFrame) -> u64 {
         return u64::MAX;
     }
     match num {
-        SYS_FS_READ | SYS_FS_WRITE | SYS_FS_LIST => {
+        SYS_FS_READ | SYS_FS_WRITE | SYS_FS_LIST | SYS_NET_CONNECT | SYS_NET_SEND
+        | SYS_NET_RECV => {
             // Admitted here, served by the run loop once the program is off the CPU (ADR-207).
             // SAFETY: `frame` is the saved register file; x1..x3 are the other three arguments.
             // The grant and the pending slot belong to the program running now.
@@ -1657,6 +1658,9 @@ pub const USERLAND_HELLO: &[u8] = include_bytes!("../../userland/bin/aarch64/hel
 pub const USERLAND_SHOW: &[u8] = include_bytes!("../../userland/bin/aarch64/show.elf");
 /// `sort`, from `userland/` (ADR-286): rewrites the object its operator names.
 pub const USERLAND_SORT: &[u8] = include_bytes!("../../userland/bin/aarch64/sort.elf");
+/// `dial` (ADR-301): one TCP conversation with the address its operator typed.
+#[cfg_attr(not(feature = "interactive"), allow(dead_code))]
+pub const USERLAND_DIAL: &[u8] = include_bytes!("../../userland/bin/aarch64/dial.elf");
 /// `tally` (ADR-292): counts the objects of the namespace and their bytes.
 pub const USERLAND_TALLY: &[u8] = include_bytes!("../../userland/bin/aarch64/tally.elf");
 /// `probe`, from `userland/` (ADR-207): the boot suite's probe of `SYS_FS_READ`; never seeded.
@@ -1999,6 +2003,11 @@ fn run_slice(
                     &mut views[..slot.data.len()],
                 )
             };
+            // Nothing from the peer yet (ADR-301): it sleeps a little and asks again, on the
+            // sleep budget, so a silent peer holds the console no longer than a sleeper.
+            if kernel_core::progout::must_wait(&req, slot.frame.regs[0]) {
+                slot.nap.sleep(now_ns(), kernel_core::progsock::POLL_NAP_NS);
+            }
         }
     }
     // A frame the handler admitted is gathered from THIS program's data frames into its window,

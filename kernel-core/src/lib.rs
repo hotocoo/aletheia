@@ -101,6 +101,7 @@ pub mod pm;
 pub mod policy;
 pub mod priosched;
 pub mod progout;
+pub mod progsock;
 pub mod ptreclaim;
 pub mod reclaim;
 pub mod reentry;

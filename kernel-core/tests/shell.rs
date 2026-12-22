@@ -2256,3 +2256,74 @@ fn damage_start(dev: &mut MemBlockDevice, slot: usize) {
     dir[slot * DIR_SLOT_BYTES + E_START..][..8].fill(0xFF);
     dev.write_block(kernel_core::fs::DIR_BLOCK, &dir).unwrap();
 }
+
+/// ADR-301: a run connects only where its operator typed, and closes what it opened.
+#[test]
+fn a_run_reaches_only_the_destination_its_operator_typed() {
+    use kernel_core::login::Role;
+    use kernel_core::progout::ProgramServices;
+    use kernel_core::progsock::{Destination, Port};
+    use kernel_core::shell::RunServices;
+
+    #[derive(Default)]
+    struct Fake {
+        dialled: Vec<Destination>,
+        closed: u32,
+    }
+    impl Port for Fake {
+        fn connect(&mut self, to: Destination) -> u64 {
+            self.dialled.push(to);
+            0
+        }
+        fn send(&mut self, bytes: &[u8]) -> u64 {
+            bytes.len() as u64
+        }
+        fn recv(&mut self, _: &mut [u8]) -> u64 {
+            0
+        }
+        fn close(&mut self) {
+            self.closed += 1;
+        }
+    }
+
+    let mut dev = device();
+    kernel_core::fs::Filesystem::format(&mut dev).unwrap();
+    let mut fs = kernel_core::fs::Filesystem::mount(&mut dev).unwrap();
+    let typed = Destination {
+        ip: [10, 0, 2, 2],
+        port: 80,
+    };
+    let mut port = Fake::default();
+    {
+        let mut run = RunServices::new(
+            &mut fs,
+            &mut dev,
+            Role::Operator,
+            None,
+            "x:1 10.0.2.2:80 10.0.2.9:9",
+        )
+        .with_net(Some(&mut port));
+        for other in [
+            Destination { port: 81, ..typed },
+            Destination {
+                ip: [10, 0, 2, 9],
+                port: 9,
+            },
+        ] {
+            assert_eq!(run.net_connect(other), u64::MAX);
+        }
+        assert_eq!(run.net_connect(typed), 0);
+        assert_eq!(run.net_send(b"hi"), 2);
+        run.hang_up();
+    }
+    assert_eq!((port.dialled.as_slice(), port.closed), (&[typed][..], 1));
+    // No destination typed (or a run that may not write, handed an empty line): refused.
+    for named in ["", "10.0.2.2", "10.0.2.2:0", "10.0.2.2:65536"] {
+        let mut run = RunServices::new(&mut fs, &mut dev, Role::Operator, None, named)
+            .with_net(Some(&mut port));
+        assert_eq!(run.net_connect(typed), u64::MAX, "{named:?}");
+        assert_eq!(run.net_send(b"hi"), u64::MAX);
+        assert_eq!(run.net_recv(&mut [0; 4]), u64::MAX);
+    }
+    assert_eq!(port.dialled.len(), 1);
+}
