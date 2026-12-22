@@ -735,12 +735,6 @@ fn gicd_w32(off: usize, v: u32) {
     unsafe { core::ptr::write_volatile((GICD_BASE + off) as *mut u32, v) };
 }
 #[inline]
-fn gicd_r32(off: usize) -> u32 {
-    // SAFETY: GICD is a valid Device-mapped MMIO register at a fixed platform address; a read of
-    // GICD_CTLR has no side effect.
-    unsafe { core::ptr::read_volatile((GICD_BASE + off) as *const u32) }
-}
-#[inline]
 fn gicc_w32(off: usize, v: u32) {
     // SAFETY: GICC is a valid Device-mapped MMIO register at a fixed platform address.
     unsafe { core::ptr::write_volatile((GICC_BASE + off) as *mut u32, v) };
@@ -780,8 +774,8 @@ fn gic_teardown() {
         GICD_ICENABLER + (TIMER_INTID as usize / 32) * 4,
         1 << (TIMER_INTID % 32),
     );
+    // This core's interface only: the distributor also wakes the other cores (ADR-285).
     gicc_w32(GICC_CTLR, 0);
-    gicd_w32(GICD_CTLR, 0);
 }
 
 /// Arm the EL1 physical timer to fire `TIMER_SLICE` ticks from now (enabled, unmasked).
@@ -2084,9 +2078,9 @@ fn run_programs(
         *addr_of_mut!(PENDING_POLL) = false;
         *addr_of_mut!(PENDING_BRK) = None;
     }
-    // The GIC and the timer: the interactive console's own when it is live (its distributor is on);
+    // The GIC and the timer: the interactive console's own when it is live (this core's interface is on);
     // otherwise this run brings them up and puts them back down, as the preemption suite does.
-    let own_gic = gicd_r32(GICD_CTLR) & 1 == 0;
+    let own_gic = gicc_r32(GICC_CTLR) & 1 == 0;
     if own_gic {
         gic_init();
     }
@@ -2198,7 +2192,7 @@ pub fn tick_jobs_live(
     use kernel_core::taskfeat::{JobId, UserId};
 
     let were_enabled = crate::heap::irq_save();
-    let own_gic = gicd_r32(GICD_CTLR) & 1 == 0;
+    let own_gic = gicc_r32(GICC_CTLR) & 1 == 0;
     if own_gic {
         gic_init();
     }

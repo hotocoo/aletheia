@@ -212,8 +212,9 @@ head, wall = colour_px(shot_px,(255,255,0)), colour_px(shot_px,(146,146,170))
 print(f'snake window: {head} head px, {wall} wall px on the display')
 assert head>=16 and wall>=400, f'the game did not reach the display ({head} head, {wall} wall px)'
 key('w')
-if not wait_from(n0,'(snake) ended',90):
+if not wait_from(n0,'(snake) ended',90) or not wait_from(n0,'snake exited with status 2',10):
     raise RuntimeError('snake did not end on its own: '+txt()[n0:][-300:])
+time.sleep(.2)  # the rest of the number
 m=re.search(r'snake exited with status (\d+)',txt()[n0:])
 assert m and 2000<=int(m.group(1))<2100, 'snake did not report a score: '+txt()[n0:][-300:]
 print(f'snake ended with status {m.group(1)}')

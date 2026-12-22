@@ -39,5 +39,5 @@ network-boot client is never started. The devices stay on the machine for the ke
 * **Not the benchmark's machines.** `comparative-bench.sh` and `boot-profile.sh` attach no entropy
   device and keep the boot path their recorded figures were taken on.
 * **Not every flake.** The package's boots have a network card and no entropy device, so this cause
-  was not shown for them. Six failed runs' logs were read back and none of them was this: each
-  machine had booted, or the failure was a host test.
+  was not shown for them. Six failed runs' logs were read back and none of them was this: four had
+  booted, one was a host test and one a missing QEMU package.

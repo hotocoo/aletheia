@@ -294,16 +294,26 @@ pub static CREW: Crew = Crew::new(Hooks {
     stuck: crew_stuck,
 });
 
+/// `GICD_SGIR` target filter: every core but the one that writes it.
+const SGIR_ALL_OTHERS: u32 = 1 << 24;
+
 fn crew_wake() {
-    // SAFETY: a barrier and an event; SEV sets every core's event register, so a core that looked
-    // for work just before this and sleeps just after it wakes at once.
-    unsafe { asm!("dsb ish", "sev", options(nostack)) };
+    // SAFETY: a barrier: the job is visible to every core before the interrupt that announces it.
+    unsafe { asm!("dsb ish", options(nostack)) };
+    mmio_w32(GICD_BASE + GICD_SGIR, SGIR_ALL_OTHERS | SGI_ID);
 }
 
+/// WFI and an interrupt, not WFE and an event: QEMU before 11 only yields on WFE, so three idle
+/// cores kept three host cores busy, and a small host answered the devices too late (ADR-285).
 fn crew_sleep(ready: &dyn Fn() -> bool) {
     if !ready() {
-        // SAFETY: WFE is the architectural idle; it returns on SEV or for no reason at all.
-        unsafe { asm!("wfe", options(nostack)) };
+        // SAFETY: WFI is the architectural idle. IRQs are masked here, so a pending interrupt ends
+        // it without being taken; one sent since `ready` was asked is pending and ends it at once.
+        unsafe { asm!("wfi", options(nostack)) };
+    }
+    let iar = mmio_r32(GICC_BASE + GICC_IAR);
+    if iar & 0x3FF != SPURIOUS {
+        mmio_w32(GICC_BASE + GICC_EOIR, iar);
     }
 }
 
@@ -476,6 +486,7 @@ pub extern "C" fn ksecondary(_ctx: u64) -> ! {
     DONE_SHOOTDOWN.fetch_add(1, Ordering::SeqCst);
 
     PARKED.fetch_add(1, Ordering::SeqCst);
+    gic_cpu_init(); // the crew is woken by an SGI
     CREW.serve(|| true);
     loop {
         // SAFETY: WFE in a loop is the architectural idle park.
@@ -634,10 +645,11 @@ pub fn selftest() -> Result<u32, (u32, &'static str)> {
 
     // 9 — inter-processor interrupt: SGI 0 from core 0, claimed on each core's banked interface.
     PHASE.store(4, Ordering::SeqCst);
-    mmio_w32(GICD_BASE + GICD_CTLR, 1); // usermode's teardown disabled the distributor
-                                        // Each secondary programs its banked SGI enable on its own schedule, and an SGI sent before that
-                                        // enable is latched pending in the distributor — but re-sending until the target acknowledges is
-                                        // progress-gated and covers both orders.
+    // The distributor stays on from here: it is what wakes the crew.
+    mmio_w32(GICD_BASE + GICD_CTLR, 1);
+    // Each secondary programs its banked SGI enable on its own schedule, and an SGI sent before that
+    // enable is latched pending in the distributor — but re-sending until the target acknowledges is
+    // progress-gated and covers both orders.
     for (cpu, seen) in IPI_SEEN.iter().enumerate().take(secondaries + 1).skip(1) {
         let deadline = deadline_after(5);
         loop {
@@ -655,7 +667,6 @@ pub fn selftest() -> Result<u32, (u32, &'static str)> {
         ipi_all && IPI_BAD.load(Ordering::SeqCst) == 0,
         "smp: SGI IPI from core 0 delivered + acknowledged on every secondary"
     );
-    mmio_w32(GICD_BASE + GICD_CTLR, 0); // restore the pre-suite (post-teardown) GIC state
 
     // 10..12 — ADR-021 Phase 2 on real cores: per-CPU run queues + work stealing. Every task is
     // seeded on CPU 1's queue alone, so core 0 and CPUs 2.. can only progress by STEALING —

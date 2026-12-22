@@ -40,7 +40,7 @@ data structures, drivers' logic and all protocol code are plain safe-or-reviewed
 | `kernel/src/main.rs` | 2 | entry hand-off from the `_start` stub; boot stack/exception-level setup |
 | `kernel/src/semihosting.rs` | 2 | ARM semihosting call sequence (HLT instruction) |
 | `kernel/src/shellio.rs` | 1 | the PSCI `SYSTEM_RESET` call behind `reboot` (the idle's `wfi` moved to `conirq.rs`, ADR-180) |
-| `kernel/src/smp.rs` | 8 | secondary-CPU startup trampoline, PSCI CPU_ON conduit, IPI dispatch, the crew's SEV and WFE (ADR-283) |
+| `kernel/src/smp.rs` | 8 | secondary-CPU startup trampoline, PSCI CPU_ON conduit, IPI dispatch, the crew's barrier and WFI (ADR-283, ADR-285) |
 | `kernel/src/usermode.rs` | 9 | EL0 transition eret frames, syscall entry/return, context switch |
 | `kernel/src/virtio.rs` | 1 | MMIO notify write with device-memory fence |
 | `kernel/src/vm.rs` | 13 | TTBR0 load, TLBI shootdown variants, DSB/ISB barriers, descriptor walks |

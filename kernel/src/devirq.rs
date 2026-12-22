@@ -7,7 +7,7 @@
 //! on its single MSI. The handler counts and acknowledges at the GIC and nothing else (ADR-080); the
 //! waiting foreground reads the completion queue, or clears PxIS then IS, itself.
 //!
-//! The boot suites run with IRQs masked and the distributor off (the user-mode suite tears the GIC
+//! The boot suites run with IRQs masked and the this core's interface off (the user-mode suite tears it
 //! down, and the SMP suite expects it that way). A [`Window`] opens the GIC for the interrupt group
 //! only, then puts every register it touched back as it found it.
 //!
