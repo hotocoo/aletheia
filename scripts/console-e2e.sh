@@ -370,14 +370,23 @@ print("ok" if wall >= 9 and mono >= 0.8 * wall else "rtc %ds, uptime %.2fs" % (w
 
 # ADR-304: between the two boots, damage the persistent disk as a bad disk would: a directory entry
 # whose extent starts far off the data area (in the last slot, which these sessions never reach), one
-# leaked bit in the block map, and no commit record left for the mount to replay over either.
+# leaked bit in the block map, and no commit record left for the mount to replay over either. Which
+# image is the persistent disk depends on the machine's device order, so it is the one whose
+# directory holds what session 1 wrote.
+DAMAGED_SLOT=63
 damage_disk() {
-  python3 - "$1" <<'PY'
+  python3 - "$DAMAGED_SLOT" "$@" <<'PY'
 import struct, sys
 BLOCK, SLOT, DATA_START = 4096, 64, 65
-with open(sys.argv[1], "r+b") as disk:
+def directory(path):
+    with open(path, "rb") as disk:
+        disk.seek(DATA_START * BLOCK)
+        return disk.read(BLOCK)
+found = [p for p in sys.argv[2:] if b"manifesto\0" in directory(p)]
+assert len(found) == 1, f"the persistent disk is not one image: {found}"
+with open(found[0], "r+b") as disk:
     disk.write(bytes(BLOCK))
-    disk.seek(DATA_START * BLOCK + 63 * SLOT)
+    disk.seek(DATA_START * BLOCK + int(sys.argv[1]) * SLOT)
     disk.write(struct.pack("<40sQQQ", b"bogus", 1 << 40, 1, 1))
     at = (DATA_START + 1) * BLOCK + 20
     disk.seek(at)
@@ -392,9 +401,9 @@ PY
 # named by `fsck` removed and the repair done. The later `fsck` is checked clean with every session.
 check_damage() {
   local label="$1" log="$2" line
-  for line in "fsck: slot 63 is damaged: \`fsck-drop 63\` removes its entry" \
+  for line in "fsck: slot $DAMAGED_SLOT is damaged: \`fsck-drop $DAMAGED_SLOT\` removes its entry" \
     "does not judge slot 1 damaged" "fsck: repair refused, nothing written" \
-    "fsck-drop: slot 63 removed: bogus" "fsck: repaired, 1 block(s) returned to free"; do
+    "fsck-drop: slot $DAMAGED_SLOT removed: bogus" "fsck: repaired, 1 block(s) returned to free"; do
     grep -qF "$line" <<<"$log" || { echo "  FAIL [$label/second] damaged entry: no '$line'"; return 1; }
   done
   echo "  [pass] $label: the damaged entry was removed by slot and the block map repaired"
@@ -465,8 +474,8 @@ mmio_leg() {
   local r1; r1="$(grep -a 'completions:' "$log" | tail -1)"
 
   echo "--> session 2: a SECOND boot must still hold what the operator typed"
-  damage_disk "$pimg" || { echo "  FAIL [$label] could not damage the disk"; fail=1; return 1; }
-  drive_session "$log" 180 "cat manifesto" "login ada" "wrong-guess" "login ada" "Sesame-42" "whoami" "cat .users" "ls" "cat manifesto" "cat backup" "grep work manifesto" "fsck" "fsck-drop 1" "fsck-repair" "fsck-drop 63" "fsck-repair" "fsck" "refresh" "persona" "+2" "lsblk" "halt"
+  damage_disk "$img" "$pimg" || { echo "  FAIL [$label] could not damage the disk"; fail=1; return 1; }
+  drive_session "$log" 180 "cat manifesto" "login ada" "wrong-guess" "login ada" "Sesame-42" "whoami" "cat .users" "ls" "cat manifesto" "cat backup" "grep work manifesto" "fsck" "fsck-drop 1" "fsck-repair" "fsck-drop $DAMAGED_SLOT" "fsck-repair" "fsck" "refresh" "persona" "+2" "lsblk" "halt"
   sed -n '/interactive console/,$p' "$log"
   check_session "$label" "$CONSOLE_RC" 0 "$(cat "$log")" second
   local s2=$?
@@ -549,8 +558,8 @@ x86_leg() {
 
   echo "--> session 2: a SECOND boot must still hold what the operator typed"
   cp "$vars" "$work/vars.fd"
-  damage_disk "$persist" || { echo "  FAIL [$label] could not damage the disk"; fail=1; return 1; }
-  drive_session "$log" 180 "cat manifesto" "login ada" "wrong-guess" "login ada" "Sesame-42" "whoami" "cat .users" "ls" "cat manifesto" "cat backup" "grep work manifesto" "fsck" "fsck-drop 1" "fsck-repair" "fsck-drop 63" "fsck-repair" "fsck" "refresh" "persona" "+2" "lsblk" "halt"
+  damage_disk "$scratch" "$persist" || { echo "  FAIL [$label] could not damage the disk"; fail=1; return 1; }
+  drive_session "$log" 180 "cat manifesto" "login ada" "wrong-guess" "login ada" "Sesame-42" "whoami" "cat .users" "ls" "cat manifesto" "cat backup" "grep work manifesto" "fsck" "fsck-drop 1" "fsck-repair" "fsck-drop $DAMAGED_SLOT" "fsck-repair" "fsck" "refresh" "persona" "+2" "lsblk" "halt"
   sed -n '/interactive console/,$p' "$log"
   check_session "$label" "$CONSOLE_RC" 33 "$(cat "$log")" second
   local s2=$?
