@@ -50,6 +50,8 @@ connected and heard nothing, because a listener sent nothing to an unknown ackno
   left out, no rate bound, no eviction on acknowledgement) and failed.
 * Host: with four established peers a SYN and a valid acknowledgement are both dropped, and nothing
   is reset; a replayed acknowledgement takes no second slot; a clock-seeded secret gives no key.
+* `vm-e2e.sh`, `vm-e2e-riscv.sh` and `vm-e2e-x86.sh` hold all 12; `scripts/tcp-e2e.sh` passes on
+  aarch64, RISC-V, x86-64 virtio-net and x86-64 e1000.
 
 ## What this is not
 
