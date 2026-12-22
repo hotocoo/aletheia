@@ -567,6 +567,8 @@ pub fn ahci_selftest() -> Result<u32, (u32, &'static str)> {
         Ok(n) => n,
         Err((i, name)) => return Err((i as u32, name)),
     };
+    // Run reads timed on this machine, polled, before any wait is armed (ADR-297). Never gated.
+    ahci::log_read_times(&disks, &mut |l| kprintln!("{}", l));
     // Then completions wake the CPU, or, where the function has no MSI (VirtualBox's default
     // chipset), a polled fallback that is named, counted and printed, never silent (ADR-264).
     // SAFETY: this boot owns the function and no command is in flight.

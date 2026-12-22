@@ -138,7 +138,7 @@ REQUIRED=(
   # MSI, 32) OR the one that proves a named polled fallback (no MSI capability on the default
   # chipset, 26). Both are accepted here because only this rung can tell which VirtualBox does; the line
   # below pins that the choice was printed, so a fallback is never silent.
-  'ALL (26|32) AHCI INVARIANTS HOLD'
+  'ALL (27|34) AHCI INVARIANTS HOLD'
   '\[ahci\] completions: (interrupt-driven \(MSI vector 0x55\)|POLLED, fallback 1 \(.+\))'
   'e2e\] PASS'
 )

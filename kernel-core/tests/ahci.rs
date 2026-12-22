@@ -15,6 +15,8 @@ thread_local! {
     /// Interrupts the simulated HBA raised, times the platform wait halted the CPU, the HBA the
     /// wait lets answer while it sleeps, and which look at the clock a concurrent HBA answers after.
     static IRQS: Cell<u64> = const { Cell::new(0) };
+    /// Inside the wait's own readiness check.
+    static IN_WAIT: Cell<bool> = const { Cell::new(false) };
     static SLEEPS: Cell<u64> = const { Cell::new(0) };
     /// Times the driver called the platform wait, ready or not.
     static WAITS: Cell<u64> = const { Cell::new(0) };
@@ -58,6 +60,23 @@ struct Faults {
     /// driver's first is its start time), as silicon does: a command the driver stops waiting for
     /// finishes LATE, in the slot, table and data frame the next command would rewrite (ADR-266).
     late: bool,
+    /// CAP.SNCQ clear.
+    hba_no_ncq: bool,
+    /// IDENTIFY word 76 bit 8 clear.
+    disk_no_ncq: bool,
+    /// HBA command slots and disk queue depth; 0 means 32.
+    slots: u32,
+    queue: u16,
+    /// Queued commands finish highest tag first.
+    reverse: bool,
+    /// The completion of this tag never arrives.
+    lose: Option<u8>,
+    /// The disk fails this tag with an NCQ error: it aborts everything until a COMRESET.
+    fail: Option<u8>,
+    /// A Set Device Bits FIS also names a tag nobody issued.
+    phantom: bool,
+    /// The queued commands finish just as the driver reads PxSACT, after its PxIS read.
+    on_sact_read: bool,
 }
 
 struct Disk {
@@ -73,6 +92,13 @@ struct St {
     f: Faults,
     /// Ports whose command the HBA accepted but a deferred HBA has not run yet.
     pending: Vec<usize>,
+    /// Queued commands the disk holds: (port, tag).
+    queued: Vec<(usize, u8)>,
+    /// Ports whose disk saw an NCQ error and awaits a COMRESET.
+    aborted: Vec<usize>,
+    comresets: usize,
+    /// Commands issued: (queued, PxCI bits).
+    issues: Vec<(bool, u32)>,
 }
 
 struct Sim(RefCell<St>);
@@ -81,6 +107,8 @@ fn ident(d: &Disk, f: Faults) -> [u8; 512] {
     let mut id = [0u8; 512];
     let mut put = |w: usize, v: u16| id[2 * w..2 * w + 2].copy_from_slice(&v.to_le_bytes());
     put(83, if f.no_lba48 { 0 } else { 1 << 10 });
+    put(75, if f.queue == 0 { 31 } else { f.queue - 1 });
+    put(76, if f.disk_no_ncq { 0 } else { 1 << 8 });
     let n = (d.bytes.len() / d.sector) as u64;
     for i in 0..4 {
         put(100 + i, (n >> (16 * i)) as u16);
@@ -105,6 +133,9 @@ impl Sim {
         boot[511] = 0xAA;
         let mut r = HashMap::new();
         r.insert(HBA_PI, 0b101); // ports 0 and 2 implemented
+        let slots = if f.slots == 0 { 32 } else { f.slots };
+        let sncq = if f.hba_no_ncq { 0 } else { 1 << 30 };
+        r.insert(HBA_CAP, sncq | (slots - 1) << 8);
         for p in [0usize, 2] {
             let b = PORT_BASE + p * PORT_STRIDE;
             r.insert(b + PX_SSTS, 0x123);
@@ -128,6 +159,10 @@ impl Sim {
             ],
             f,
             pending: vec![],
+            queued: vec![],
+            aborted: vec![],
+            comresets: 0,
+            issues: vec![],
         }))
     }
 
@@ -136,6 +171,98 @@ impl Sim {
         let mut s = self.0.borrow_mut();
         for port in std::mem::take(&mut s.pending) {
             Sim::run(&mut s, port);
+        }
+        // One queued completion per sleep.
+        Sim::run_queued(&mut s);
+    }
+
+    /// Finish one queued command the disk holds, if it can.
+    fn run_queued(s: &mut St) -> bool {
+        let f = s.f;
+        let ready = |s: &St, &(p, t): &(usize, u8)| !s.aborted.contains(&p) && f.lose != Some(t);
+        let mut can = s.queued.iter().filter(|q| ready(s, q)).copied();
+        let next = if f.reverse {
+            can.next_back()
+        } else {
+            can.next()
+        };
+        let Some((port, tag)) = next else {
+            return false;
+        };
+        let b = PORT_BASE + port * PORT_STRIDE;
+        let addr =
+            |s: &St, lo: usize| s.r[&(b + lo)] as usize | (s.r[&(b + lo + 4)] as usize) << 32;
+        let (clb, fb) = (addr(s, PX_CLB), addr(s, PX_FB));
+        let fail = f.fail == Some(tag);
+        if !fail {
+            let disk = &s.disks[port / 2];
+            // SAFETY: the driver's own command list, table and frames.
+            unsafe {
+                let h = (clb as *const u32).add(tag as usize * 8);
+                let dw0 = h.read_volatile();
+                let ctba =
+                    h.add(2).read_volatile() as usize | (h.add(3).read_volatile() as usize) << 32;
+                assert_eq!(ctba % 128, 0, "command table alignment");
+                assert_eq!(dw0 & 0x1F, 5);
+                assert_eq!(dw0 & (1 << 6), 0, "a queued read has W clear");
+                let fis = ctba as *const u8;
+                let at = |i: usize| fis.add(i).read_volatile() as u64;
+                assert_eq!((at(0), at(1), at(2)), (0x27, 0x80, 0x60));
+                assert_eq!(at(12), (tag as u64) << 3, "the tag must be the slot");
+                let lba = (0..3).fold(0, |a, i| {
+                    a | at(4 + i) << (8 * i) | at(8 + i) << (8 * (i + 3))
+                });
+                let mut off = lba as usize * disk.sector;
+                let len = (at(3) | at(11) << 8) as usize * disk.sector;
+                let end = off + len;
+                for i in 0..(dw0 >> 16) as usize {
+                    let prd = ctba + 0x80 + i * 16;
+                    let dba = (prd as *const u64).read_volatile() as usize;
+                    let n = ((prd + 12) as *const u32).read_volatile() as usize + 1;
+                    std::ptr::copy_nonoverlapping(disk.bytes[off..].as_ptr(), dba as *mut u8, n);
+                    off += n;
+                }
+                assert_eq!(off, end, "PRDs must cover the sector count");
+            }
+        }
+        let mut is = s.r.get(&(b + PX_IS)).copied().unwrap_or(0) | 1 << 3;
+        let mut done = 0u32;
+        if fail {
+            is |= 1 << 30;
+            s.r.insert(b + PX_TFD, 0x41);
+            s.aborted.push(port);
+        } else {
+            done = 1 << tag;
+            s.queued.retain(|&q| q != (port, tag));
+            *s.r.get_mut(&(b + PX_SACT)).unwrap() &= !done;
+            s.r.insert(b + PX_TFD, 0x50);
+        }
+        let claimed = done | if f.phantom { 1 << 31 } else { 0 };
+        // SAFETY: the Set Device Bits FIS inside the driver's received-FIS area.
+        unsafe {
+            ((fb + 0x58) as *mut u32).write_volatile(0xA1);
+            ((fb + 0x5C) as *mut u32).write_volatile(claimed);
+        }
+        s.r.insert(b + PX_IS, is);
+        Sim::raise(s, port, is);
+        true
+    }
+
+    /// The HBA's IS bit and interrupt follow only what PxIE asks for, and only on the IS bit's
+    /// 0 -> 1 edge: a message-signalled HBA says nothing while IS is still set.
+    fn raise(s: &mut St, port: usize, is: u32) {
+        let ie =
+            s.r.get(&(PORT_BASE + port * PORT_STRIDE + PX_IE))
+                .copied()
+                .unwrap_or(0);
+        if is & ie != 0 {
+            let hba_is = s.r.get(&HBA_IS).copied().unwrap_or(0);
+            if hba_is & (1 << port) == 0 {
+                s.r.insert(HBA_IS, hba_is | 1 << port);
+                if s.r.get(&HBA_GHC).copied().unwrap_or(0) & 2 != 0 && !s.f.no_irq {
+                    IRQS.with(|i| i.set(i.get() + 1));
+                }
+            }
         }
     }
 
@@ -209,7 +336,8 @@ impl Sim {
         // the HBA's IS bit and the interrupt follow only when PxIE asks, and only on the IS bit's
         // 0 -> 1 edge: a message-signalled HBA says nothing while IS is still set.
         let mut is = s.r.get(&(b + PX_IS)).copied().unwrap_or(0);
-        if s.f.task_file_error && port == 2 {
+        let error = (s.f.task_file_error && port == 2) || s.aborted.contains(&port);
+        if error {
             is |= 1 << 30;
             s.r.insert(b + PX_TFD, 0x51);
         } else {
@@ -219,24 +347,21 @@ impl Sim {
         s.r.insert(b + PX_IS, is);
         // A task-file error stops the port with the slot still set (AHCI 1.3.1 §5.3.16.5): only
         // clearing PxCMD.ST releases it. A good completion releases it.
-        if !(s.f.task_file_error && port == 2) {
+        if !error {
             s.r.insert(b + PX_CI, 0);
         }
-        let ie = s.r.get(&(b + PX_IE)).copied().unwrap_or(0);
-        if is & ie != 0 {
-            let hba_is = s.r.get(&HBA_IS).copied().unwrap_or(0);
-            if hba_is & (1 << port) == 0 {
-                s.r.insert(HBA_IS, hba_is | 1 << port);
-                if s.r.get(&HBA_GHC).copied().unwrap_or(0) & 2 != 0 && !s.f.no_irq {
-                    IRQS.with(|i| i.set(i.get() + 1));
-                }
-            }
-        }
+        Sim::raise(s, port, is);
     }
 }
 
 impl Regs for Sim {
     fn r32(&self, off: usize) -> u32 {
+        if off >= PORT_BASE && (off - PORT_BASE) % PORT_STRIDE == PX_SACT {
+            let mut s = self.0.borrow_mut();
+            if s.f.on_sact_read && !IN_WAIT.with(Cell::get) && !s.queued.is_empty() {
+                while Sim::run_queued(&mut s) {}
+            }
+        }
         let s = self.0.borrow();
         let v = *s.r.get(&off).unwrap_or(&0);
         if s.f.stays_busy && off >= PORT_BASE && (off - PORT_BASE) % PORT_STRIDE == PX_TFD {
@@ -265,6 +390,7 @@ impl Regs for Sim {
                     // Clearing ST clears PxCI and ends what the slot held (AHCI 1.3.1 §3.3.14).
                     if v & 1 == 0 {
                         s.r.insert(off - PX_CMD + PX_CI, 0);
+                        s.r.insert(off - PX_CMD + PX_SACT, 0);
                         s.pending.retain(|&p| p != port);
                     }
                     // Engines report running exactly when enabled.
@@ -278,14 +404,57 @@ impl Regs for Sim {
                     s.r.insert(off, c);
                     return;
                 }
-                PX_CI if v & 1 != 0 => {
+                PX_SACT => {
+                    *s.r.entry(off).or_insert(0) |= v; // write-1-to-set
+                    return;
+                }
+                PX_SCTL => {
+                    if s.r.get(&off).copied().unwrap_or(0) & 0xF == 1 && v & 0xF == 0 {
+                        s.aborted.retain(|&p| p != port);
+                        s.queued.retain(|&(p, _)| p != port);
+                        s.comresets += 1;
+                        s.r.insert(off - PX_SCTL + PX_TFD, 0x50);
+                    }
+                }
+                PX_CI if v != 0 => {
+                    let b = off - PX_CI;
+                    let clb = s.r[&(b + PX_CLB)] as usize | (s.r[&(b + PX_CLBU)] as usize) << 32;
+                    // SAFETY: the driver's command list; the header names its table.
+                    let queued = unsafe {
+                        let h = (clb as *const u32).add(v.trailing_zeros() as usize * 8);
+                        let t = h.add(2).read_volatile() as usize
+                            | (h.add(3).read_volatile() as usize) << 32;
+                        ((t + 2) as *const u8).read_volatile() == 0x60
+                    };
+                    s.issues.push((queued, v));
+                    let sact = s.r.get(&(b + PX_SACT)).copied().unwrap_or(0);
+                    let deferred = s.f.deferred && s.r.get(&(b + PX_IE)).copied().unwrap_or(0) != 0;
+                    if queued {
+                        assert!(!s.pending.contains(&port), "queued beside non-queued");
+                        assert_eq!(s.r.get(&off).copied().unwrap_or(0), 0, "slot held");
+                        assert_eq!(sact & v, v, "PxSACT is set before PxCI");
+                        // The disk accepts at once, which clears PxCI.
+                        for tag in 0..32u8 {
+                            if v & (1 << tag) != 0 {
+                                s.queued.push((port, tag));
+                            }
+                        }
+                        if !deferred && !s.f.on_sact_read {
+                            while Sim::run_queued(&mut s) {}
+                        }
+                        return;
+                    }
+                    assert_eq!(v, 1);
+                    assert_eq!(sact, 0, "non-queued beside queued");
+                    assert!(
+                        !s.queued.iter().any(|q| q.0 == port),
+                        "non-queued beside queued"
+                    );
                     s.r.insert(off, 1);
                     if s.f.late {
                         CLOCK_ANSWERS_AFTER.with(|c| c.set(2));
                         s.pending.push(port);
-                    } else if s.f.deferred
-                        && s.r.get(&(off - PX_CI + PX_IE)).copied().unwrap_or(0) != 0
-                    {
+                    } else if deferred {
                         s.pending.push(port);
                     } else {
                         Sim::run(&mut s, port);
@@ -336,7 +505,7 @@ fn the_suite_holds_and_never_writes_the_boot_disk() {
             assert!(ok, "{i}: {name}")
         })
         .unwrap();
-        assert_eq!(n, 25, "invariant count changed - update the VM gates");
+        assert_eq!(n, 26, "invariant count changed - update the VM gates");
         drop(d);
         let st = sim.0.borrow();
         assert_eq!(st.disks[0].writes, 0, "the boot disk must never be written");
@@ -432,7 +601,10 @@ fn errors_and_short_transfers_are_errors_never_data() {
 /// while it does.
 fn platform_wait(ready: &dyn Fn() -> bool) {
     WAITS.with(|c| c.set(c.get() + 1));
-    if !ready() {
+    IN_WAIT.with(|c| c.set(true));
+    let answered = ready();
+    IN_WAIT.with(|c| c.set(false));
+    if !answered {
         SLEEPS.with(|c| c.set(c.get() + 1));
         // SAFETY: DEVICE points at the Sim the running test owns.
         DEVICE.with(|d| unsafe { (*d.get()).deliver() });
@@ -491,7 +663,7 @@ fn the_interrupt_group_holds_over_every_disk_and_acknowledges_in_order() {
             names.push((i, name.to_string()));
         })
         .expect("interrupt group");
-        assert_eq!(n, 7, "interrupt group count changed - update the VM gates");
+        assert_eq!(n, 8, "interrupt group count changed - update the VM gates");
         assert_eq!(names[0].0, 101);
         for disk in &d {
             assert_eq!(disk.interrupt_status(), (0, 0), "acknowledged");
@@ -712,4 +884,174 @@ fn a_task_file_error_wedges_the_port_until_its_reset() {
     assert_eq!(scratch.issued(), issued);
     scratch.reset().expect("reset");
     assert!(scratch.read_block(3, &mut b).is_ok());
+}
+
+// --- Several queued commands in flight (ADR-297) --------------------------------------------
+
+const RUN: usize = 20;
+
+/// A scratch disk holding [`RUN`] blocks that all differ, and their bytes.
+fn filled(sim: &Sim) -> (AhciDisk<HostHal, &Sim>, Vec<u8>) {
+    let mut d = disks(sim).pop().unwrap();
+    let want: Vec<u8> = (0..RUN * BLOCK_SIZE)
+        .map(|k| (k % BLOCK_SIZE) as u8 ^ (k / BLOCK_SIZE) as u8 ^ 0x5a)
+        .collect();
+    for (i, b) in want.chunks(BLOCK_SIZE).enumerate() {
+        d.write_block(3 + i, b).unwrap();
+    }
+    sim.0.borrow_mut().issues.clear();
+    (d, want)
+}
+
+fn run_of(d: &AhciDisk<HostHal, &Sim>) -> (Result<(), StorageError>, Vec<u8>) {
+    let mut out = vec![0xEE; RUN * BLOCK_SIZE];
+    (d.read_run(3, &mut out), out)
+}
+
+#[test]
+fn a_run_is_queued_behind_one_issue_and_completes_in_any_order() {
+    for sector in [512, 4096] {
+        for reverse in [false, true] {
+            let f = Faults {
+                reverse,
+                ..Default::default()
+            };
+            let sim = Sim::new(f, sector);
+            let (d, want) = filled(&sim);
+            assert_eq!(d.queue_depth(), AHCI_IN_FLIGHT);
+            let (r, out) = run_of(&d);
+            assert_eq!((r, out), (Ok(()), want));
+            // 8 + 8 + 4 blocks: three commands behind one PxCI write.
+            assert_eq!(sim.0.borrow().issues, [(true, 0b111)]);
+            // The next non-queued command finds nothing outstanding (the sim asserts it).
+            let mut b = [0u8; BLOCK_SIZE];
+            d.read_block(3, &mut b).unwrap();
+        }
+    }
+}
+
+#[test]
+fn ncq_is_used_only_when_both_say_so_and_within_both_depths() {
+    let none = Faults::default();
+    for (f, depth) in [
+        (
+            Faults {
+                hba_no_ncq: true,
+                ..none
+            },
+            0,
+        ),
+        (
+            Faults {
+                disk_no_ncq: true,
+                ..none
+            },
+            0,
+        ),
+        (Faults { slots: 1, ..none }, 1),
+        (Faults { queue: 2, ..none }, 2),
+    ] {
+        let sim = Sim::new(f, 512);
+        let (d, want) = filled(&sim);
+        assert_eq!(d.queue_depth(), depth);
+        assert_eq!(run_of(&d), (Ok(()), want));
+        let issues = sim.0.borrow().issues.clone();
+        if depth == 0 {
+            assert_eq!(issues, vec![(false, 1); RUN], "one command per block");
+        } else {
+            let most = (1u32 << depth) - 1;
+            assert!(issues.iter().all(|&(q, v)| q && v <= most), "{issues:?}");
+        }
+    }
+}
+
+/// After a failed run: nothing handed back; `wedged` ports take nothing until their reset,
+/// which is a COMRESET, and then the same run returns its own bytes.
+fn fails_then_recovers(f: Faults, wedged: bool) {
+    let sim = Sim::new(Faults::default(), 512);
+    let (d, want) = filled(&sim);
+    sim.0.borrow_mut().f = f;
+    let (r, out) = run_of(&d);
+    assert_eq!(r, Err(StorageError::Device));
+    assert!(out.iter().all(|&b| b == 0xEE), "nothing handed back");
+    assert_eq!(d.is_wedged(), wedged);
+    sim.0.borrow_mut().f = Faults::default();
+    if wedged {
+        let issued = d.issued();
+        assert_eq!(run_of(&d).0, Err(StorageError::Device));
+        let mut b = [0u8; BLOCK_SIZE];
+        assert_eq!(d.read_block(3, &mut b), Err(StorageError::Device));
+        assert_eq!(d.issued(), issued, "a wedged port issues nothing");
+        assert_eq!(sim.0.borrow().issues.len(), 1);
+        d.reset().expect("reset");
+    }
+    assert_eq!(sim.0.borrow().comresets, 1);
+    assert_eq!(run_of(&d), (Ok(()), want));
+}
+
+#[test]
+fn a_lost_completion_wedges_the_port_until_its_comreset() {
+    let f = Faults {
+        lose: Some(1),
+        ..Default::default()
+    };
+    fails_then_recovers(f, true);
+}
+
+#[test]
+fn an_error_in_the_middle_of_a_batch_fails_all_of_it_and_resets_the_port() {
+    let f = Faults {
+        fail: Some(1),
+        ..Default::default()
+    };
+    fails_then_recovers(f, false);
+}
+
+#[test]
+fn a_tag_never_issued_wedges_the_port() {
+    let f = Faults {
+        phantom: true,
+        ..Default::default()
+    };
+    fails_then_recovers(f, true);
+}
+
+#[test]
+fn a_queued_run_sleeps_through_its_completions_and_leaves_nothing_pending() {
+    for on_sact_read in [false, true] {
+        let sim = Sim::new(Faults::default(), 512);
+        let (mut d, want) = filled(&sim);
+        DEVICE.with(|c| c.set(&sim));
+        d.enable_interrupts();
+        d.set_completion_wait(Some(platform_wait)).unwrap();
+        sim.0.borrow_mut().f = Faults {
+            deferred: !on_sact_read,
+            on_sact_read,
+            ..Default::default()
+        };
+        let (slept, polled) = d.completion_counts();
+        assert_eq!(run_of(&d), (Ok(()), want));
+        assert_eq!(d.completion_counts(), (slept + 3, polled));
+        assert_eq!(d.interrupt_status(), (0, 0), "sact={on_sact_read}");
+    }
+}
+
+#[test]
+fn a_run_outside_the_disk_or_of_a_part_block_issues_nothing() {
+    let sim = Sim::new(Faults::default(), 512);
+    let (d, _) = filled(&sim);
+    let mut two = [0u8; 2 * BLOCK_SIZE];
+    assert_eq!(
+        d.read_run(d.num_blocks() - 1, &mut two),
+        Err(StorageError::OutOfRange)
+    );
+    assert_eq!(
+        d.read_run(usize::MAX, &mut two),
+        Err(StorageError::OutOfRange)
+    );
+    assert_eq!(
+        d.read_run(0, &mut two[1..]),
+        Err(StorageError::BadBlockSize)
+    );
+    assert!(sim.0.borrow().issues.is_empty());
 }

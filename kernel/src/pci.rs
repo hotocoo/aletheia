@@ -451,6 +451,8 @@ pub fn ahci_selftest() -> Result<u32, (u32, &'static str)> {
         Ok(n) => n,
         Err((i, name)) => return Err((i as u32, name)),
     };
+    // Run reads timed on this machine, polled, before any wait is armed (ADR-297). Never gated.
+    ahci::log_read_times(&disks, &mut |l| kprintln!("{}", l));
     // Then completions wake the CPU, or a polled fallback that is named, counted and printed,
     // never silent (ADR-264).
     let armed = crate::devirq::claim_ahci(disc.v2m_base).and_then(|msg| {

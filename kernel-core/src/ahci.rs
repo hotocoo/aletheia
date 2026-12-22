@@ -1,5 +1,7 @@
 //! AHCI (SATA) driver (REQ-DRV-011, ADR-225): the disk controller class almost every PC and every
 //! mainstream hypervisor ships. One command slot per port, one PRD entry, polled, DMA-gated.
+//! A run of blocks goes as several READ FPDMA QUEUED commands in flight where the HBA and the
+//! disk both have NCQ (ADR-297).
 //!
 //! Register offsets and structures are from the Serial ATA AHCI 1.3.1 specification (section
 //! named per constant) and were checked against QEMU's `hw/ide/ahci-internal.h`; ATA commands
@@ -41,6 +43,8 @@ pub const PX_TFD: usize = 0x20;
 pub const PX_SIG: usize = 0x24;
 pub const PX_SSTS: usize = 0x28;
 pub const PX_SERR: usize = 0x30;
+pub const PX_SCTL: usize = 0x2C;
+pub const PX_SACT: usize = 0x34;
 pub const PX_CI: usize = 0x38;
 const CMD_ST: u32 = 1 << 0;
 const CMD_FRE: u32 = 1 << 4;
@@ -52,11 +56,18 @@ const TFD_BSY: u32 = 1 << 7;
 const IS_TFES: u32 = 1 << 30;
 /// PxIS/PxIE bit 0 (§3.3.5): a D2H Register FIS arrived, how a non-NCQ command completes.
 const IS_DHRS: u32 = 1 << 0;
+/// PxIS/PxIE bit 3 (§3.3.5): a Set Device Bits FIS arrived, how a queued command completes.
+const IS_SDBS: u32 = 1 << 3;
 /// The fatal port conditions (§3.3.5): host bus fatal, host bus data, interface fatal, task file
 /// error. They end a command, so they interrupt too and are never swallowed.
 const IS_FATAL: u32 = IS_TFES | (1 << 29) | (1 << 28) | (1 << 27);
 /// What this driver asks a port to interrupt for: a command's completion or a fatal condition.
 const IE_COMPLETION: u32 = IS_DHRS | IS_FATAL;
+/// CAP.SNCQ (§3.1.1): the HBA takes native queued commands.
+const CAP_SNCQ: u32 = 1 << 30;
+/// The received Set Device Bits FIS inside the received-FIS area (§4.2.1), and its type byte.
+const RFIS_SDB: usize = 0x58;
+const FIS_SDB: u8 = 0xA1;
 const SSTS_DET_PRESENT: u32 = 3; // device present, phy communication established
 /// PxSIG of an ATA disk (§3.3.9; QEMU `SATA_SIGNATURE_DISK`).
 pub const SIG_ATA: u32 = 0x0000_0101;
@@ -67,6 +78,23 @@ const ATA_IDENTIFY: u8 = 0xEC;
 const ATA_READ_DMA_EXT: u8 = 0x25;
 const ATA_WRITE_DMA_EXT: u8 = 0x35;
 const ATA_FLUSH_EXT: u8 = 0xEA;
+const ATA_READ_FPDMA_QUEUED: u8 = 0x60;
+
+/// Most queued commands behind one PxCI write (ADR-297); CAP.NCS and IDENTIFY word 75 may
+/// allow fewer.
+pub const AHCI_IN_FLIGHT: usize = 4;
+/// Most blocks one queued command carries: one PRD entry and one data frame each.
+pub const AHCI_RUN_BLOCKS: usize = 8;
+const RUN_FRAMES: usize = AHCI_IN_FLIGHT * AHCI_RUN_BLOCKS;
+/// Command table of slot `n` is `n * TABLE_STRIDE` into the table frame: 0x80 bytes of FIS and
+/// reserved area, then the PRD entries, on the 128-byte boundary §4.2.3 asks.
+const TABLE_STRIDE: usize = 0x200;
+const PRD_OFF: usize = 0x80;
+const PRD_BYTES: usize = 16;
+const _: () = assert!(PRD_OFF + AHCI_RUN_BLOCKS * PRD_BYTES <= TABLE_STRIDE);
+const _: () = assert!(AHCI_IN_FLIGHT * TABLE_STRIDE <= crate::dma::PAGE);
+/// How long PxSCTL.DET = 1 is held for a COMRESET (§10.4.2 asks at least 1 ms).
+const COMRESET_HOLD_NS: u64 = 1_000_000;
 
 /// The serial number that marks a disk this driver may write. Nothing else is ever written.
 pub const SCRATCH_SERIAL: &[u8] = b"ALETHEIA-SCRATCH";
@@ -170,6 +198,13 @@ pub struct AhciDisk<H: VirtioHal, R: Regs> {
     wedged: Cell<bool>,
     /// How long one command may take, [`BUDGET_NS`] unless a proof tightens it.
     budget_ns: Cell<u64>,
+    /// Queued commands one run may have in flight; 0 where the HBA or the disk has no NCQ.
+    depth: usize,
+    /// The data frames of the queued slots, [`AHCI_RUN_BLOCKS`] per slot.
+    run: [usize; RUN_FRAMES],
+    /// A queued command failed or was left behind: the disk itself may still hold it, so the
+    /// next reset must be a COMRESET.
+    queued_fault: Cell<bool>,
     _hal: PhantomData<H>,
 }
 
@@ -256,6 +291,9 @@ impl<H: VirtioHal, R: Regs> AhciDisk<H, R> {
             stale_look: Cell::new(false),
             wedged: Cell::new(false),
             budget_ns: Cell::new(BUDGET_NS),
+            depth: 0,
+            run: [0; RUN_FRAMES],
+            queued_fault: Cell::new(false),
             _hal: PhantomData,
         };
         d.command(ATA_IDENTIFY, 0, 0, 512, false)
@@ -289,6 +327,21 @@ impl<H: VirtioHal, R: Regs> AhciDisk<H, R> {
             .map_or(0, |e| e + 1);
         let start = s.iter().position(|&c| c != b' ').unwrap_or(end);
         d.scratch = &s[start..end] == SCRATCH_SERIAL;
+        // NCQ only when both ends say so: CAP.SNCQ, and IDENTIFY word 76 bit 8 (a word of all
+        // ones is no answer). Depth is bounded by the HBA's slots (CAP.NCS) and word 75.
+        let cap = d.regs.r32(HBA_CAP);
+        let w76 = word(76);
+        if cap & CAP_SNCQ != 0 && w76 != 0xFFFF && w76 & (1 << 8) != 0 {
+            let slots = ((cap >> 8) & 0x1F) as usize + 1;
+            let queue = (word(75) & 0x1F) as usize + 1;
+            d.depth = AHCI_IN_FLIGHT.min(slots).min(queue);
+            for f in d.run.iter_mut().take(d.depth * AHCI_RUN_BLOCKS) {
+                *f = H::alloc_frame().ok_or("ahci: frame allocator exhausted")?;
+                d.dma
+                    .register(*f, crate::dma::PAGE, "ahci.run-data")
+                    .map_err(|_| "ahci: a frame was refused as a DMA region")?;
+            }
+        }
         Ok(d)
     }
 
@@ -465,6 +518,20 @@ impl<H: VirtioHal, R: Regs> AhciDisk<H, R> {
         if !wait::<H>(|| self.regs.r32(pb + PX_CMD) & CMD_CR == 0) {
             return Err("ahci: the port's command engine did not stop");
         }
+        // A disk that failed or kept a queued command aborts or still runs it until it is reset
+        // (§6.2.2.2; COMRESET rather than reading the NCQ error log, which also covers silence).
+        if self.queued_fault.get() {
+            let sctl = self.regs.r32(pb + PX_SCTL) & !0xF;
+            self.regs.w32(pb + PX_SCTL, sctl | 1);
+            let held = H::now_ns();
+            while H::now_ns().wrapping_sub(held) < COMRESET_HOLD_NS {
+                core::hint::spin_loop();
+            }
+            self.regs.w32(pb + PX_SCTL, sctl);
+            if !wait::<H>(|| self.regs.r32(pb + PX_SSTS) & 0xF == SSTS_DET_PRESENT) {
+                return Err("ahci: the link did not come back after a COMRESET");
+            }
+        }
         self.regs.w32(pb + PX_SERR, u32::MAX);
         self.regs.w32(pb + PX_IS, u32::MAX);
         if self.irq_armed.get() {
@@ -476,6 +543,7 @@ impl<H: VirtioHal, R: Regs> AhciDisk<H, R> {
         self.regs
             .w32(pb + PX_CMD, self.regs.r32(pb + PX_CMD) | CMD_ST);
         self.wedged.set(false);
+        self.queued_fault.set(false);
         Ok(())
     }
 
@@ -502,7 +570,7 @@ impl<H: VirtioHal, R: Regs> AhciDisk<H, R> {
         let pb = self.port;
         self.regs.w32(pb + PX_IS, u32::MAX);
         self.regs.w32(HBA_IS, 1 << self.port_index());
-        self.regs.w32(pb + PX_IE, IE_COMPLETION);
+        self.regs.w32(pb + PX_IE, IE_COMPLETION | IS_SDBS);
         self.regs.w32(HBA_GHC, self.regs.r32(HBA_GHC) | GHC_IE);
         self.irq_armed.set(true);
     }
@@ -552,7 +620,17 @@ impl<H: VirtioHal, R: Regs> AhciDisk<H, R> {
     pub fn dma_gate_refuses_unregistered(&self) -> bool {
         !self.dma.visible(0x7fff_0000_0000, 64)
             && !self.dma.visible(self.data, crate::dma::PAGE * 2)
-            && self.dma.live_regions() == 3
+            && self.dma.live_regions() == self.regions()
+    }
+
+    /// DMA regions this disk registered: list, table, data, and the queued slots' frames.
+    fn regions(&self) -> usize {
+        3 + self.depth * AHCI_RUN_BLOCKS
+    }
+
+    /// Queued commands a run has in flight at most; 0 means one command per block.
+    pub fn queue_depth(&self) -> usize {
+        self.depth
     }
 
     /// Read the disk's first 512 bytes (sector 0, or the head of the first 4 KiB sector).
@@ -563,6 +641,193 @@ impl<H: VirtioHal, R: Regs> AhciDisk<H, R> {
             out.copy_from_slice(core::slice::from_raw_parts(self.data as *const u8, 512));
         }
         Ok(())
+    }
+
+    /// Write slot `tag`'s command: READ FPDMA QUEUED of `blocks` blocks from `lba` into the
+    /// slot's own frames (§5.5; ACS-2 §7.34: count in Features, tag in Count bits 7:3).
+    unsafe fn queue_read(&self, tag: usize, lba: u64, blocks: usize) -> Result<(), StorageError> {
+        let frames = &self.run[tag * AHCI_RUN_BLOCKS..][..blocks];
+        if frames.iter().any(|&f| !self.dma.visible(f, BLOCK_SIZE)) {
+            return Err(StorageError::Device);
+        }
+        let t = self.table + tag * TABLE_STRIDE;
+        core::ptr::write_bytes(t as *mut u8, 0, PRD_OFF + blocks * PRD_BYTES);
+        let fis = t as *mut u8;
+        let count = blocks as u64 * self.per_block();
+        write_volatile(fis, FIS_H2D);
+        write_volatile(fis.add(1), 0x80);
+        write_volatile(fis.add(2), ATA_READ_FPDMA_QUEUED);
+        write_volatile(fis.add(3), count as u8);
+        write_volatile(fis.add(11), (count >> 8) as u8);
+        for i in 0..3 {
+            write_volatile(fis.add(4 + i), (lba >> (8 * i)) as u8);
+            write_volatile(fis.add(8 + i), (lba >> (8 * (i + 3))) as u8);
+        }
+        write_volatile(fis.add(7), 0x40);
+        write_volatile(fis.add(12), (tag << 3) as u8);
+        for (i, &f) in frames.iter().enumerate() {
+            let prd = t + PRD_OFF + i * PRD_BYTES;
+            write_volatile(prd as *mut u64, f as u64);
+            write_volatile((prd + 12) as *mut u32, (BLOCK_SIZE - 1) as u32);
+        }
+        let h = (self.list as *mut u32).add(tag * 8);
+        write_volatile(h, 5 | (blocks as u32) << 16);
+        write_volatile(h.add(1), 0);
+        write_volatile(h.add(2), t as u32);
+        write_volatile(h.add(3), (t as u64 >> 32) as u32);
+        Ok(())
+    }
+
+    /// Issue the `n` queued commands written into slots `0..n` and wait for all of them. A
+    /// command is complete when PxSACT has dropped its bit and a Set Device Bits FIS arrived;
+    /// completions come in any order. PRDBC is not relied on for queued commands.
+    unsafe fn run_queued(&self, n: usize) -> Result<(), StorageError> {
+        let pb = self.port;
+        let issued = u32::MAX >> (32 - n);
+        let sdb = self.list + 0x400 + RFIS_SDB;
+        write_volatile(sdb as *mut u64, 0);
+        let waited = self.wait.is_some();
+        let stale = self.regs.r32(pb + PX_IS);
+        self.regs.w32(pb + PX_IS, stale);
+        if waited && stale & (IE_COMPLETION | IS_SDBS) != 0 {
+            self.regs.w32(HBA_IS, 1 << self.port_index());
+            return Err(StorageError::Device);
+        }
+        H::barrier();
+        // PxSACT before PxCI (§5.5.1).
+        self.regs.w32(pb + PX_SACT, issued);
+        self.regs.w32(pb + PX_CI, issued);
+        self.issued.set(self.issued.get() + n as u64);
+        let budget = self.budget_ns.get();
+        let started = H::now_ns();
+        let mut status = 0;
+        let mut entered = false;
+        // `Some(true)`: every command done. `Some(false)`: the disk claimed a tag never
+        // issued. `None`: the budget ran out.
+        let outcome = loop {
+            if let Some(wait) = self.wait {
+                entered = true;
+                wait(&|| {
+                    self.regs.r32(pb + PX_IS) & (IS_SDBS | IS_FATAL) != 0
+                        || self.regs.r32(pb + PX_SACT) & issued == 0
+                });
+            }
+            // Acknowledge BEFORE reading PxSACT, so a completion after the read raises a new
+            // interrupt (PxIS first, then the HBA's IS bit, §10.1.2).
+            let is = self.regs.r32(pb + PX_IS);
+            status |= is;
+            if waited && is != 0 {
+                self.regs.w32(pb + PX_IS, is);
+                self.regs.w32(HBA_IS, 1 << self.port_index());
+            }
+            let active = self.regs.r32(pb + PX_SACT);
+            H::barrier();
+            let seen = read_volatile(sdb as *const u8) == FIS_SDB;
+            let claimed = read_volatile((sdb + 4) as *const u32);
+            if (seen && claimed & !issued != 0) || active & !issued != 0 {
+                break Some(false);
+            }
+            if status & IS_FATAL != 0 || (active == 0 && seen) {
+                break Some(true);
+            }
+            if H::now_ns().wrapping_sub(started) > budget {
+                break None;
+            }
+            if !waited {
+                core::hint::spin_loop();
+            }
+        };
+        // A completion may have landed between the loop's acknowledgement and its PxSACT read:
+        // take it now, or PxIS and the HBA's IS bit stay set and no later command interrupts.
+        let last = self.regs.r32(pb + PX_IS);
+        status |= last;
+        if waited {
+            self.regs.w32(pb + PX_IS, last);
+            self.regs.w32(HBA_IS, 1 << self.port_index());
+        }
+        let counter = if entered { &self.slept } else { &self.polled };
+        counter.set(counter.get() + n as u64);
+        let error = status & IS_FATAL != 0 || self.regs.r32(pb + PX_TFD) & TFD_ERR != 0;
+        let held = self.regs.r32(pb + PX_CI) | self.regs.r32(pb + PX_SACT);
+        if outcome == Some(true) && !error && held & issued == 0 {
+            return Ok(());
+        }
+        // Every command of the batch is failed. Silence and a protocol violation leave the port
+        // wedged (ADR-266); a reported error is recovered from at once (§6.2.2.2).
+        self.wedged.set(true);
+        self.queued_fault.set(true);
+        if outcome == Some(true) && error {
+            let _ = self.reset(); // a refused reset leaves the port wedged
+        }
+        Err(StorageError::Device)
+    }
+
+    /// Read `out` from block `start` with `depth` queued commands in flight (ADR-297), or one
+    /// command per block where there is no NCQ. A batch's bytes reach `out` only once every
+    /// command of it has succeeded.
+    fn read_runs(&self, start: usize, out: &mut [u8], depth: usize) -> Result<(), StorageError> {
+        if !out.len().is_multiple_of(BLOCK_SIZE) {
+            return Err(StorageError::BadBlockSize);
+        }
+        if start
+            .checked_add(out.len() / BLOCK_SIZE)
+            .is_none_or(|end| end > self.num_blocks())
+        {
+            return Err(StorageError::OutOfRange);
+        }
+        if self.depth == 0 {
+            for (i, blk) in out.as_chunks_mut::<BLOCK_SIZE>().0.iter_mut().enumerate() {
+                self.read_block(start + i, blk)?;
+            }
+            return Ok(());
+        }
+        // Before any frame or table is written: a wedged port's may still be the HBA's.
+        if self.wedged.get() {
+            return Err(StorageError::Device);
+        }
+        let per = AHCI_RUN_BLOCKS;
+        let depth = depth.clamp(1, self.depth);
+        for (c, batch) in out.chunks_mut(depth * per * BLOCK_SIZE).enumerate() {
+            let first = start + c * depth * per;
+            let mut n = 0;
+            for (tag, run) in batch.chunks(per * BLOCK_SIZE).enumerate() {
+                let lba = (first + tag * per) as u64 * self.per_block();
+                // SAFETY: our frames and tables, and no command is outstanding.
+                unsafe { self.queue_read(tag, lba, run.len() / BLOCK_SIZE)? };
+                n += 1;
+            }
+            // SAFETY: slots `0..n` were just written.
+            unsafe { self.run_queued(n)? };
+            for (b, blk) in batch.as_chunks_mut::<BLOCK_SIZE>().0.iter_mut().enumerate() {
+                // SAFETY: our identity-mapped frame, and its command has completed.
+                blk.copy_from_slice(unsafe {
+                    core::slice::from_raw_parts(self.run[b] as *const u8, BLOCK_SIZE)
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Time `out.len() / BLOCK_SIZE` blocks from `start` one command per block, then queued with
+    /// one command in flight, then with the whole depth, in nanoseconds. Reported, never gated.
+    pub fn time_reads(&self, start: usize, out: &mut [u8]) -> Option<(u64, u64, u64)> {
+        if self.depth == 0 {
+            return None;
+        }
+        let t0 = H::now_ns();
+        for (i, blk) in out.as_chunks_mut::<BLOCK_SIZE>().0.iter_mut().enumerate() {
+            self.read_block(start + i, blk).ok()?;
+        }
+        let t1 = H::now_ns();
+        self.read_runs(start, out, 1).ok()?;
+        let t2 = H::now_ns();
+        self.read_runs(start, out, self.depth).ok()?;
+        let t3 = H::now_ns();
+        Some((
+            t1.wrapping_sub(t0),
+            t2.wrapping_sub(t1),
+            t3.wrapping_sub(t2),
+        ))
     }
 
     fn per_block(&self) -> u64 {
@@ -615,6 +880,9 @@ impl<H: VirtioHal, R: Regs> BlockDevice for AhciDisk<H, R> {
             ));
         }
         Ok(())
+    }
+    fn read_run(&self, start: usize, out: &mut [u8]) -> Result<(), StorageError> {
+        self.read_runs(start, out, self.depth)
     }
     fn write_block(&mut self, idx: usize, buf: &[u8]) -> Result<(), StorageError> {
         if !self.scratch {
@@ -708,7 +976,7 @@ pub fn device_suite<H: VirtioHal, R: Regs, F: FnMut(usize, bool, &str)>(
     ok &= d.read_block(1, &mut b).is_err() && d.issued() == before;
     ok &= d.reset().is_ok() && !d.is_wedged();
     ok &= d.read_block(1, &mut b).is_ok() && b == b1;
-    ok &= d.read_block(0, &mut b).is_ok() && b == b0 && d.dma.live_regions() == 3;
+    ok &= d.read_block(0, &mut b).is_ok() && b == b0 && d.dma.live_regions() == d.regions();
     check!(
         "ahci: a wedged port refuses the next command before PxCI, and an engine restart brings it back reading the right blocks",
         ok
@@ -754,12 +1022,54 @@ pub fn device_suite<H: VirtioHal, R: Regs, F: FnMut(usize, bool, &str)>(
         "ahci: journal commit + fresh recover reproduce state over the scratch disk",
         committed && replayed && rec.read(&*dev, h1) == Ok(a) && rec.read(&*dev, h2) == Ok(b)
     );
+    // ADR-297: blocks that all differ, so a slot, PRD entry or order mistake cannot pass.
+    let start = crate::storage::DATA_START + 12;
+    let pattern = |blk: usize, j: usize| (j as u8) ^ (blk as u8).wrapping_mul(7) ^ 0xC5;
+    let mut ok = true;
+    for i in 0..RUN_PROOF_BLOCKS {
+        let p: [u8; BLOCK_SIZE] = core::array::from_fn(|j| pattern(i, j));
+        ok &= dev.write_block(start + i, &p).is_ok();
+    }
+    let mut run = alloc::vec![0u8; RUN_PROOF_BLOCKS * BLOCK_SIZE];
+    for len in [1, AHCI_RUN_BLOCKS + 1, RUN_PROOF_BLOCKS] {
+        run.fill(0);
+        ok &= dev.read_run(start, &mut run[..len * BLOCK_SIZE]).is_ok();
+        ok &= run[..len * BLOCK_SIZE]
+            .iter()
+            .enumerate()
+            .all(|(k, &v)| v == pattern(k / BLOCK_SIZE, k % BLOCK_SIZE));
+    }
+    check!(
+        "ahci: a run of blocks reads back each block's own bytes (queued where HBA and disk have NCQ)",
+        ok
+    );
     let base = n;
     match crate::fs::selftest_on(&mut *dev, |i, p, name| log(base + i, p, name)) {
         Ok(c) => n += c,
         Err((i, name)) => return Err((base + i, name)),
     }
     Ok(n)
+}
+
+/// Blocks of the run invariants and of the boot's read timing.
+pub const RUN_PROOF_BLOCKS: usize = 48;
+
+/// Print one line of read timing per disk that queues (ADR-297). Reads only; never gated.
+pub fn log_read_times<H: VirtioHal, R: Regs>(disks: &[AhciDisk<H, R>], line: &mut dyn FnMut(&str)) {
+    let mut out = alloc::vec![0u8; RUN_PROOF_BLOCKS * BLOCK_SIZE];
+    for d in disks.iter().filter(|d| d.num_blocks() >= RUN_PROOF_BLOCKS) {
+        if let Some((one, single, many)) = d.time_reads(0, &mut out) {
+            line(&alloc::format!(
+                "[ahci] port {} read {} blocks: {} us one command per block, {} us queued 1 in flight, {} us queued {} in flight",
+                d.port_index(),
+                RUN_PROOF_BLOCKS,
+                one / 1000,
+                single / 1000,
+                many / 1000,
+                d.depth
+            ));
+        }
+    }
 }
 
 /// Reads of sector 0 per disk in the measured interrupt run: enough that a missing acknowledgement
@@ -880,6 +1190,26 @@ pub fn interrupt_suite<H: VirtioHal, R: Regs, F: FnMut(usize, bool, &str)>(
     check!(
         "ahci: a completion that races the wait is not lost (its interrupt wakes the sleep at once, not the bounding timer)",
         landed && judge_run(1, slept1 - slept0, polled1 - polled0, before, after).is_ok()
+    );
+    // ADR-297: several commands in flight share interrupts, so no exact count here.
+    let d = &disks[0];
+    let blocks = RUN_PROOF_BLOCKS.min(d.num_blocks());
+    let mut one = alloc::vec![0u8; blocks * BLOCK_SIZE];
+    let mut ran = alloc::vec![0u8; blocks * BLOCK_SIZE];
+    let mut same = true;
+    for (i, blk) in one.as_chunks_mut::<BLOCK_SIZE>().0.iter_mut().enumerate() {
+        same &= d.read_block(i, blk).is_ok();
+    }
+    let (_, polled0) = counts();
+    let before = probe();
+    same &= d.read_run(0, &mut ran).is_ok() && ran == one;
+    let after = probe();
+    check!(
+        "ahci: a run of blocks completes through the platform wait, none polled, acknowledged, same bytes as block by block",
+        same && counts().1 == polled0
+            && after.interrupts > before.interrupts
+            && after.bound_wakes == before.bound_wakes
+            && d.interrupt_status() == (0, 0)
     );
     let quiet_from = probe();
     let t0 = H::now_ns();
