@@ -431,6 +431,13 @@ mod tests {
         t.take(c);
         t.next_turn(100).unwrap().wake_ns = 300;
         assert!(t.next_turn(299).is_none());
+        // Weight and reclaim treat a sleeper like any job.
+        assert_eq!(t.set_weight(a, 2), Ok(DEFAULT_WEIGHT));
+        let mut r = Reclaimer::without_model();
+        let mut asleep: Jobs<u64> = Jobs::new();
+        asleep.add("z", 500, Admission::NONE).unwrap();
+        asleep.next_turn(0).unwrap().wake_ns = u64::MAX;
+        assert_eq!(asleep.reclaim(&mut r, meter(0), |s| *s).unwrap().1.len(), 1);
         assert_eq!(t.earliest_wake(299), Some(300));
         assert_eq!(t.earliest_wake(300), None);
         t.take(a);

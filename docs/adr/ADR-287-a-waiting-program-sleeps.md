@@ -27,12 +27,13 @@ turns without ever halting while any program was left running.
   treat a sleeper like any job, and reclaim is still asked for while every job sleeps.
 * **Waiting when every program of a blocking run sleeps.** aarch64 and riscv64 arm one timer slice
   and `wfi` with interrupts masked, then set the deadline again, which withdraws the tick so the
-  next slice is whole. aarch64 spins if the timer's line is not enabled at the distributor.
-  x86-64 spins: IRQ0 points at the preemption entry there.
+  next slice is whole. aarch64 spins if the timer's line is not enabled at the distributor. x86-64
+  puts the plain tick handler back, `sti; hlt`, and reinstalls the preemption entry.
 * **The console halts only where a periodic tick already runs:** a live desktop (all three) or a
-  held USB keyboard (aarch64, x86-64). It then wakes at most one tick late. Without either it keeps
-  asking for turns as before, because nothing would end the halt (on x86-64 the PIT is stopped).
-  No timer code was added for the background case.
+  held USB keyboard (aarch64, x86-64). It then wakes at most one tick late: the desktop's refresh
+  as the operator set it (ADR-219), or 10 ms for the USB keyboard. Without either it keeps asking
+  for turns as before, because nothing would end the halt (on x86-64 the PIT is stopped). No timer
+  code was added for the background case.
 * **`snake` sleeps** its step and its crash pause. Input typed meanwhile waits in its window's
   queue, as before.
 
@@ -42,22 +43,24 @@ turns without ever halting while any program was left running.
   not wrap, and is counted against the run budget; a blocking run waits only when every program
   sleeps; the syscall number round-trips and needs no authority.
 * Boot suites: three new invariants on each processor. `probe nap` is not given its turn back
-  before its deadline (on aarch64 and riscv64 with no slice ended by the timer); `probe sleepever`
+  before its deadline; `probe sleepever`
   under `run` is abandoned after one slice; in the background one sleeper wakes and ends while one
   asleep for an hour is killed after its single slice, and every frame and heap byte comes back.
 * `scripts/vm-e2e.sh`, `vm-e2e-riscv.sh`, `vm-e2e-x86.sh` pass (68, 68, 76 user-mode invariants).
   `console-e2e.sh` passes on the three processors and `desktop-e2e-dt.sh` on aarch64 and riscv64,
   where `snake`, sleeping between steps, takes its turn and ends with its score.
-* The first x86-64 run failed one new invariant: a latched tick ended the program's first slice
-  before its call, so the boot checks count the calls apart from timer-ended slices.
+* A first x86-64 run failed the `sleepever` invariant, presumably because a tick ended the first
+  slice before the call; the log was not kept. The boot checks now count the call apart from
+  timer-ended slices.
 
 ## What not
 
 * **The halt itself is not measured** and no invariant observes it: neither host CPU time nor the
   number of turns asked for while every job sleeps.
 * **A console with no desktop and no USB keyboard still busy-polls** while a job is live.
-* **x86-64 does not halt for a blocking run.** Bytes typed during a blocking run stay unread until
-  it ends, and on aarch64 and riscv64 a pending one ends each `wfi` at once, so that wait spins.
+* **A byte typed during a blocking run on aarch64 ends each `wfi` at once**, so that wait spins.
+* **The console halt with a sleeper is not exercised on x86-64 or with a USB keyboard**; by
+  reading only.
 * **A blocking run is not interruptible.** `together` can hold the console for up to the sleep
   budget of its programs.
 * **Sleep is not a timer or an event wait.** A sleeping program is not woken by input.

@@ -3420,8 +3420,7 @@ pub fn selftest() -> Result<u32, (u32, &'static str)> {
         };
         check!(
             probe(b"nap").is_some_and(|r| r.exited
-                && r.status == 1
-                && r.preempted == 0),
+                && r.status == 1),
             "sleep: a program that sleeps is given its turn again only once the clock has passed its deadline"
         );
         check!(

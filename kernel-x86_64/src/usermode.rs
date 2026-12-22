@@ -2236,20 +2236,13 @@ fn place_program(program: &kernel_core::elf::Placement, args: &[u8]) -> Option<S
     })
 }
 
-/// Let a timer tick latched while interrupts were off land on the plain handler. The caller has
-/// IF clear and installs the preemption entry afterwards.
-fn take_latched_tick() {
-    x86_64::instructions::interrupts::enable();
-    core::hint::spin_loop();
-    x86_64::instructions::interrupts::disable();
-}
-
-/// One step of waiting for a sleeping program (ADR-287). This processor does not halt here: IRQ0
-/// points at the preemption entry and nothing promises the counter is periodic, so it spins, and
-/// takes ticks on the plain handler so that none is left to end the next program's slice at once.
+/// Wait for the next interrupt for a sleeping program (ADR-287). Both callers of a blocking run keep
+/// the PIT periodic and IRQ0 unmasked, so a tick ends the halt; it lands on the plain handler, which
+/// leaves none latched to end the next program's slice at once. The caller has IF clear.
 fn wait_for_sleeper() {
     idt::restore_timer();
-    take_latched_tick();
+    x86_64::instructions::interrupts::enable_and_hlt();
+    x86_64::instructions::interrupts::disable();
     // SAFETY: `isr_timer_entry` is the raw preemption entry the boot suite proves; IF=0.
     unsafe { idt::install_preemption_timer(addr_of!(isr_timer_entry) as u64) };
 }
@@ -2619,7 +2612,9 @@ pub fn tick_jobs_live(
             // enters ring 3 and end it before one instruction ran - every turn, so a background
             // program would never move. Let it land on the plain handler first, then restart the
             // period so the slice gets a whole one.
-            take_latched_tick();
+            x86_64::instructions::interrupts::enable();
+            core::hint::spin_loop();
+            x86_64::instructions::interrupts::disable();
             crate::pit::init();
             // SAFETY: `isr_timer_entry` is the raw preemption entry the boot suite proves; IF=0.
             unsafe { idt::install_preemption_timer(addr_of!(isr_timer_entry) as u64) };
