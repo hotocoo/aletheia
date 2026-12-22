@@ -968,9 +968,21 @@ fn ncq_is_used_only_when_both_say_so_and_within_both_depths() {
 /// After a failed run: nothing handed back; `wedged` ports take nothing until their reset,
 /// which is a COMRESET, and then the same run returns its own bytes.
 fn fails_then_recovers(f: Faults, wedged: bool) {
+    fails_then_recovers_as(f, wedged, false);
+    fails_then_recovers_as(f, wedged, true);
+}
+
+fn fails_then_recovers_as(f: Faults, wedged: bool, armed: bool) {
     let sim = Sim::new(Faults::default(), 512);
-    let (d, want) = filled(&sim);
-    sim.0.borrow_mut().f = f;
+    let (mut d, want) = filled(&sim);
+    if armed {
+        d.enable_interrupts();
+        d.set_completion_wait(Some(platform_wait)).unwrap();
+    }
+    sim.0.borrow_mut().f = Faults {
+        deferred: armed,
+        ..f
+    };
     let (r, out) = run_of(&d);
     assert_eq!(r, Err(StorageError::Device));
     assert!(out.iter().all(|&b| b == 0xEE), "nothing handed back");
@@ -987,6 +999,10 @@ fn fails_then_recovers(f: Faults, wedged: bool) {
     }
     assert_eq!(sim.0.borrow().comresets, 1);
     assert_eq!(run_of(&d), (Ok(()), want));
+    // Polled completions leave PxIS set for the next command to clear; armed ones may not.
+    if armed {
+        assert_eq!(d.interrupt_status(), (0, 0));
+    }
 }
 
 #[test]
@@ -1018,7 +1034,7 @@ fn a_tag_never_issued_wedges_the_port() {
 
 #[test]
 fn a_queued_run_sleeps_through_its_completions_and_leaves_nothing_pending() {
-    for on_sact_read in [false, true] {
+    for (on_sact_read, reverse) in [(false, false), (false, true), (true, false), (true, true)] {
         let sim = Sim::new(Faults::default(), 512);
         let (mut d, want) = filled(&sim);
         DEVICE.with(|c| c.set(&sim));
@@ -1027,6 +1043,7 @@ fn a_queued_run_sleeps_through_its_completions_and_leaves_nothing_pending() {
         sim.0.borrow_mut().f = Faults {
             deferred: !on_sact_read,
             on_sact_read,
+            reverse,
             ..Default::default()
         };
         let (slept, polled) = d.completion_counts();

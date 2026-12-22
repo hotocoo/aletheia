@@ -68,5 +68,9 @@ host posts several commands and the disk completes them in any order.
   `PxSACT` cannot show a bit the host did not set.
 * The faults are proved against the hosted simulated controller only. QEMU does not lose, reorder
   or fail queued commands on request. No mutation was run on a booted image.
+* The two new boot invariants compare bytes and count interrupts, so they would also pass on the
+  one-command path; on a booted image only the timing line shows that the disks queued.
+* The simulated COMRESET posts no signature FIS, so a `PxIS` bit landing after `reset` cleared it
+  is not modelled, and no boot runs a COMRESET.
 * QEMU's model, not silicon; VirtualBox was not run here. The interrupt group and the timing
   issue queued reads to every attached disk, the boot disk included (reads only).

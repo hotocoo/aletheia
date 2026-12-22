@@ -134,9 +134,9 @@ REQUIRED=(
   # a second implementation of each, written by someone other than QEMU. (NVMe is absent here:
   # VirtualBox's NVMe controller ships only in the Oracle Extension Pack - VERR_PDM_DEVICE_NOT_FOUND.)
   'ALL 5 E1000 INVARIANTS HOLD'
-  # ADR-264/266: 25 polled invariants, then EITHER the 7 interrupt ones (VirtualBox's AHCI exposes
-  # MSI, 32) OR the one that proves a named polled fallback (no MSI capability on the default
-  # chipset, 26). Both are accepted here because only this rung can tell which VirtualBox does; the line
+  # ADR-264/266/297: 26 polled invariants, then EITHER the 8 interrupt ones (VirtualBox's AHCI
+  # exposes MSI, 34) OR the one that proves a named polled fallback (no MSI capability on the
+  # default chipset, 27). Both are accepted here because only this rung can tell which VirtualBox does; the line
   # below pins that the choice was printed, so a fallback is never silent.
   'ALL (27|34) AHCI INVARIANTS HOLD'
   '\[ahci\] completions: (interrupt-driven \(MSI vector 0x55\)|POLLED, fallback 1 \(.+\))'

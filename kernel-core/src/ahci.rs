@@ -65,6 +65,17 @@ const IS_FATAL: u32 = IS_TFES | (1 << 29) | (1 << 28) | (1 << 27);
 const IE_COMPLETION: u32 = IS_DHRS | IS_FATAL;
 /// CAP.SNCQ (§3.1.1): the HBA takes native queued commands.
 const CAP_SNCQ: u32 = 1 << 30;
+/// CAP.NCS (§3.1.1): command slots per port, zero-based.
+const CAP_NCS_SHIFT: u32 = 8;
+const CAP_NCS_MASK: u32 = 0x1F;
+/// IDENTIFY word 75 (ACS-2 §7.12): the disk's queue depth, zero-based; word 76 bit 8: NCQ.
+const ID_QUEUE_DEPTH_MASK: u16 = 0x1F;
+const ID_SATA_NCQ: u16 = 1 << 8;
+/// PxSCTL.DET (§3.3.11): the interface initialisation field, and its COMRESET value.
+const SCTL_DET_MASK: u32 = 0xF;
+const SCTL_DET_COMRESET: u32 = 1;
+/// Dwords of one command header in the command list (§4.2.2).
+const HEADER_DWORDS: usize = 8;
 /// The received Set Device Bits FIS inside the received-FIS area (§4.2.1), and its type byte.
 const RFIS_SDB: usize = 0x58;
 const FIS_SDB: u8 = 0xA1;
@@ -331,9 +342,9 @@ impl<H: VirtioHal, R: Regs> AhciDisk<H, R> {
         // ones is no answer). Depth is bounded by the HBA's slots (CAP.NCS) and word 75.
         let cap = d.regs.r32(HBA_CAP);
         let w76 = word(76);
-        if cap & CAP_SNCQ != 0 && w76 != 0xFFFF && w76 & (1 << 8) != 0 {
-            let slots = ((cap >> 8) & 0x1F) as usize + 1;
-            let queue = (word(75) & 0x1F) as usize + 1;
+        if cap & CAP_SNCQ != 0 && w76 != 0xFFFF && w76 & ID_SATA_NCQ != 0 {
+            let slots = ((cap >> CAP_NCS_SHIFT) & CAP_NCS_MASK) as usize + 1;
+            let queue = (word(75) & ID_QUEUE_DEPTH_MASK) as usize + 1;
             d.depth = AHCI_IN_FLIGHT.min(slots).min(queue);
             for f in d.run.iter_mut().take(d.depth * AHCI_RUN_BLOCKS) {
                 *f = H::alloc_frame().ok_or("ahci: frame allocator exhausted")?;
@@ -521,8 +532,8 @@ impl<H: VirtioHal, R: Regs> AhciDisk<H, R> {
         // A disk that failed or kept a queued command aborts or still runs it until it is reset
         // (§6.2.2.2; COMRESET rather than reading the NCQ error log, which also covers silence).
         if self.queued_fault.get() {
-            let sctl = self.regs.r32(pb + PX_SCTL) & !0xF;
-            self.regs.w32(pb + PX_SCTL, sctl | 1);
+            let sctl = self.regs.r32(pb + PX_SCTL) & !SCTL_DET_MASK;
+            self.regs.w32(pb + PX_SCTL, sctl | SCTL_DET_COMRESET);
             let held = H::now_ns();
             while H::now_ns().wrapping_sub(held) < COMRESET_HOLD_NS {
                 core::hint::spin_loop();
@@ -670,7 +681,7 @@ impl<H: VirtioHal, R: Regs> AhciDisk<H, R> {
             write_volatile(prd as *mut u64, f as u64);
             write_volatile((prd + 12) as *mut u32, (BLOCK_SIZE - 1) as u32);
         }
-        let h = (self.list as *mut u32).add(tag * 8);
+        let h = (self.list as *mut u32).add(tag * HEADER_DWORDS);
         write_volatile(h, 5 | (blocks as u32) << 16);
         write_volatile(h.add(1), 0);
         write_volatile(h.add(2), t as u32);
