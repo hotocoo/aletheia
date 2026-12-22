@@ -100,8 +100,8 @@ impl ShellHost for Host {
     fn jobs_live(&self) -> bool {
         crate::usermode::jobs_live()
     }
-    /// The desktop's pump or the USB keyboard's tick (ADR-085, ADR-256) is what ends the halt (ADR-287), so it is late by one
-    /// tick at most. With neither the console keeps asking for turns.
+    /// The desktop's pump or the USB keyboard's tick (ADR-085, ADR-256) ends the halt (ADR-287), so
+    /// a wake is late by one tick at most. With neither, the console keeps asking for turns.
     fn jobs_resting(&self) -> bool {
         #[cfg(feature = "interactive")]
         return crate::usermode::jobs_asleep() && crate::conirq::ticking();

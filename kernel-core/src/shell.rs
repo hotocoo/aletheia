@@ -952,8 +952,9 @@ pub trait ShellHost {
     }
 
     /// Wait for `peers` peers, one after another, to open a TCP connection to `port` (ADR-289):
-    /// copy each request into `request`, answer it with `reply`, close, and show it to `each` (ADR-276). Defaulted to a named refusal for the same
-    /// reason as `tcp_fetch`. The target owns the device, the wait and the sequence numbers.
+    /// copy each request into `request`, answer it with `reply`, close, and show it to `each`
+    /// (ADR-276). Defaulted to a named refusal for the same reason as `tcp_fetch`. The target owns
+    /// the device, the wait and the sequence numbers.
     fn tcp_serve(
         &self,
         _port: u16,
