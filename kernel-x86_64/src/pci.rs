@@ -367,6 +367,10 @@ pub fn nvme_selftest() -> Result<u32, (u32, &'static str)> {
         Ok(n) => n,
         Err((i, name)) => return Err((i as u32, name)),
     };
+    // Run reads timed on this machine, polled, before any wait is armed (ADR-291). Never gated.
+    kernel_core::nvme::log_read_times(&dev, kernel_core::storage::DATA_START + 30, &mut |l| {
+        kprintln!("{}", l)
+    });
     // Then the same controller's completions wake the CPU, or a polled fallback that is named,
     // counted and printed, never silent (ADR-264). An armed vector that never fires still fails.
     let verdict = match fallback {

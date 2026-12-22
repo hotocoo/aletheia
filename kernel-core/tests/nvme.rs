@@ -80,6 +80,14 @@ struct Faults {
     /// clock (the driver's first is its start time), the way silicon does: a command the driver stops waiting for completes LATE, into
     /// the slot and the data frame the next command would use (ADR-266).
     late: bool,
+    /// Post the completions of one doorbell in reverse order.
+    reverse: bool,
+    /// Misbehave on the I/O command with this ordinal (the first is 1): an error status, no
+    /// completion, a second completion, or a command id nobody issued (ADR-291).
+    fail_nth: usize,
+    drop_nth: usize,
+    dup_nth: usize,
+    foreign_nth: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -93,6 +101,7 @@ struct Geometry {
     dstrd: u64,
     mqes: u64,
     scratch: bool,
+    mdts: u8,
 }
 
 impl Geometry {
@@ -107,6 +116,7 @@ impl Geometry {
             dstrd: 0,
             mqes: 63,
             scratch: true,
+            mdts: 7,
         }
     }
 }
@@ -140,6 +150,9 @@ struct State {
     violations: Vec<&'static str>,
     flushes: usize,
     io_commands: usize,
+    /// I/O submission doorbells rung, and the data pages each I/O command moved.
+    io_doorbells: usize,
+    pages: Vec<usize>,
     /// Commands the doorbell accepted that a deferred controller has not answered yet.
     pending: Vec<(usize, usize)>,
     /// The MSI-X vector the I/O CQ was created with.
@@ -176,6 +189,8 @@ impl Sim {
                 violations: vec![],
                 flushes: 0,
                 io_commands: 0,
+                io_doorbells: 0,
+                pages: vec![],
                 pending: vec![],
                 io_vector: None,
             }),
@@ -248,6 +263,7 @@ impl Sim {
                     id[4..24].copy_from_slice(sn);
                     id[516..520].copy_from_slice(&1u32.to_le_bytes());
                     id[525] = s.g.vwc as u8;
+                    id[77] = s.g.mdts;
                     unsafe { std::ptr::copy_nonoverlapping(id.as_ptr(), prp1 as *mut u8, 4096) };
                     ok(s);
                 }
@@ -289,16 +305,19 @@ impl Sim {
             return;
         }
         s.io_commands += 1;
-        if s.f.drop_io {
+        let nth = s.io_commands;
+        if s.f.drop_io || nth == s.f.drop_nth {
             return;
         }
-        let rcid = if s.f.cid_lie {
+        let rcid = if nth == s.f.foreign_nth {
+            cid.wrapping_add(100)
+        } else if s.f.cid_lie {
             cid.wrapping_add(1)
         } else {
             cid
         };
         let sqid = if s.f.sqid_lie { 7 } else { qid as u16 };
-        if let Some(st) = s.f.io_status {
+        if let Some(st) = s.f.io_status.or((nth == s.f.fail_nth).then_some(0x02)) {
             Sim::post(s, qid, rcid, sqid, st, 0);
             return;
         }
@@ -306,32 +325,79 @@ impl Sim {
         let nlb = (c12 & 0xFFFF) as u64 + 1;
         let off = (slba as usize) << s.g.lbads;
         let len = (nlb as usize) << s.g.lbads;
+        let limit = (s.g.mdts != 0).then(|| PAGE << s.g.mdts);
         let status = match opcode {
             0x00 => {
                 s.flushes += 1;
                 0
             }
-            _ if slba + nlb > s.g.nsze || len > PAGE => 0x80, // LBA out of range
-            0x01 => {
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        prp1 as *const u8,
-                        s.disk[off..].as_mut_ptr(),
-                        len,
-                    )
-                };
-                0
+            _ if slba + nlb > s.g.nsze => 0x80, // LBA out of range
+            _ if limit.is_some_and(|l| len > l) => {
+                s.violations.push("a transfer larger than MDTS");
+                0x02
             }
-            0x02 => {
-                unsafe {
-                    std::ptr::copy_nonoverlapping(s.disk[off..].as_ptr(), prp1 as *mut u8, len)
-                };
+            0x01 | 0x02 => {
+                let prp2 = dw[8] as usize | (dw[9] as usize) << 32;
+                let mut at = off;
+                for (addr, n) in prp_segments(s, prp1, prp2, len) {
+                    // SAFETY: the driver handed these pages to the controller; the disk range
+                    // was bounded above.
+                    unsafe {
+                        if opcode == 0x01 {
+                            std::ptr::copy_nonoverlapping(
+                                addr as *const u8,
+                                s.disk[at..].as_mut_ptr(),
+                                n,
+                            )
+                        } else {
+                            std::ptr::copy_nonoverlapping(s.disk[at..].as_ptr(), addr as *mut u8, n)
+                        }
+                    }
+                    at += n;
+                }
+                s.pages.push(len.div_ceil(PAGE));
                 0
             }
             _ => 0x01,
         };
         Sim::post(s, qid, rcid, sqid, status, 0);
+        if nth == s.f.dup_nth {
+            Sim::post(s, qid, rcid, sqid, status, 0);
+        }
     }
+}
+
+/// The memory a command's PRPs name (NVM Express Base §4.3), written from the specification: PRP1
+/// may start inside a page; if what is left fits one page PRP2 is that page, else PRP2 points at a
+/// list of page addresses.
+fn prp_segments(s: &mut State, prp1: usize, prp2: usize, len: usize) -> Vec<(usize, usize)> {
+    let first = len.min(PAGE - prp1 % PAGE);
+    let mut out = vec![(prp1, first)];
+    let mut left = len - first;
+    if left == 0 {
+        return out;
+    }
+    let pages: Vec<usize> = if left <= PAGE {
+        vec![prp2]
+    } else {
+        let count = left.div_ceil(PAGE);
+        if !prp2.is_multiple_of(8) || prp2 % PAGE + count * 8 > PAGE {
+            s.violations.push("a PRP list unaligned or off its page");
+        }
+        // SAFETY: the driver handed the list page to the controller.
+        (0..count)
+            .map(|i| unsafe { ((prp2 + 8 * i) as *const u64).read_volatile() as usize })
+            .collect()
+    };
+    for p in pages {
+        if !p.is_multiple_of(PAGE) {
+            s.violations.push("a PRP entry that is not page aligned");
+        }
+        let n = left.min(PAGE);
+        out.push((p, n));
+        left -= n;
+    }
+    out
 }
 
 impl NvmeRegs for Sim {
@@ -409,11 +475,20 @@ impl NvmeRegs for Sim {
                         .push("doorbell for a queue that does not exist");
                     return;
                 };
+                if qid != 0 {
+                    s.io_doorbells += 1;
+                }
                 let mut head = q.sq_head;
+                let mut batch = vec![];
                 while head != v as u16 {
-                    let sqe = q.sq + head as usize * 64;
+                    batch.push(q.sq + head as usize * 64);
                     head = (head + 1) % q.depth;
-                    s.queues[qid].as_mut().unwrap().sq_head = head;
+                }
+                s.queues[qid].as_mut().unwrap().sq_head = head;
+                if s.f.reverse {
+                    batch.reverse();
+                }
+                for sqe in batch {
                     if (s.f.deferred || s.f.late) && qid != 0 {
                         if s.f.late {
                             CLOCK_ANSWERS_AFTER.with(|c| c.set(2));
@@ -496,9 +571,9 @@ fn the_suite_holds_over_a_512_byte_lba_namespace() {
         names.push(name.to_string());
     })
     .expect("suite");
-    assert_eq!(n, 24, "invariant count changed - update the VM gates");
+    assert_eq!(n, 25, "invariant count changed - update the VM gates");
     assert!(names[0].starts_with("nvme: controller enabled"));
-    assert!(names[9].starts_with("fs: "));
+    assert!(names[10].starts_with("fs: "));
     drop(dev);
     assert!(
         sim.st.borrow().violations.is_empty(),
@@ -766,7 +841,7 @@ fn the_interrupt_group_holds_when_the_controller_interrupts_and_the_cpu_sleeps()
         names.push((i, name.to_string()));
     })
     .expect("interrupt group");
-    assert_eq!(n, 7, "interrupt group count changed - update the VM gates");
+    assert_eq!(n, 8, "interrupt group count changed - update the VM gates");
     assert_eq!(
         names[0].0, 101,
         "the group continues the caller's numbering"
@@ -994,4 +1069,157 @@ fn a_completion_for_another_command_wedges_the_driver() {
     let executed = sim.st.borrow().io_commands;
     assert_eq!(dev.read_block(0, &mut back), Err(StorageError::Device));
     assert_eq!(sim.st.borrow().io_commands, executed);
+}
+
+// --- Several commands in flight (ADR-291) --------------------------------------------------------
+
+/// A device over `sim` whose block `i` holds bytes derived from `i`, written one command each.
+fn patterned(sim: &Sim) -> Nvme<HostHal, &Sim> {
+    let mut dev = unsafe { Nvme::<HostHal, &Sim>::init(sim) }.expect("init").0;
+    for i in 0..GATE_BLOCKS as usize {
+        dev.write_block(i, &pattern(i)).expect("write");
+    }
+    let mut s = sim.st.borrow_mut();
+    s.io_commands = 0;
+    s.io_doorbells = 0;
+    s.pages.clear();
+    drop(s);
+    dev
+}
+
+fn pattern(i: usize) -> [u8; BLOCK_SIZE] {
+    std::array::from_fn(|j| (i * 31 + j + j / 256) as u8)
+}
+
+fn read_matches(dev: &Nvme<HostHal, &Sim>, start: usize, blocks: usize) -> bool {
+    let mut out = vec![0u8; blocks * BLOCK_SIZE];
+    dev.read_run(start, &mut out).is_ok()
+        && out
+            .chunks(BLOCK_SIZE)
+            .enumerate()
+            .all(|(i, b)| b == pattern(start + i))
+}
+
+#[test]
+fn a_run_goes_out_several_commands_to_a_doorbell_and_wraps_both_queues() {
+    let sim = Sim::new(Geometry::healthy(9, GATE_BLOCKS), Faults::default());
+    let dev = patterned(&sim);
+    assert!(read_matches(&dev, 3, 48));
+    {
+        let s = sim.st.borrow();
+        assert_eq!((s.io_commands, s.io_doorbells), (6, 2));
+        assert_eq!(s.pages, vec![8; 6]);
+    }
+    // Odd lengths walk the batches across the end of both 16-entry queues many times.
+    for len in [1, 2, 3, 9, 17, 33, 47, 53, 2, 41] {
+        assert!(read_matches(&dev, len, len), "run of {len}");
+    }
+    assert!(sim.st.borrow().violations.is_empty());
+}
+
+#[test]
+fn completions_in_reverse_order_are_matched_to_their_commands() {
+    let f = Faults {
+        reverse: true,
+        ..Default::default()
+    };
+    let sim = Sim::new(Geometry::healthy(12, GATE_BLOCKS), f);
+    let dev = patterned(&sim);
+    for _ in 0..5 {
+        assert!(read_matches(&dev, 7, 48));
+    }
+    assert!(!dev.is_wedged());
+}
+
+#[test]
+fn mdts_and_the_queue_size_bound_each_command_and_each_batch() {
+    // (MDTS, MQES, pages per command, commands, doorbells) for a run of 8 blocks.
+    for (mdts, mqes, per, commands, doorbells) in [
+        (1u8, 63u64, 2, 4, 1),
+        (2, 63, 4, 2, 1),
+        (0, 63, 8, 1, 1),
+        (1, 1, 2, 4, 4),
+        (1, 2, 2, 4, 2),
+    ] {
+        let g = Geometry {
+            mdts,
+            mqes,
+            ..Geometry::healthy(9, GATE_BLOCKS)
+        };
+        let sim = Sim::new(g, Faults::default());
+        let dev = patterned(&sim);
+        assert!(read_matches(&dev, 1, 8));
+        let s = sim.st.borrow();
+        assert_eq!(s.pages, vec![per; commands], "mdts {mdts} mqes {mqes}");
+        assert_eq!(s.io_doorbells, doorbells, "mdts {mdts} mqes {mqes}");
+        assert!(s.violations.is_empty(), "{:?}", s.violations);
+    }
+}
+
+#[test]
+fn one_failed_command_fails_the_run_after_the_others_are_reaped() {
+    let sim = Sim::new(Geometry::healthy(9, GATE_BLOCKS), Faults::default());
+    let dev = patterned(&sim);
+    sim.st.borrow_mut().f.fail_nth = 2;
+    let mut out = vec![0xEE; 32 * BLOCK_SIZE];
+    assert_eq!(dev.read_run(0, &mut out), Err(StorageError::Device));
+    assert!(
+        out.iter().all(|&b| b == 0xEE),
+        "nothing of the batch is data"
+    );
+    // Every command was answered, so the queue is in step and nothing is left with the device.
+    assert!(!dev.is_wedged());
+    assert!(read_matches(&dev, 0, 32));
+}
+
+#[test]
+fn a_lost_foreign_or_repeated_completion_wedges_the_driver_and_hands_back_nothing() {
+    for name in ["lost", "foreign", "repeated"] {
+        let sim = Sim::new(Geometry::healthy(9, GATE_BLOCKS), Faults::default());
+        let mut dev = patterned(&sim);
+        {
+            let mut s = sim.st.borrow_mut();
+            match name {
+                "lost" => s.f.drop_nth = 2,
+                "foreign" => s.f.foreign_nth = 2,
+                _ => s.f.dup_nth = 2,
+            }
+        }
+        let mut out = vec![0xEE; 32 * BLOCK_SIZE];
+        assert_eq!(
+            dev.read_run(0, &mut out),
+            Err(StorageError::Device),
+            "{name}"
+        );
+        assert!(out.iter().all(|&b| b == 0xEE), "{name}: handed back data");
+        assert!(dev.is_wedged(), "{name}");
+        let doorbells = sim.st.borrow().io_doorbells;
+        assert_eq!(dev.read_run(0, &mut out), Err(StorageError::Device));
+        assert_eq!(sim.st.borrow().io_doorbells, doorbells, "{name}");
+        dev.reset().expect("reset");
+        assert!(read_matches(&dev, 0, 32), "{name}");
+    }
+}
+
+#[test]
+fn a_run_completes_through_the_wait_with_several_in_flight() {
+    let f = Faults {
+        armed: true,
+        deferred: true,
+        reverse: true,
+        ..Default::default()
+    };
+    let sim = Sim::new(Geometry::healthy(9, GATE_BLOCKS), f);
+    DEVICE.with(|d| d.set(&sim));
+    let mut dev = unsafe { Nvme::<HostHal, &Sim>::init_with_io_vector(&sim, Some(1)) }
+        .expect("init")
+        .0;
+    dev.set_completion_wait(Some(platform_wait)).expect("armed");
+    let mut out = vec![0u8; 48 * BLOCK_SIZE];
+    assert_eq!(dev.read_run(0, &mut out), Ok(()));
+    assert_eq!(dev.completion_counts(), (6, 0));
+    // A silent controller still ends on the clock, through the wait.
+    sim.st.borrow_mut().f.drop_io = true;
+    assert_eq!(dev.read_run(0, &mut out), Err(StorageError::Device));
+    assert!(dev.is_wedged());
 }

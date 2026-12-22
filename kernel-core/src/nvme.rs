@@ -1,6 +1,7 @@
 //! NVMe block driver (REQ-DRV-009, ADR-223): the first storage driver for a device class that real
 //! machines ship, not a paravirtual one. One namespace, one admin queue pair, one I/O queue pair,
-//! one 4 KiB block per command (PRP1 only), completions POLLED against a time budget.
+//! one 4 KiB block per single command (PRP1 only) and several multi-block read commands in flight for
+//! a run (ADR-291), completions polled or interrupt-woken against a time budget.
 //!
 //! Every register offset, bit position and structure offset below is taken from the NVM Express
 //! Base Specification (rev. 1.4/2.0 numbering, section named per constant) and cross-checked
@@ -99,6 +100,21 @@ const CQ_IV_SHIFT: u32 = 16;
 pub const NSID: u32 = 1;
 /// Entries per queue this driver asks for (capped by CAP.MQES + 1).
 pub const QUEUE_DEPTH_WANT: u16 = 16;
+/// Blocks one command of a run carries at most; the controller's MDTS may lower it (ADR-291).
+pub const NVME_RUN_BLOCKS: usize = 8;
+/// Commands of a run behind one doorbell at most; the queue size may lower it (ADR-291).
+pub const NVME_IN_FLIGHT: usize = 4;
+/// Data frames of the run slots.
+const RUN_FRAMES: usize = NVME_IN_FLIGHT * NVME_RUN_BLOCKS;
+/// Largest MDTS exponent worth computing: past it the run cap above is what binds anyway.
+const MDTS_SHIFT_CAP: u8 = 15;
+/// DMA regions the driver holds: two queue pairs, the single-block frame, the run frames and one
+/// frame of PRP lists.
+const DMA_REGIONS: usize = 5 + RUN_FRAMES + 1;
+/// Bytes of one PRP list entry (§4.3).
+const PRP_ENTRY_BYTES: usize = 8;
+// All slots' PRP lists share one frame.
+const _: () = assert!(NVME_IN_FLIGHT * (NVME_RUN_BLOCKS - 1) * PRP_ENTRY_BYTES <= BLOCK_SIZE);
 /// Time budget for one command's completion.
 pub const COMMAND_BUDGET_NS: u64 = 20_000_000_000;
 /// Upper bound on any ready-wait even if CAP.TO claims longer (TO max is 127.5 s).
@@ -150,6 +166,8 @@ pub enum NvmeError {
     WrongCommandId,
     /// A completion named a submission queue other than the one used.
     WrongQueue,
+    /// A completion named a command of this run that had already been answered.
+    DuplicateCompletion,
     /// Status Code Type / Status Code non-zero: (SCT << 8) | SC.
     Status(u16),
     /// A buffer about to be handed to the controller is not a registered DMA region.
@@ -175,6 +193,16 @@ pub struct NvmeReport {
     pub model: [u8; 40],
 }
 
+/// One submission entry's variable fields.
+#[derive(Clone, Copy, Default)]
+struct Cmd {
+    opcode: u8,
+    nsid: u32,
+    prp1: usize,
+    prp2: usize,
+    cdw: [u32; 3],
+}
+
 struct Queue {
     sq: usize,
     cq: usize,
@@ -190,6 +218,11 @@ pub struct Nvme<H: VirtioHal, R: NvmeRegs> {
     admin: Queue,
     io: Queue,
     data: usize,
+    /// Run slot `j` owns frames `j * NVME_RUN_BLOCKS ..` and its own stretch of `prp_lists`.
+    run: [usize; RUN_FRAMES],
+    prp_lists: usize,
+    /// Blocks per command of a run: [`NVME_RUN_BLOCKS`], or less if MDTS says so.
+    run_blocks: usize,
     depth: u16,
     stride: usize,
     next_cid: Cell<u16>,
@@ -353,6 +386,15 @@ impl<H: VirtioHal, R: NvmeRegs> Nvme<H, R> {
             dma.register(addr, crate::dma::PAGE, owner)
                 .map_err(|_| "nvme: a queue or data frame was refused as a DMA region")?;
         }
+        let mut run = [0usize; RUN_FRAMES];
+        for f in run.iter_mut() {
+            *f = H::alloc_frame().ok_or("nvme: frame allocator exhausted")?;
+            dma.register(*f, crate::dma::PAGE, "nvme.run-data")
+                .map_err(|_| "nvme: a run data frame was refused as a DMA region")?;
+        }
+        let prp_lists = H::alloc_frame().ok_or("nvme: frame allocator exhausted")?;
+        dma.register(prp_lists, crate::dma::PAGE, "nvme.prp-lists")
+            .map_err(|_| "nvme: the PRP list frame was refused as a DMA region")?;
 
         enable_admin::<H, R>(&regs, asq, acq, depth, ready_ns)?;
 
@@ -375,6 +417,9 @@ impl<H: VirtioHal, R: NvmeRegs> Nvme<H, R> {
                 phase: Cell::new(true),
             },
             data,
+            run,
+            prp_lists,
+            run_blocks: 1,
             depth,
             stride,
             next_cid: Cell::new(1),
@@ -442,6 +487,11 @@ impl<H: VirtioHal, R: NvmeRegs> Nvme<H, R> {
         dev.lbas_per_block = (BLOCK_SIZE / lba_bytes) as u64;
         dev.namespace_lbas = nsze;
         dev.volatile_cache = vwc;
+        // MDTS is in units of the minimum page size (4 KiB, checked above); 0 means no limit.
+        dev.run_blocks = match mdts {
+            0 => NVME_RUN_BLOCKS,
+            n => NVME_RUN_BLOCKS.min(1usize << n.min(MDTS_SHIFT_CAP)),
+        };
 
         dev.create_io_queues()?;
 
@@ -554,7 +604,7 @@ impl<H: VirtioHal, R: NvmeRegs> Nvme<H, R> {
     pub fn dma_gate_refuses_unregistered(&self) -> bool {
         !self.dma.visible(0x7fff_0000_0000, 64)
             && !self.dma.visible(self.data, crate::dma::PAGE * 2)
-            && self.dma.live_regions() == 5
+            && self.dma.live_regions() == DMA_REGIONS
     }
 
     /// Does this controller carry the scratch serial (the only kind this driver writes)?
@@ -586,7 +636,7 @@ impl<H: VirtioHal, R: NvmeRegs> Nvme<H, R> {
         REG_DOORBELL_BASE + (2 * qid as usize + 1) * self.stride
     }
 
-    /// Write one SQE, ring the tail doorbell, poll the CQ slot at head for the phase flip, validate it.
+    /// One command: a batch of one.
     fn submit(
         &self,
         q: &Queue,
@@ -595,40 +645,119 @@ impl<H: VirtioHal, R: NvmeRegs> Nvme<H, R> {
         prp1: usize,
         cdw: [u32; 3],
     ) -> Result<u32, NvmeError> {
+        self.submit_batch(
+            q,
+            &[Cmd {
+                opcode,
+                nsid,
+                prp1,
+                prp2: 0,
+                cdw,
+            }],
+        )
+    }
+
+    /// Blocks one command of a run carries.
+    pub fn run_blocks(&self) -> usize {
+        self.run_blocks
+    }
+
+    /// Commands of a run that may be in flight: a queue of `depth` entries holds `depth - 1`.
+    pub fn in_flight(&self) -> usize {
+        NVME_IN_FLIGHT.min(self.depth as usize - 1)
+    }
+
+    /// Write the SQEs, ring the tail doorbell ONCE, and reap one completion per command, matched by
+    /// command id in any order. Returns DW0 of the last completion.
+    ///
+    /// Why no device DMA can land in reused memory: every address a command carries is one of the
+    /// driver's own frames, which are never freed or lent, and callers get copies. An error status
+    /// is remembered and the rest of the batch still reaped, so nothing is left with the controller.
+    /// Every other failure (silence, a foreign or repeated id, a wrong queue) wedges the driver:
+    /// commands may still be live, and nothing touches their frames again until [`Self::reset`] has
+    /// disabled the controller, which ends them.
+    fn submit_batch(&self, q: &Queue, cmds: &[Cmd]) -> Result<u32, NvmeError> {
         if self.wedged.get() {
             return Err(NvmeError::Wedged);
         }
-        // THE GATE (REQ-DRV-006): the only buffer address a command carries must be registered.
-        if prp1 != 0 && !self.dma.visible(prp1, crate::dma::PAGE) {
-            return Err(NvmeError::Unregistered);
-        }
-        let cid = self.next_cid.get();
-        // CID 0 is skipped so a zeroed completion slot can never match a live command.
-        self.next_cid.set(if cid == u16::MAX { 1 } else { cid + 1 });
-        let tail = q.tail.get();
-        let sqe = q.sq + tail as usize * SQE_BYTES;
-        // SAFETY: `sqe` lies inside the queue's registered, identity-mapped frame (depth*64 <= 4096).
-        unsafe {
-            let w = sqe as *mut u32;
-            for i in 0..16 {
-                write_volatile(w.add(i), 0);
+        debug_assert!(cmds.len() <= self.in_flight().max(1));
+        // THE GATE (REQ-DRV-006): every buffer address a command carries must lie in a registered
+        // page. All are checked before any entry is written, so a refusal posts nothing.
+        let page = !(crate::dma::PAGE - 1);
+        for c in cmds {
+            for prp in [c.prp1, c.prp2] {
+                if prp != 0 && !self.dma.visible(prp & page, crate::dma::PAGE) {
+                    return Err(NvmeError::Unregistered);
+                }
             }
-            // CDW0: opcode 7:0, FUSE 9:8 = 0, PSDT 15:14 = 0 (PRPs), CID 31:16.
-            write_volatile(w, opcode as u32 | (cid as u32) << 16);
-            write_volatile(w.add(1), nsid);
-            write_volatile((sqe + 24) as *mut u64, prp1 as u64); // PRP1 = DW6..7
-            write_volatile(w.add(10), cdw[0]);
-            write_volatile(w.add(11), cdw[1]);
-            write_volatile(w.add(12), cdw[2]);
         }
-        let new_tail = (tail + 1) % self.depth;
-        q.tail.set(new_tail);
+        let mut cids = [0u16; NVME_IN_FLIGHT];
+        let mut tail = q.tail.get();
+        for (c, slot) in cmds.iter().zip(cids.iter_mut()) {
+            let cid = self.next_cid.get();
+            // CID 0 is skipped so a zeroed completion slot can never match a live command.
+            self.next_cid.set(if cid == u16::MAX { 1 } else { cid + 1 });
+            *slot = cid;
+            let sqe = q.sq + tail as usize * SQE_BYTES;
+            // SAFETY: `sqe` lies inside the queue's registered, identity-mapped frame
+            // (depth*64 <= 4096).
+            unsafe {
+                let w = sqe as *mut u32;
+                for i in 0..16 {
+                    write_volatile(w.add(i), 0);
+                }
+                // CDW0: opcode 7:0, FUSE 9:8 = 0, PSDT 15:14 = 0 (PRPs), CID 31:16.
+                write_volatile(w, c.opcode as u32 | (cid as u32) << 16);
+                write_volatile(w.add(1), c.nsid);
+                write_volatile((sqe + 24) as *mut u64, c.prp1 as u64); // PRP1 = DW6..7
+                write_volatile((sqe + 32) as *mut u64, c.prp2 as u64); // PRP2 = DW8..9
+                write_volatile(w.add(10), c.cdw[0]);
+                write_volatile(w.add(11), c.cdw[1]);
+                write_volatile(w.add(12), c.cdw[2]);
+            }
+            tail = (tail + 1) % self.depth;
+        }
+        q.tail.set(tail);
         H::barrier();
-        self.regs.w32(self.sq_doorbell(q.qid), new_tail as u32);
+        self.regs.w32(self.sq_doorbell(q.qid), tail as u32);
 
+        // One clock budget for the whole batch (ADR-150).
+        let started = H::now_ns();
+        let mut answered = [false; NVME_IN_FLIGHT];
+        let mut refused = None;
+        let mut last = 0;
+        for _ in cmds {
+            let (dw0, dw2, dw3) = self.reap(q, started)?;
+            let id = (dw3 & 0xFFFF) as u16;
+            // A completion that is nobody's means a command of ours is still outstanding.
+            let fault = match cids[..cmds.len()].iter().position(|&c| c == id) {
+                None => Some(NvmeError::WrongCommandId),
+                Some(j) if answered[j] => Some(NvmeError::DuplicateCompletion),
+                Some(_) if dw2 >> 16 != q.qid as u32 => Some(NvmeError::WrongQueue),
+                Some(j) => {
+                    answered[j] = true;
+                    None
+                }
+            };
+            if let Some(e) = fault {
+                self.wedged.set(true);
+                return Err(e);
+            }
+            // Status field 31:17: SC 24:17, SCT 27:25 (§4.6.1).
+            let sc = (dw3 >> 17) & 0xFF;
+            let sct = (dw3 >> 25) & 0x7;
+            if (sc != 0 || sct != 0) && refused.is_none() {
+                refused = Some(NvmeError::Status((sct << 8 | sc) as u16));
+            }
+            last = dw0;
+        }
+        refused.map_or(Ok(last), Err)
+    }
+
+    /// Wait for the CQ slot at head to flip its phase, consume it, and return its DW0, DW2, DW3.
+    fn reap(&self, q: &Queue, started: u64) -> Result<(u32, u32, u32), NvmeError> {
         let head = q.head.get();
         let cqe = q.cq + head as usize * CQE_BYTES;
-        let started = H::now_ns();
         // The phase bit of the slot at head says whether the controller has posted into it.
         // SAFETY (closure): `cqe` lies inside the completion queue's registered frame.
         let posted = || {
@@ -664,8 +793,8 @@ impl<H: VirtioHal, R: NvmeRegs> Nvme<H, R> {
                 break unsafe { read_volatile((cqe + 12) as *const u32) };
             }
             if H::now_ns().wrapping_sub(started) > self.budget_ns {
-                // The command is still the controller's: it may complete late into this slot and
-                // this data frame, where the next command would take its answer for its own.
+                // A command is still the controller's: it may complete late into this slot and
+                // its data frame, where the next command would take its answer for its own.
                 self.wedged.set(true);
                 return Err(NvmeError::Timeout);
             }
@@ -694,22 +823,7 @@ impl<H: VirtioHal, R: NvmeRegs> Nvme<H, R> {
             counter.set(counter.get() + 1);
         }
 
-        // A completion that is not this command's means this command is still outstanding.
-        if dw3 & 0xFFFF != cid as u32 {
-            self.wedged.set(true);
-            return Err(NvmeError::WrongCommandId);
-        }
-        if dw2 >> 16 != q.qid as u32 {
-            self.wedged.set(true);
-            return Err(NvmeError::WrongQueue);
-        }
-        // Status field 31:17: SC 24:17, SCT 27:25 (§4.6.1).
-        let sc = (dw3 >> 17) & 0xFF;
-        let sct = (dw3 >> 25) & 0x7;
-        if sc != 0 || sct != 0 {
-            return Err(NvmeError::Status((sct << 8 | sc) as u16));
-        }
-        Ok(dw0)
+        Ok((dw0, dw2, dw3))
     }
 
     fn io(&self, opcode: u8, idx: usize) -> Result<(), StorageError> {
@@ -724,6 +838,101 @@ impl<H: VirtioHal, R: NvmeRegs> Nvme<H, R> {
         )
         .map(|_| ())
         .map_err(|_| StorageError::Device)
+    }
+
+    /// One READ of `m` blocks from `idx` into run slot `j`: PRP1 is its first frame; PRP2 is 0 for
+    /// one page, the second frame for two, else the slot's PRP list of frames 2..m (§4.3).
+    fn run_cmd(&self, j: usize, idx: usize, m: usize) -> Result<Cmd, StorageError> {
+        let frames = &self.run[j * NVME_RUN_BLOCKS..][..m];
+        for &f in frames {
+            if !self.dma.visible(f, BLOCK_SIZE) {
+                return Err(StorageError::Device);
+            }
+            // The same sentinel as a single read.
+            // SAFETY: the frame is ours, identity-mapped, and no command is in flight.
+            unsafe { core::ptr::write_bytes(f as *mut u8, 0xA5, BLOCK_SIZE) };
+        }
+        let prp2 = match m {
+            1 => 0,
+            2 => frames[1],
+            _ => {
+                let list = self.prp_lists + j * (NVME_RUN_BLOCKS - 1) * PRP_ENTRY_BYTES;
+                for (k, &f) in frames[1..].iter().enumerate() {
+                    // SAFETY: the entry is inside the registered PRP list frame (see the const
+                    // assertion on its size), qword aligned, and no command is in flight.
+                    unsafe { write_volatile((list as *mut u64).add(k), f as u64) };
+                }
+                list
+            }
+        };
+        let slba = idx as u64 * self.lbas_per_block;
+        let nlb = (m as u64 * self.lbas_per_block - 1) as u32; // zero-based
+        Ok(Cmd {
+            opcode: NVM_READ,
+            nsid: NSID,
+            prp1: frames[0],
+            prp2,
+            cdw: [slba as u32, (slba >> 32) as u32, nlb],
+        })
+    }
+
+    /// Read `out` from block `start`, `depth` commands behind each doorbell (ADR-291). A batch's
+    /// bytes reach `out` only once every command of it has succeeded.
+    fn read_runs(&self, start: usize, out: &mut [u8], depth: usize) -> Result<(), StorageError> {
+        if !out.len().is_multiple_of(BLOCK_SIZE) {
+            return Err(StorageError::BadBlockSize);
+        }
+        if start
+            .checked_add(out.len() / BLOCK_SIZE)
+            .is_none_or(|end| end > self.num_blocks())
+        {
+            return Err(StorageError::OutOfRange);
+        }
+        // Before any frame is written: a wedged driver's frames may still be the controller's.
+        if self.wedged.get() {
+            return Err(StorageError::Device);
+        }
+        let per = self.run_blocks;
+        let depth = depth.clamp(1, self.in_flight());
+        for (c, batch) in out.chunks_mut(depth * per * BLOCK_SIZE).enumerate() {
+            let first = start + c * depth * per;
+            let mut cmds = [Cmd::default(); NVME_IN_FLIGHT];
+            let mut n = 0;
+            for (j, run) in batch.chunks(per * BLOCK_SIZE).enumerate() {
+                cmds[j] = self.run_cmd(j, first + j * per, run.len() / BLOCK_SIZE)?;
+                n += 1;
+            }
+            self.submit_batch(&self.io, &cmds[..n])
+                .map_err(|_| StorageError::Device)?;
+            for (b, blk) in batch.as_chunks_mut::<BLOCK_SIZE>().0.iter_mut().enumerate() {
+                let frame = self.run[(b / per) * NVME_RUN_BLOCKS + b % per];
+                // SAFETY: our identity-mapped frame, and its command has completed.
+                blk.copy_from_slice(unsafe {
+                    core::slice::from_raw_parts(frame as *const u8, BLOCK_SIZE)
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Time `out.len() / BLOCK_SIZE` blocks from `start` one command per block, then in runs one
+    /// command at a time, then in runs with [`Self::in_flight`] behind each doorbell, in
+    /// nanoseconds. Reported, never gated.
+    pub fn time_reads(&self, start: usize, out: &mut [u8]) -> Option<(u64, u64, u64)> {
+        let t0 = H::now_ns();
+        for (i, blk) in out.as_chunks_mut::<BLOCK_SIZE>().0.iter_mut().enumerate() {
+            self.read_block(start + i, blk).ok()?;
+        }
+        let t1 = H::now_ns();
+        self.read_runs(start, out, 1).ok()?;
+        let t2 = H::now_ns();
+        self.read_runs(start, out, NVME_IN_FLIGHT).ok()?;
+        let t3 = H::now_ns();
+        Some((
+            t1.wrapping_sub(t0),
+            t2.wrapping_sub(t1),
+            t3.wrapping_sub(t2),
+        ))
     }
 
     fn check(&self, idx: usize, len: usize) -> Result<(), StorageError> {
@@ -754,6 +963,10 @@ impl<H: VirtioHal, R: NvmeRegs> BlockDevice for Nvme<H, R> {
         Ok(())
     }
 
+    fn read_run(&self, start: usize, out: &mut [u8]) -> Result<(), StorageError> {
+        self.read_runs(start, out, NVME_IN_FLIGHT)
+    }
+
     fn write_block(&mut self, idx: usize, buf: &[u8]) -> Result<(), StorageError> {
         if !self.scratch {
             return Err(StorageError::Device); // never write a controller not marked scratch
@@ -778,6 +991,9 @@ impl<H: VirtioHal, R: NvmeRegs> BlockDevice for Nvme<H, R> {
             .map_err(|_| StorageError::Device)
     }
 }
+
+/// Blocks of the run invariants and of the boot's read timing.
+pub const RUN_PROOF_BLOCKS: usize = 48;
 
 /// The invariant suite for a real NVMe namespace. `expect_blocks` is the geometry the VM gate
 /// attached. Its write group (which reformats) runs ONLY on a scratch controller. Returns invariants proved.
@@ -844,7 +1060,7 @@ pub fn device_suite<H: VirtioHal, R: NvmeRegs, F: FnMut(usize, bool, &str)>(
     ok &= dev.reset().is_ok() && !dev.is_wedged();
     let mut b = [0u8; BLOCK_SIZE];
     ok &= dev.read_block(1, &mut b).is_ok() && b == second;
-    ok &= dev.read_block(0, &mut b).is_ok() && b == first && dev.dma.live_regions() == 5;
+    ok &= dev.read_block(0, &mut b).is_ok() && b == first && dev.dma.live_regions() == DMA_REGIONS;
     check!(
         "nvme: a wedged driver refuses the next command before the doorbell, and a reset on the same frames brings it back reading the right blocks",
         ok
@@ -873,6 +1089,36 @@ pub fn device_suite<H: VirtioHal, R: NvmeRegs, F: FnMut(usize, bool, &str)>(
     }
     check!(
         "nvme: write -> flush -> read-back round-trip (inner and LAST block) returns the bytes",
+        ok
+    );
+    // Runs (ADR-291) over blocks that all differ, so a swapped or misbuilt PRP cannot pass: one,
+    // two and many page commands, short and full batches, and more commands than the queue holds.
+    let base = crate::storage::DATA_START + 20;
+    let fill = |b: usize, blk: &mut [u8]| {
+        for (j, x) in blk.iter_mut().enumerate() {
+            *x = (b * 53 + j * 7 + j / 256 + 11) as u8;
+        }
+    };
+    let mut block = [0u8; BLOCK_SIZE];
+    let mut ok = true;
+    for i in 0..RUN_PROOF_BLOCKS {
+        fill(i, &mut block);
+        ok &= dev.write_block(base + i, &block).is_ok();
+    }
+    let mut run = alloc::vec![0u8; RUN_PROOF_BLOCKS * BLOCK_SIZE];
+    for len in [1, 2, 3, 7, 8, 9, 17, 33, 47, RUN_PROOF_BLOCKS] {
+        let out = &mut run[..len * BLOCK_SIZE];
+        out.fill(0);
+        ok &= dev.read_run(base, out).is_ok();
+        for (i, got) in out.as_chunks::<BLOCK_SIZE>().0.iter().enumerate() {
+            fill(i, &mut block);
+            ok &= *got == block;
+        }
+    }
+    ok &= dev.read_run(last, &mut run[..2 * BLOCK_SIZE]) == Err(StorageError::OutOfRange);
+    drop(run);
+    check!(
+        "nvme: runs of commands in flight behind one doorbell answer every block's own bytes, and a run off the namespace is refused",
         ok
     );
     let h1 = crate::storage::DATA_START + 10;
@@ -1017,6 +1263,27 @@ pub fn interrupt_suite<H: VirtioHal, R: NvmeRegs, F: FnMut(usize, bool, &str)>(
         "nvme: every completion of a run longer than the queue was consumed, so every completion queue head doorbell reached the controller",
         commands > dev.depth as u64 && completed == commands
     );
+    // Several in flight (ADR-291): one interrupt may cover many completions, so the count is not
+    // judged one to one; every completion still went through the wait and none needed the timer.
+    // Last, so an interrupt still pending from the batch cannot reach an exact count above.
+    let blocks = RUN_PROOF_BLOCKS.min(dev.num_blocks());
+    let mut run = alloc::vec![0u8; blocks * BLOCK_SIZE];
+    let (slept0, polled0) = dev.completion_counts();
+    let before = probe();
+    let mut ok = dev.read_run(0, &mut run).is_ok();
+    let after = probe();
+    let (slept1, polled1) = dev.completion_counts();
+    for (i, got) in run.as_chunks::<BLOCK_SIZE>().0.iter().enumerate() {
+        let mut one = [0u8; BLOCK_SIZE];
+        ok &= dev.read_block(i, &mut one).is_ok() && *got == one;
+    }
+    check!(
+        "nvme: a run of commands in flight completes through the wait by interrupt, with no bound wake",
+        ok && slept1 - slept0 == blocks.div_ceil(dev.run_blocks) as u64
+            && polled1 == polled0
+            && after.interrupts > before.interrupts
+            && after.bound_wakes == before.bound_wakes
+    );
     Ok(n - first)
 }
 
@@ -1051,6 +1318,27 @@ pub fn fallback_suite<H: VirtioHal, R: NvmeRegs, F: FnMut(usize, bool, &str)>(
             first + 1,
             "nvme: fallback to polling without a named reason or with a wait armed",
         ))
+    }
+}
+
+/// Time [`RUN_PROOF_BLOCKS`] blocks three ways and format the boot's line (ADR-291).
+pub fn log_read_times<H: VirtioHal, R: NvmeRegs>(
+    dev: &Nvme<H, R>,
+    start: usize,
+    out: &mut dyn FnMut(&str),
+) {
+    let mut buf = alloc::vec![0u8; RUN_PROOF_BLOCKS * BLOCK_SIZE];
+    if let Some((one, run, deep)) = dev.time_reads(start, &mut buf) {
+        out(&alloc::format!(
+            "[nvme] {} blocks: {} us one command per block, {} us in runs of {}, {} us {} runs in flight ({}x)",
+            RUN_PROOF_BLOCKS,
+            one / 1000,
+            run / 1000,
+            dev.run_blocks(),
+            deep / 1000,
+            dev.in_flight(),
+            one / deep.max(1)
+        ));
     }
 }
 
