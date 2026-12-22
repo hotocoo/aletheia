@@ -135,3 +135,30 @@ fn authorized_device_forwards_allowed_io_to_real_device() {
     device.read_block(IDX, &mut buf).expect("read allowed");
     assert_eq!(buf, full(0xC5));
 }
+
+#[test]
+fn a_run_write_needs_write_authority() {
+    let mut engine = CapEngine::new(0xD005, 1000);
+    let read_cap = engine.mint("client", READ, Scope::All, Constraints::none());
+    let write_cap = engine.mint("client", WRITE, Scope::All, Constraints::none());
+    let mut guard = DeviceGuard::new(MemBlockDevice::new(8), READ, WRITE);
+    let block = full(0xAA);
+
+    assert_eq!(
+        guard.write_run(&engine, &[read_cap], IDX, &[&block; 2]),
+        Err(DeviceError::Denied)
+    );
+    let mut buf = full(0xFF);
+    guard
+        .read_block(&engine, &[read_cap], IDX, &mut buf)
+        .unwrap();
+    assert_eq!(buf, full(0), "a denied run left the device unchanged");
+
+    guard
+        .write_run(&engine, &[write_cap], IDX, &[&block; 2])
+        .expect("write allowed");
+    for i in IDX..IDX + 2 {
+        guard.read_block(&engine, &[read_cap], i, &mut buf).unwrap();
+        assert_eq!(buf, block);
+    }
+}

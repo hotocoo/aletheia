@@ -20,7 +20,7 @@
 //! The wrapper implements [`BlockDevice`] for any wrapped device, so it composes with the real
 //! suites, the journal, and the filesystem without those layers knowing an adversary is present.
 
-use crate::storage::{BlockDevice, StorageError};
+use crate::storage::{BlockDevice, StorageError, BLOCK_SIZE};
 
 /// One scripted operation. The device pops these in order; running out of script means pass-through.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,6 +33,8 @@ pub enum Op {
     WriteOk,
     /// Refuse the next write — the medium is NOT touched.
     WriteFail,
+    /// Refuse the next write and, inside a run, attempt the blocks after it anyway.
+    WriteTear,
     /// Allow the next flush (durability barrier holds).
     FlushOk,
     /// Fail the next flush — the durability barrier did NOT hold.
@@ -68,15 +70,17 @@ impl<D: BlockDevice> FaultInject<D> {
         self.inner
     }
 
-    fn next_op(&self, allow: Op, refuse: Op) -> Result<(), StorageError> {
+    fn pop(&self, allow: Op) -> Op {
         let mut script = self.script.borrow_mut();
-        let op = if script.is_empty() {
+        if script.is_empty() {
             allow
         } else {
             script.remove(0)
-        };
-        drop(script);
-        if op == refuse {
+        }
+    }
+
+    fn next_op(&self, allow: Op, refuse: Op) -> Result<(), StorageError> {
+        if self.pop(allow) == refuse {
             Err(StorageError::Device)
         } else {
             Ok(())
@@ -94,8 +98,28 @@ impl<D: BlockDevice> BlockDevice for FaultInject<D> {
         self.inner.read_block(idx, buf)
     }
     fn write_block(&mut self, idx: usize, buf: &[u8]) -> Result<(), StorageError> {
-        self.next_op(Op::WriteOk, Op::WriteFail)?;
+        if matches!(self.pop(Op::WriteOk), Op::WriteFail | Op::WriteTear) {
+            return Err(StorageError::Device);
+        }
         self.inner.write_block(idx, buf)
+    }
+    /// One write op per block. [`Op::WriteFail`] ends the run there; after [`Op::WriteTear`] the
+    /// blocks that follow are still attempted, as a device that completes a run in any order does
+    /// (ADR-296), so a script can leave any subset of a run on the medium.
+    fn write_run(
+        &mut self,
+        start: usize,
+        blocks: &[&[u8; BLOCK_SIZE]],
+    ) -> Result<(), StorageError> {
+        let mut torn = Ok(());
+        for (i, block) in blocks.iter().enumerate() {
+            match self.pop(Op::WriteOk) {
+                Op::WriteFail => return Err(StorageError::Device),
+                Op::WriteTear => torn = Err(StorageError::Device),
+                _ => self.inner.write_block(start + i, &block[..])?,
+            }
+        }
+        torn
     }
     fn flush(&mut self) -> Result<(), StorageError> {
         self.next_op(Op::FlushOk, Op::FlushFail)

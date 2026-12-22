@@ -1,7 +1,7 @@
 //! NVMe block driver (REQ-DRV-009, ADR-223): the first storage driver for a device class that real
 //! machines ship, not a paravirtual one. One namespace, one admin queue pair, one I/O queue pair,
-//! one 4 KiB block per single command (PRP1 only) and several multi-block read commands in flight for
-//! a run (ADR-291), completions polled or interrupt-woken against a time budget.
+//! one 4 KiB block per single command (PRP1 only) and several multi-block commands in flight for
+//! a run read (ADR-291) or written (ADR-296), completions polled or interrupt-woken against a time budget.
 //!
 //! Every register offset, bit position and structure offset below is taken from the NVM Express
 //! Base Specification (rev. 1.4/2.0 numbering, section named per constant) and cross-checked
@@ -840,17 +840,26 @@ impl<H: VirtioHal, R: NvmeRegs> Nvme<H, R> {
         .map_err(|_| StorageError::Device)
     }
 
-    /// One READ of `m` blocks from `idx` into run slot `j`: PRP1 is its first frame; PRP2 is 0 for
-    /// one page, the second frame for two, else the slot's PRP list of frames 2..m (§4.3).
-    fn run_cmd(&self, j: usize, idx: usize, m: usize) -> Result<Cmd, StorageError> {
+    /// One command of `opcode` over `m` blocks from `idx` through run slot `j`, each frame first
+    /// filled by `fill`: PRP1 is its first frame; PRP2 is 0 for one page, the second frame for
+    /// two, else the slot's PRP list of frames 2..m (§4.3).
+    fn run_cmd(
+        &self,
+        opcode: u8,
+        j: usize,
+        idx: usize,
+        m: usize,
+        fill: impl Fn(usize, &mut [u8]),
+    ) -> Result<Cmd, StorageError> {
         let frames = &self.run[j * NVME_RUN_BLOCKS..][..m];
-        for &f in frames {
+        for (k, &f) in frames.iter().enumerate() {
             if !self.dma.visible(f, BLOCK_SIZE) {
                 return Err(StorageError::Device);
             }
-            // The same sentinel as a single read.
             // SAFETY: the frame is ours, identity-mapped, and no command is in flight.
-            unsafe { core::ptr::write_bytes(f as *mut u8, 0xA5, BLOCK_SIZE) };
+            fill(k, unsafe {
+                core::slice::from_raw_parts_mut(f as *mut u8, BLOCK_SIZE)
+            });
         }
         let prp2 = match m {
             1 => 0,
@@ -868,7 +877,7 @@ impl<H: VirtioHal, R: NvmeRegs> Nvme<H, R> {
         let slba = idx as u64 * self.lbas_per_block;
         let nlb = (m as u64 * self.lbas_per_block - 1) as u32; // zero-based
         Ok(Cmd {
-            opcode: NVM_READ,
+            opcode,
             nsid: NSID,
             prp1: frames[0],
             prp2,
@@ -899,7 +908,9 @@ impl<H: VirtioHal, R: NvmeRegs> Nvme<H, R> {
             let mut cmds = [Cmd::default(); NVME_IN_FLIGHT];
             let mut n = 0;
             for (j, run) in batch.chunks(per * BLOCK_SIZE).enumerate() {
-                cmds[j] = self.run_cmd(j, first + j * per, run.len() / BLOCK_SIZE)?;
+                let m = run.len() / BLOCK_SIZE;
+                // The same sentinel as a single read.
+                cmds[j] = self.run_cmd(NVM_READ, j, first + j * per, m, |_, f| f.fill(0xA5))?;
                 n += 1;
             }
             self.submit_batch(&self.io, &cmds[..n])
@@ -913,6 +924,68 @@ impl<H: VirtioHal, R: NvmeRegs> Nvme<H, R> {
             }
         }
         Ok(())
+    }
+
+    /// Write `blocks` from block `start`, `depth` commands behind each doorbell (ADR-296). Every
+    /// command of a batch is answered before the next batch is posted, so a following flush covers
+    /// them all. On an error nothing further is posted; which blocks landed is unknown.
+    fn write_runs(
+        &self,
+        start: usize,
+        blocks: &[&[u8; BLOCK_SIZE]],
+        depth: usize,
+    ) -> Result<(), StorageError> {
+        if !self.scratch {
+            return Err(StorageError::Device);
+        }
+        if start
+            .checked_add(blocks.len())
+            .is_none_or(|end| end > self.num_blocks())
+        {
+            return Err(StorageError::OutOfRange);
+        }
+        // Before any frame is written: a wedged driver's frames may still be the controller's.
+        if self.wedged.get() {
+            return Err(StorageError::Device);
+        }
+        let per = self.run_blocks;
+        let depth = depth.clamp(1, self.in_flight());
+        for (c, batch) in blocks.chunks(depth * per).enumerate() {
+            let first = start + c * depth * per;
+            let mut cmds = [Cmd::default(); NVME_IN_FLIGHT];
+            let mut n = 0;
+            for (j, run) in batch.chunks(per).enumerate() {
+                cmds[j] = self.run_cmd(NVM_WRITE, j, first + j * per, run.len(), |k, f| {
+                    f.copy_from_slice(run[k])
+                })?;
+                n += 1;
+            }
+            self.submit_batch(&self.io, &cmds[..n])
+                .map_err(|_| StorageError::Device)?;
+        }
+        Ok(())
+    }
+
+    /// As [`Self::time_reads`] for writes (ADR-296). Writes back what the blocks already hold, so
+    /// it changes nothing; `None` on a controller this driver may not write.
+    pub fn time_writes(&mut self, start: usize, buf: &mut [u8]) -> Option<(u64, u64, u64)> {
+        self.read_runs(start, buf, NVME_IN_FLIGHT).ok()?;
+        let blocks: alloc::vec::Vec<&[u8; BLOCK_SIZE]> =
+            buf.as_chunks::<BLOCK_SIZE>().0.iter().collect();
+        let t0 = H::now_ns();
+        for (i, blk) in blocks.iter().enumerate() {
+            self.write_block(start + i, &blk[..]).ok()?;
+        }
+        let t1 = H::now_ns();
+        self.write_runs(start, &blocks, 1).ok()?;
+        let t2 = H::now_ns();
+        self.write_runs(start, &blocks, NVME_IN_FLIGHT).ok()?;
+        let t3 = H::now_ns();
+        Some((
+            t1.wrapping_sub(t0),
+            t2.wrapping_sub(t1),
+            t3.wrapping_sub(t2),
+        ))
     }
 
     /// Time `out.len() / BLOCK_SIZE` blocks from `start` one command per block, then in runs one
@@ -976,6 +1049,14 @@ impl<H: VirtioHal, R: NvmeRegs> BlockDevice for Nvme<H, R> {
         let dst = unsafe { core::slice::from_raw_parts_mut(self.data as *mut u8, BLOCK_SIZE) };
         dst.copy_from_slice(buf);
         self.io(NVM_WRITE, idx)
+    }
+
+    fn write_run(
+        &mut self,
+        start: usize,
+        blocks: &[&[u8; BLOCK_SIZE]],
+    ) -> Result<(), StorageError> {
+        self.write_runs(start, blocks, NVME_IN_FLIGHT)
     }
 
     fn flush(&mut self) -> Result<(), StorageError> {
@@ -1116,9 +1197,22 @@ pub fn device_suite<H: VirtioHal, R: NvmeRegs, F: FnMut(usize, bool, &str)>(
         }
     }
     ok &= dev.read_run(last, &mut run[..2 * BLOCK_SIZE]) == Err(StorageError::OutOfRange);
+    // Written as one run too (ADR-296): new bytes, read back one block at a time.
+    for (i, blk) in run.as_chunks_mut::<BLOCK_SIZE>().0.iter_mut().enumerate() {
+        fill(i + RUN_PROOF_BLOCKS, blk);
+    }
+    let blocks: alloc::vec::Vec<&[u8; BLOCK_SIZE]> =
+        run.as_chunks::<BLOCK_SIZE>().0.iter().collect();
+    ok &= dev.write_run(base, &blocks).is_ok() && dev.flush().is_ok();
+    for (i, want) in blocks.iter().enumerate() {
+        let mut got = [0u8; BLOCK_SIZE];
+        ok &= dev.read_block(base + i, &mut got).is_ok() && got == **want;
+    }
+    ok &= dev.write_run(last, &blocks[..2]) == Err(StorageError::OutOfRange);
+    drop(blocks);
     drop(run);
     check!(
-        "nvme: runs of commands in flight behind one doorbell answer every block's own bytes, and a run off the namespace is refused",
+        "nvme: runs of commands in flight behind one doorbell write and read every block's own bytes, and a run off the namespace is refused",
         ok
     );
     let h1 = crate::storage::DATA_START + 10;
@@ -1331,6 +1425,27 @@ pub fn log_read_times<H: VirtioHal, R: NvmeRegs>(
     if let Some((one, run, deep)) = dev.time_reads(start, &mut buf) {
         out(&alloc::format!(
             "[nvme] {} blocks: {} us one command per block, {} us in runs of {}, {} us {} runs in flight ({}x)",
+            RUN_PROOF_BLOCKS,
+            one / 1000,
+            run / 1000,
+            dev.run_blocks(),
+            deep / 1000,
+            dev.in_flight(),
+            one / deep.max(1)
+        ));
+    }
+}
+
+/// Time [`RUN_PROOF_BLOCKS`] blocks written three ways and format the boot's line (ADR-296).
+pub fn log_write_times<H: VirtioHal, R: NvmeRegs>(
+    dev: &mut Nvme<H, R>,
+    start: usize,
+    out: &mut dyn FnMut(&str),
+) {
+    let mut buf = alloc::vec![0u8; RUN_PROOF_BLOCKS * BLOCK_SIZE];
+    if let Some((one, run, deep)) = dev.time_writes(start, &mut buf) {
+        out(&alloc::format!(
+            "[nvme] {} blocks written: {} us one command per block, {} us in runs of {}, {} us {} runs in flight ({}x)",
             RUN_PROOF_BLOCKS,
             one / 1000,
             run / 1000,

@@ -260,3 +260,38 @@ fn passthrough_after_the_script_runs_out_is_untouched() {
     f.read_block(DATA_START + 1, &mut b2).unwrap();
     assert_eq!(b2, block(0x88));
 }
+
+/// ADR-296: a block lost from the middle of a run while the rest of it lands. The first block of
+/// the journal run (position 0) and of the home run (position 5) each go missing in turn.
+#[test]
+fn a_torn_run_at_either_stage_leaves_old_or_new() {
+    for (at, committed) in [(0, false), (5, true)] {
+        let mut dev = MemBlockDevice::new(BLOCKS);
+        dev.write_block(DATA_START, &block(0x11)).unwrap();
+        dev.write_block(DATA_START + 1, &block(0x22)).unwrap();
+        let mut script = die_at(at);
+        script[at] = Op::WriteTear;
+        let mut f = FaultInject::new(dev, script);
+        assert_eq!(
+            Journal::new().commit(&mut f, &two_updates()),
+            Err(StorageError::Device),
+            "pos {at}"
+        );
+        let mut dev = f.into_inner();
+        let mut second = [0u8; BLOCK_SIZE];
+        dev.read_block(DATA_START + 1, &mut second).unwrap();
+        let landed = if committed { block(0xBB) } else { block(0x22) };
+        assert_eq!(second, landed, "pos {at}: the other block of the run");
+        assert_eq!(Journal::new().recover(&mut dev), Ok(committed), "pos {at}");
+        let want = if committed {
+            [0xAA, 0xBB]
+        } else {
+            [0x11, 0x22]
+        };
+        for (i, seed) in want.into_iter().enumerate() {
+            let mut got = [0u8; BLOCK_SIZE];
+            dev.read_block(DATA_START + i, &mut got).unwrap();
+            assert_eq!(got, block(seed), "pos {at} home {i}");
+        }
+    }
+}

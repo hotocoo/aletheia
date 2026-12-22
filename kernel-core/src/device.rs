@@ -15,7 +15,7 @@
 use alloc::string::{String, ToString};
 
 use crate::spine::{CapEngine, CapToken, Decision, Target};
-use crate::storage::{BlockDevice, StorageError};
+use crate::storage::{BlockDevice, StorageError, BLOCK_SIZE};
 
 /// Why a guarded device operation was refused.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -104,6 +104,22 @@ impl<D: BlockDevice> DeviceGuard<D> {
         self.device.write_block(idx, buf).map_err(DeviceError::Io)
     }
 
+    /// Capability-gated run write (ADR-296): one authority check, then the device's own run write.
+    pub fn write_run(
+        &mut self,
+        engine: &CapEngine,
+        offered: &[CapToken],
+        start: usize,
+        blocks: &[&[u8; BLOCK_SIZE]],
+    ) -> Result<(), DeviceError> {
+        if !Self::authorized(engine, &self.write_action, offered) {
+            return Err(DeviceError::Denied);
+        }
+        self.device
+            .write_run(start, blocks)
+            .map_err(DeviceError::Io)
+    }
+
     /// Capability-gated durability barrier. Fail-closed: without `flush_action` the device is not touched.
     pub fn flush(&mut self, engine: &CapEngine, offered: &[CapToken]) -> Result<(), DeviceError> {
         if !Self::authorized(engine, &self.flush_action, offered) {
@@ -165,6 +181,16 @@ impl<D: BlockDevice> BlockDevice for AuthorizedDevice<'_, D> {
     fn read_run(&self, start: usize, out: &mut [u8]) -> Result<(), StorageError> {
         self.guard
             .read_run(self.engine, self.offered, start, out)
+            .map_err(device_error)
+    }
+
+    fn write_run(
+        &mut self,
+        start: usize,
+        blocks: &[&[u8; BLOCK_SIZE]],
+    ) -> Result<(), StorageError> {
+        self.guard
+            .write_run(self.engine, self.offered, start, blocks)
             .map_err(device_error)
     }
 }

@@ -85,6 +85,24 @@ impl<D: BlockDevice> BlockCache<D> {
         self.stats.set(s);
     }
 
+    /// Bring a cached copy of block `idx` in step with a write: `Some` is what the device
+    /// acknowledged, `None` a write it did not.
+    fn settle(&self, idx: usize, wrote: Option<&[u8]>) {
+        let mut slots = self.slots.borrow_mut();
+        if let Some(at) = slots.iter().position(|s| s.idx == idx) {
+            match wrote {
+                Some(buf) => slots[at].data.copy_from_slice(buf),
+                // The device's copy is unknown now: the next read must ask it. The slot is
+                // marked unused (an index no device has) rather than removed, so the vector
+                // never shrinks and the hand stays valid.
+                None => {
+                    slots[at].idx = usize::MAX;
+                    slots[at].referenced = false;
+                }
+            }
+        }
+    }
+
     /// Keep `buf` as block `idx`: a free slot while there is one, else the first slot the hand
     /// finds unreferenced (clearing reference bits as it passes).
     fn insert(&self, idx: usize, buf: &[u8]) {
@@ -178,18 +196,20 @@ impl<D: BlockDevice> BlockDevice for BlockCache<D> {
 
     fn write_block(&mut self, idx: usize, buf: &[u8]) -> Result<(), StorageError> {
         let wrote = self.dev.write_block(idx, buf);
-        let mut slots = self.slots.borrow_mut();
-        if let Some(at) = slots.iter().position(|s| s.idx == idx) {
-            match wrote {
-                Ok(()) => slots[at].data.copy_from_slice(buf),
-                // The device's copy is unknown now: the next read must ask it. The slot is
-                // marked unused (an index no device has) rather than removed, so the vector
-                // never shrinks and the hand stays valid.
-                Err(_) => {
-                    slots[at].idx = usize::MAX;
-                    slots[at].referenced = false;
-                }
-            }
+        self.settle(idx, wrote.is_ok().then_some(buf));
+        wrote
+    }
+
+    /// A failed run (ADR-296) names no block that is known: any subset may have landed, so every
+    /// cached copy in the run is dropped.
+    fn write_run(
+        &mut self,
+        start: usize,
+        blocks: &[&[u8; BLOCK_SIZE]],
+    ) -> Result<(), StorageError> {
+        let wrote = self.dev.write_run(start, blocks);
+        for (i, block) in blocks.iter().enumerate() {
+            self.settle(start + i, wrote.is_ok().then_some(&block[..]));
         }
         wrote
     }

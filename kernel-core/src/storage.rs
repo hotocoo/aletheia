@@ -89,6 +89,22 @@ pub trait BlockDevice {
         }
         Ok(())
     }
+
+    /// Write `blocks` to the run starting at `start` (ADR-296). The blocks of a run have NO order
+    /// among themselves: a device may move them in any order, and on `Err`, or across a crash, any
+    /// subset of them may have landed. A caller that needs one block on the medium before another
+    /// writes them in separate calls, with a flush between. A device that moves several blocks at
+    /// once overrides this; the default writes them one by one and stops at the first failure.
+    fn write_run(
+        &mut self,
+        start: usize,
+        blocks: &[&[u8; BLOCK_SIZE]],
+    ) -> Result<(), StorageError> {
+        for (i, block) in blocks.iter().enumerate() {
+            self.write_block(start + i, &block[..])?;
+        }
+        Ok(())
+    }
 }
 
 /// A `&mut D` is as good a device as a `D`. Without this, a suite that wants to keep using a device after
@@ -109,6 +125,13 @@ impl<D: BlockDevice + ?Sized> BlockDevice for &mut D {
     }
     fn read_run(&self, start: usize, out: &mut [u8]) -> Result<(), StorageError> {
         (**self).read_run(start, out)
+    }
+    fn write_run(
+        &mut self,
+        start: usize,
+        blocks: &[&[u8; BLOCK_SIZE]],
+    ) -> Result<(), StorageError> {
+        (**self).write_run(start, blocks)
     }
 }
 
@@ -134,6 +157,32 @@ fn le64(buf: &[u8], off: usize) -> u64 {
 
 fn put64(buf: &mut [u8], off: usize, v: u64) {
     buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
+}
+
+/// Write at most [`MAX_ENTRIES`] blocks, each stretch of consecutive indices as one run (ADR-296).
+/// A run's indices ascend by one, so it never names a block twice: two writes to one block stay in
+/// separate runs, in their order.
+fn write_runs<'a, D: BlockDevice>(
+    dev: &mut D,
+    writes: impl Iterator<Item = (usize, &'a [u8; BLOCK_SIZE])>,
+) -> Result<(), StorageError> {
+    let mut run: [&[u8; BLOCK_SIZE]; MAX_ENTRIES] = [&[0; BLOCK_SIZE]; MAX_ENTRIES];
+    let (mut start, mut len) = (0, 0);
+    for (idx, data) in writes {
+        if len > 0 && idx != start + len {
+            dev.write_run(start, &run[..len])?;
+            len = 0;
+        }
+        if len == 0 {
+            start = idx;
+        }
+        run[len] = data;
+        len += 1;
+    }
+    if len > 0 {
+        dev.write_run(start, &run[..len])?;
+    }
+    Ok(())
 }
 
 /// A write-ahead journal over a [`BlockDevice`]. Stateless beyond the device + a monotonic sequence;
@@ -167,9 +216,14 @@ impl Journal {
             }
         }
         // 1. Write the redo data into the journal area, then flush (the payload is now durable).
-        for (i, (_, data)) in updates.iter().enumerate() {
-            dev.write_block(JOURNAL_START + i, data)?;
-        }
+        // The slots are one run: the checksum covers them all and the record follows the flush.
+        write_runs(
+            dev,
+            updates
+                .iter()
+                .enumerate()
+                .map(|(i, (_, data))| (JOURNAL_START + i, data)),
+        )?;
         dev.flush()?;
 
         // 2. Build the checksummed commit record and write it to block 0, then flush — the pivot.
@@ -192,9 +246,8 @@ impl Journal {
         dev.flush()?;
 
         // 3. Apply each update to its home block, then flush. (Recovery would redo this idempotently.)
-        for (idx, data) in updates {
-            dev.write_block(*idx, data)?;
-        }
+        // Committed, so order among them is free: recovery redoes every one from the journal.
+        write_runs(dev, updates.iter().map(|(idx, data)| (*idx, data)))?;
         dev.flush()?;
         Ok(())
     }
@@ -229,13 +282,11 @@ impl Journal {
             return Ok(false); // torn commit record or torn journal → uncommitted, roll back
         }
         // Valid commit → replay the journal into the home blocks (idempotent).
-        for (i, b) in payload.iter().enumerate() {
-            let idx = le64(&rec, OFF_INDICES + i * 8) as usize;
-            if idx < DATA_START || idx >= n {
-                return Err(StorageError::OutOfRange);
-            }
-            dev.write_block(idx, b)?;
+        let home = |i: usize| le64(&rec, OFF_INDICES + i * 8) as usize;
+        if (0..count).any(|i| home(i) < DATA_START || home(i) >= n) {
+            return Err(StorageError::OutOfRange);
         }
+        write_runs(dev, payload.iter().enumerate().map(|(i, b)| (home(i), b)))?;
         dev.flush()?;
         self.seq = le64(&rec, OFF_SEQ);
         Ok(true)

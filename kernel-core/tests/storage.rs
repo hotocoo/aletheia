@@ -383,3 +383,74 @@ fn every_refusal_leaves_the_device_image_byte_identical() {
         "INV-STORE-ERR-4: a refused transaction wrote something"
     );
 }
+
+/// Every write between two flushes, as one set: what a device that reorders a run may hold.
+struct Epochs {
+    now: MemBlockDevice,
+    epochs: Vec<Vec<(usize, [u8; BLOCK_SIZE])>>,
+}
+
+impl BlockDevice for Epochs {
+    fn num_blocks(&self) -> usize {
+        self.now.num_blocks()
+    }
+    fn read_block(&self, idx: usize, buf: &mut [u8]) -> Result<(), StorageError> {
+        self.now.read_block(idx, buf)
+    }
+    fn write_block(&mut self, idx: usize, buf: &[u8]) -> Result<(), StorageError> {
+        let mut b = [0u8; BLOCK_SIZE];
+        b.copy_from_slice(buf);
+        self.epochs.last_mut().expect("epoch").push((idx, b));
+        self.now.write_block(idx, buf)
+    }
+    fn flush(&mut self) -> Result<(), StorageError> {
+        self.epochs.push(Vec::new());
+        Ok(())
+    }
+}
+
+/// ADR-296: the blocks of a run complete in any order. For every flush-delimited stretch of a
+/// commit and every SUBSET of its writes, on top of everything flushed before it, recovery yields
+/// the old transaction's state or the new one's, never a mixture. An earlier committed record is
+/// still on the device, as it is in real life.
+#[test]
+fn any_subset_of_an_unflushed_run_is_never_half_a_transaction() {
+    // Two consecutive homes, a gap, two more: two home runs, and one journal run of four.
+    let homes = [0, 1, 3, 4].map(|i| DATA_START + i);
+    let old = homes.map(|h| (h, blk(h as u8)));
+    let new = homes.map(|h| (h, blk(h as u8 ^ 0xFF)));
+    let mut dev = Epochs {
+        now: MemBlockDevice::new(DATA_START + 5),
+        epochs: vec![Vec::new()],
+    };
+    let mut journal = Journal::new();
+    journal.commit(&mut dev, &old).expect("old");
+    let mut disk = dev.now.snapshot();
+    dev.epochs = vec![Vec::new()];
+    journal.commit(&mut dev, &new).expect("new");
+    let sizes: Vec<usize> = dev.epochs.iter().map(Vec::len).collect();
+    assert_eq!(sizes, [4, 1, 4, 0], "payload, record, homes, each flushed");
+
+    for (e, epoch) in dev.epochs.iter().enumerate() {
+        for subset in 0..1u32 << epoch.len() {
+            let mut crashed = MemBlockDevice::new(DATA_START + 5);
+            crashed.restore(&disk);
+            for (k, (idx, data)) in epoch.iter().enumerate() {
+                if subset & (1 << k) != 0 {
+                    crashed.poke(*idx, *data);
+                }
+            }
+            Journal::new().recover(&mut crashed).expect("recover");
+            let holds = |want: &[(usize, [u8; BLOCK_SIZE])]| {
+                want.iter().all(|(h, data)| crashed.snapshot()[*h] == *data)
+            };
+            assert!(
+                holds(&old) || holds(&new),
+                "epoch {e} subset {subset:#b}: half a transaction"
+            );
+        }
+        for (idx, data) in epoch {
+            disk[*idx] = *data;
+        }
+    }
+}

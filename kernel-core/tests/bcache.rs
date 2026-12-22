@@ -380,3 +380,34 @@ fn run_reads_answer_what_block_reads_answer() {
     let mut bad = vec![0u8; BLOCK_SIZE + 1];
     assert!(cached.read_run(start, &mut bad).is_err());
 }
+
+/// ADR-296: a run write that fails part-way leaves no cached copy of any block it named, and one
+/// that succeeds updates the cached copies.
+#[test]
+fn a_run_write_keeps_the_cache_in_step_with_the_device() {
+    use kernel_core::faultdev::{FaultInject, Op};
+    use kernel_core::storage::MemBlockDevice;
+    // The middle block of the second run is refused; the blocks around it land.
+    let script = [
+        [Op::ReadOk; 3].as_slice(),
+        &[Op::WriteOk; 3],
+        &[Op::WriteOk, Op::WriteTear, Op::WriteOk],
+    ]
+    .concat();
+    let mut cache = BlockCache::new(FaultInject::new(MemBlockDevice::new(8), script), 4);
+    let mut buf = [0u8; BLOCK_SIZE];
+    for i in 0..3 {
+        cache.read_block(i, &mut buf).unwrap();
+    }
+    for (value, ok) in [(1u8, true), (2, false)] {
+        let block = [value; BLOCK_SIZE];
+        assert_eq!(cache.write_run(0, &[&block; 3]).is_ok(), ok);
+        for (i, on_disk) in [value, if ok { value } else { 1 }, value]
+            .iter()
+            .enumerate()
+        {
+            cache.read_block(i, &mut buf).unwrap();
+            assert_eq!(buf, [*on_disk; BLOCK_SIZE], "block {i} after write {value}");
+        }
+    }
+}

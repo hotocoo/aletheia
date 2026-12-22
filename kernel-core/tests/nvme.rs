@@ -6,7 +6,7 @@ use kernel_core::nvme::{
     device_suite, fallback_suite, interrupt_suite, Nvme, NvmeRegs, REG_ACQ, REG_AQA, REG_ASQ,
     REG_CAP, REG_CC, REG_CSTS, REG_DOORBELL_BASE, REG_INTMS, REG_VS,
 };
-use kernel_core::storage::{BlockDevice, StorageError, BLOCK_SIZE};
+use kernel_core::storage::{BlockDevice, Journal, StorageError, BLOCK_SIZE, DATA_START};
 use kernel_core::virtioblk::VirtioHal;
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1222,4 +1222,138 @@ fn a_run_completes_through_the_wait_with_several_in_flight() {
     sim.st.borrow_mut().f.drop_io = true;
     assert_eq!(dev.read_run(0, &mut out), Err(StorageError::Device));
     assert!(dev.is_wedged());
+}
+
+// --- Runs written in flight (ADR-296) -------------------------------------------------------------
+
+fn write_pattern_run(
+    dev: &mut Nvme<HostHal, &Sim>,
+    start: usize,
+    blocks: usize,
+    salt: usize,
+) -> Result<(), StorageError> {
+    let data: Vec<_> = (0..blocks).map(|i| pattern(start + i + salt)).collect();
+    dev.write_run(start, &data.iter().collect::<Vec<_>>())
+}
+
+/// Which blocks of `start..start + blocks` hold the `salt` pattern, read one command each.
+fn landed(dev: &Nvme<HostHal, &Sim>, start: usize, blocks: usize, salt: usize) -> Vec<bool> {
+    let mut one = [0u8; BLOCK_SIZE];
+    (start..start + blocks)
+        .map(|i| {
+            dev.read_block(i, &mut one).expect("read");
+            one == pattern(i + salt)
+        })
+        .collect()
+}
+
+#[test]
+fn a_run_is_written_several_commands_to_a_doorbell_under_every_bound() {
+    for (mdts, mqes, per, commands, doorbells) in
+        [(0u8, 63u64, 8, 6, 2), (1, 63, 2, 24, 6), (0, 1, 8, 6, 6)]
+    {
+        let g = Geometry {
+            mdts,
+            mqes,
+            ..Geometry::healthy(9, GATE_BLOCKS)
+        };
+        let f = Faults {
+            reverse: true,
+            ..Default::default()
+        };
+        let sim = Sim::new(g, f);
+        let mut dev = patterned(&sim);
+        write_pattern_run(&mut dev, 3, 48, 100).expect("run");
+        {
+            let s = sim.st.borrow();
+            assert_eq!((s.io_commands, s.io_doorbells), (commands, doorbells));
+            assert_eq!(s.pages, vec![per; commands]);
+        }
+        assert!(landed(&dev, 3, 48, 100).iter().all(|&b| b), "mdts {mdts}");
+        assert!(landed(&dev, 0, 3, 0).iter().all(|&b| b), "before the run");
+        assert!(landed(&dev, 51, 2, 0).iter().all(|&b| b), "after the run");
+        assert!(sim.st.borrow().violations.is_empty());
+    }
+}
+
+/// An error on the second of four commands: the run fails, the other three of its batch landed
+/// (a torn run is not a prefix), and no later batch is posted.
+#[test]
+fn a_failed_write_command_tears_the_run_and_posts_nothing_more() {
+    let sim = Sim::new(Geometry::healthy(9, GATE_BLOCKS), Faults::default());
+    let mut dev = patterned(&sim);
+    sim.st.borrow_mut().f.fail_nth = 2;
+    assert_eq!(
+        write_pattern_run(&mut dev, 0, 40, 100),
+        Err(StorageError::Device)
+    );
+    assert!(!dev.is_wedged());
+    assert_eq!(sim.st.borrow().io_commands, 4);
+    let got = landed(&dev, 0, 40, 100);
+    let want: Vec<bool> = (0..40).map(|i| i < 8 || (16..32).contains(&i)).collect();
+    assert_eq!(got, want);
+}
+
+#[test]
+fn a_lost_write_completion_wedges_and_an_unmarked_controller_is_not_written() {
+    let sim = Sim::new(Geometry::healthy(9, GATE_BLOCKS), Faults::default());
+    let mut dev = patterned(&sim);
+    sim.st.borrow_mut().f.drop_nth = 2;
+    assert_eq!(
+        write_pattern_run(&mut dev, 0, 32, 100),
+        Err(StorageError::Device)
+    );
+    assert!(dev.is_wedged());
+    let doorbells = sim.st.borrow().io_doorbells;
+    assert!(write_pattern_run(&mut dev, 0, 32, 100).is_err());
+    assert!(dev.flush().is_err());
+    assert_eq!(sim.st.borrow().io_doorbells, doorbells);
+
+    let g = Geometry {
+        scratch: false,
+        ..Geometry::healthy(9, GATE_BLOCKS)
+    };
+    let sim = Sim::new(g, Faults::default());
+    let mut dev = unsafe { Nvme::<HostHal, &Sim>::init(&sim) }
+        .expect("init")
+        .0;
+    assert!(write_pattern_run(&mut dev, 0, 8, 100).is_err());
+    assert_eq!(sim.st.borrow().io_commands, 0);
+}
+
+/// The journal over this driver, with each of its write commands failed in turn: recovery leaves
+/// the old state or the new one.
+#[test]
+fn a_commit_torn_at_any_nvme_command_recovers_whole() {
+    let updates = |v: u8| -> Vec<(usize, [u8; BLOCK_SIZE])> {
+        (0..20)
+            .map(|i| (DATA_START + i, [v + i as u8; BLOCK_SIZE]))
+            .collect()
+    };
+    let (old, new) = (updates(1), updates(101));
+    for nth in 1.. {
+        let sim = Sim::new(Geometry::healthy(9, GATE_BLOCKS), Faults::default());
+        let mut dev = unsafe { Nvme::<HostHal, &Sim>::init(&sim) }
+            .expect("init")
+            .0;
+        Journal::new().commit(&mut dev, &old).expect("old");
+        {
+            let mut s = sim.st.borrow_mut();
+            s.io_commands = 0;
+            s.f.fail_nth = nth;
+        }
+        let res = Journal::new().commit(&mut dev, &new);
+        sim.st.borrow_mut().f.fail_nth = 0;
+        if res.is_ok() {
+            assert!(nth > 7, "the sweep never reached the home writes");
+            break;
+        }
+        Journal::new().recover(&mut dev).expect("recover");
+        let holds = |want: &[(usize, [u8; BLOCK_SIZE])]| {
+            let mut got = [0u8; BLOCK_SIZE];
+            want.iter()
+                .all(|(h, data)| dev.read_block(*h, &mut got).is_ok() && got == *data)
+        };
+        assert!(holds(&old) || holds(&new), "command {nth}: half applied");
+    }
 }

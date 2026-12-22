@@ -371,6 +371,10 @@ pub fn nvme_selftest() -> Result<u32, (u32, &'static str)> {
     kernel_core::nvme::log_read_times(&dev, kernel_core::storage::DATA_START + 30, &mut |l| {
         kprintln!("{}", l)
     });
+    // Run writes too (ADR-296), over what the blocks already hold.
+    kernel_core::nvme::log_write_times(&mut dev, kernel_core::storage::DATA_START + 30, &mut |l| {
+        kprintln!("{}", l)
+    });
     // Then the same controller's completions wake the CPU, or a polled fallback that is named,
     // counted and printed, never silent (ADR-264). An armed vector that never fires still fails.
     let verdict = match fallback {
