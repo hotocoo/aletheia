@@ -237,6 +237,17 @@ def echoes(word, name):
     enter()
     check('\n' + word in log_text()[mark:].replace('\r', ''), name)
 
+def interrupts(name):
+    # `draw nap` only sleeps, so nothing but Ctrl-C ends it inside the wait (ADR-303).
+    mark = len(log_text())
+    typed('run draw nap')
+    enter()
+    on = wait_new(mark, 'a blocking run is on')
+    press('ctrl', 'c')
+    ended = on and wait_new(mark, 'interrupted by the operator')
+    check(ended, name)
+    if not ended:
+        wait_new(mark, 'draw exited')  # the sleep budget ends it, so later steps still run
 text = log_text()
 if empty:
     check('nothing connected (skipped)' in text and 'USB controller kept: no keyboard yet' in text,
@@ -255,6 +266,7 @@ if desktop:
     typed('echo Desk')
     enter()
     check('\nDesk' in log_text()[mark:].replace('\r', ''), 'desktop: USB keys reach the terminal window')
+    interrupts('desktop: Ctrl-C on the USB keyboard ends a blocking run from the terminal window')
     press('alt', 'tab')
     time.sleep(0.5)
     mark = len(log_text())
@@ -296,6 +308,7 @@ elif not empty:
     after = log_text()[mark:]
     check('hello' in after and '[D' not in after,
           'usb: an arrow key edits the line, and a later command reads back what an earlier one wrote')
+    interrupts('usb: Ctrl-C ends a blocking run')
 
     unplug()
 

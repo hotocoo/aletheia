@@ -163,6 +163,10 @@ impl ConsoleRing {
     ///
     /// Returns whether the sequence was accepted.
     pub fn push_seq(&mut self, bytes: &[u8]) -> bool {
+        // A watched Ctrl-C is not stored, so a full ring hears it from a keyboard too (ADR-303).
+        if self.watching && bytes == [crate::shell::CTRL_C] {
+            return self.push(crate::shell::CTRL_C);
+        }
         // A decoded key is data: it may not take the terminator's slot either.
         if bytes.len() > DATA_CAPACITY.saturating_sub(self.len) {
             self.dropped = self.dropped.saturating_add(bytes.len() as u64);
@@ -410,6 +414,11 @@ mod tests {
         assert!(r.take_interrupt());
         assert!(!r.take_interrupt());
         assert_eq!((r.pop(), r.pop(), r.pop()), (Some(b'a'), Some(b'b'), None));
+        // A decoded keyboard key is offered as a sequence, and a full ring hears that one too.
+        while r.push(b'x') {}
+        assert!(r.push_seq(&[crate::shell::CTRL_C]));
+        assert!(r.take_interrupt());
+        while r.pop().is_some() {}
         // A line that lost bytes still ends in a cancel, which is not an interrupt.
         for _ in 0..DATA_CAPACITY + 1 {
             r.push(b'x');

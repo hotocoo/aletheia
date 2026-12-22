@@ -333,6 +333,24 @@ press(['ret'])
 wait_for('commands:', timeout=30)
 answered = 'commands:' in log_text()[mark:]
 check(answered, 'keyboard: `help` typed on the virtio keyboard was answered by the console')
+
+# Ctrl-C from the virtio keyboard ends a blocking run started in the terminal window (ADR-303).
+# `draw nap` only sleeps, so nothing but the chord ends it inside the wait. Each key waits for its
+# echo: a burst longer than the device's queue is dropped by the device while the console repaints.
+mark = len(log_text())
+line = 'run draw nap'
+for i, c in enumerate(line):
+    press(['spc' if c == ' ' else c])
+    end = time.time() + 30
+    while time.time() < end and line[:i + 1] not in log_text()[mark:]:
+        time.sleep(0.05)
+press(['ret'])
+on = wait_for('a blocking run is on', timeout=30)
+press(['ctrl', 'c'])
+ended = on and wait_for('interrupted by the operator', timeout=30)
+check(ended, 'keyboard: Ctrl-C on the virtio keyboard ends a blocking run from the terminal window')
+if not ended:
+    wait_for('draw exited', timeout=90)  # let the run's sleep budget end it, so later steps run
 chunk, facts6 = run_input()
 term_line = TERM_RE.search(chunk)
 win = WIN_RE.search(chunk)

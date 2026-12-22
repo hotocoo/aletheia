@@ -141,6 +141,19 @@ eventually(lambda o: 'cursor: (320, 120) shown' in o, 'the pointer move')
 send([{'type':'btn','data':{'button':'left','down':True}}]); send([{'type':'btn','data':{'button':'left','down':False}}])
 eventually(lambda o: re.search(r'focus: surface \d+ \(0 queued\)',o) is not None, 'the click')
 keys('help\n'); assert wait('commands:',30)
+# Ctrl-C from the virtio keyboard ends a blocking run started in the terminal window (ADR-303).
+# `draw nap` only sleeps, so nothing but the chord ends it inside the wait.
+# Each key waits for its echo: a burst longer than the device's queue is dropped by the device.
+n=len(txt()); line='run draw nap'
+for i,c in enumerate(line):
+    keys(c)
+    end=time.time()+30
+    while time.time()<end and line[:i+1] not in txt()[n:]: time.sleep(.05)
+keys('\n'); assert wait('a blocking run is on',30), 'the blocking run did not start'
+def chord(down, ks):
+    send([{'type':'key','data':{'down':down,'key':{'type':'qcode','data':k}}} for k in ks])
+chord(True,['ctrl','c']); chord(False,['c','ctrl'])
+assert wait('interrupted by the operator',30), 'Ctrl-C on the virtio keyboard did not end the run'
 # Exercise a desktop-only action through the real keyboard path; Alt+F9 must be consumed by the desktop.
 send([{'type':'key','data':{'down':True,'key':{'type':'qcode','data':'alt'}}},{'type':'key','data':{'down':True,'key':{'type':'qcode','data':'f9'}}},{'type':'key','data':{'down':False,'key':{'type':'qcode','data':'f9'}}},{'type':'key','data':{'down':False,'key':{'type':'qcode','data':'alt'}}}])
 eventually(lambda o: 'windows:' in o, 'the window set after Alt+F9')

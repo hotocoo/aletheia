@@ -373,6 +373,12 @@ pub fn watch_interrupt(on: bool) {
     // SAFETY: written once before interrupts are first enabled.
     if on && unsafe { ARMED } {
         crate::kprintln!("{}", kernel_core::jobs::RUNNING_NOTICE);
+        // The terminal window is told too (ADR-303).
+        #[cfg(feature = "interactive")]
+        {
+            crate::desktop::term_write(kernel_core::jobs::RUNNING_NOTICE.as_bytes());
+            crate::desktop::term_write(b"\n");
+        }
     }
 }
 
@@ -381,6 +387,15 @@ pub fn watch_interrupt(on: bool) {
 pub fn interrupt_typed() -> bool {
     while let Some(b) = console::getc() {
         type_byte(b);
+    }
+    // Nothing else pumps the desktop while a run holds the console (ADR-303): pump it here, and
+    // offer the ring what was typed at its terminal window, under the ring's own Ctrl-C rule.
+    #[cfg(feature = "interactive")]
+    {
+        crate::desktop::tick_pump();
+        while let Some(b) = crate::desktop::term_getc() {
+            type_byte(b);
+        }
     }
     // SAFETY: as `watch_interrupt`.
     unsafe { (*core::ptr::addr_of_mut!(RING)).take_interrupt() }

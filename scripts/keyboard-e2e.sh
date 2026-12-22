@@ -252,6 +252,19 @@ after = log_text()[mark:]
 check('hello' in after and 'unknown command' not in after,
       'keyboard: Home and Delete repair a line typed wrongly at its start')
 
+# 11 - Ctrl-C ends a blocking run (ADR-303). `draw nap` only sleeps, so nothing but the chord ends
+# it inside the wait.
+mark = len(log_text())
+typed('run draw nap')
+enter()
+end = time.time() + 30
+while time.time() < end and 'a blocking run is on' not in log_text()[mark:]:
+    time.sleep(0.25)
+press(['ctrl', 'c'])
+end = time.time() + 30
+while time.time() < end and 'interrupted by the operator' not in log_text()[mark:]:
+    time.sleep(0.25)
+check('interrupted by the operator' in log_text()[mark:], 'keyboard: Ctrl-C ends a blocking run')
 typed('halt')
 enter()
 

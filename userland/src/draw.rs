@@ -5,7 +5,9 @@
 //! (ADR-217), and a click also parks the bar there. Given `once` it shows one frame and exits with the frame
 //! count; given `poll` it asks for input once and exits 7 if refused (no window), else 8.
 //! Given `colour` it draws the same scene in colour (ADR-218): red, green and blue bands with a
-//! white frame and bar. Otherwise it animates until the operator quits it, kills it or closes its
+//! white frame and bar. Given `nap` it opens no window and only sleeps, so a blocking
+//! run of it stays on until the operator ends it (ADR-303) or the run's sleep budget does.
+//! Otherwise it animates until the operator quits it, kills it or closes its
 //! window.
 #![no_std]
 #![no_main]
@@ -18,6 +20,8 @@ const H: u32 = 96;
 const BYTES: usize = (W * H / 8) as usize;
 /// Frames between presents' busy work, so the bar moves at a visible pace under emulation.
 const SPIN: u32 = 20_000;
+/// One sleep of `draw nap`; it repeats until the run ends it.
+const NAP_NS: u64 = 1_000_000_000;
 
 /// The frame, in `.bss` (two pages): where `SYS_PRESENT` requires it to be.
 static mut FRAME: [u8; BYTES] = [0; BYTES];
@@ -79,6 +83,11 @@ pub unsafe extern "C" fn _start(args: *const u8, len: usize) -> ! {
     let arg = unsafe { core::slice::from_raw_parts(args, len) };
     if arg == b"poll" {
         sys::exit(if sys::poll_input().is_err() { 7 } else { 8 });
+    }
+    if arg == b"nap" {
+        loop {
+            sys::sleep_ns(NAP_NS);
+        }
     }
     let once = arg == b"once";
     let in_colour = arg == b"colour";
