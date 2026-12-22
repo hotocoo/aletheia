@@ -151,6 +151,8 @@ pub struct Job<S> {
     pub weight: u32,
     /// It gets no turn before the clock reads this (ADR-287); 0 when it is not sleeping.
     pub wake_ns: u64,
+    /// What `start` handed it to write with (ADR-300); `None` writes nothing.
+    pub writes: Option<crate::progout::JobWrites>,
     /// Virtual time it has used: the lowest runs next.
     pass: u64,
 }
@@ -248,6 +250,7 @@ impl<S> Jobs<S> {
             admission,
             weight: DEFAULT_WEIGHT,
             wake_ns: 0,
+            writes: None,
             pass,
         });
         Ok(id)
@@ -290,6 +293,13 @@ impl<S> Jobs<S> {
             return Err(Some(job.weight));
         }
         Ok(core::mem::replace(&mut job.weight, weight))
+    }
+
+    /// Hand job `id` what it may write with (ADR-300); nothing happens for no such job.
+    pub fn hand_writes(&mut self, id: u32, writes: crate::progout::JobWrites) {
+        if let Some(job) = self.jobs.iter_mut().flatten().find(|j| j.id == id) {
+            job.writes = Some(writes);
+        }
     }
 
     /// Take a job out (it ended, or the operator killed it).

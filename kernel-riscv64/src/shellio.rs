@@ -97,6 +97,10 @@ impl ShellHost for Host {
     ) -> Result<u32, &'static str> {
         crate::usermode::start_program_live(name, program, args)
     }
+    fn hand_job_writes(&self, id: u32, writes: kernel_core::progout::JobWrites) {
+        crate::usermode::hand_job_writes_live(id, writes)
+    }
+
     fn jobs_live(&self) -> bool {
         crate::usermode::jobs_live()
     }

@@ -1120,7 +1120,9 @@ impl ShellHost for JobHost {
         args: &[u8],
     ) -> Result<u32, &'static str> {
         // The arguments say how many turns the job lasts.
-        let turns = core::str::from_utf8(args).ok().and_then(|a| a.parse().ok());
+        let turns = core::str::from_utf8(args)
+            .ok()
+            .and_then(|a| a.split_whitespace().next()?.parse().ok());
         self.0
             .borrow_mut()
             .add(
@@ -1130,18 +1132,25 @@ impl ShellHost for JobHost {
             )
             .map_err(|_| "every background place is taken")
     }
+    fn hand_job_writes(&self, id: u32, writes: kernel_core::progout::JobWrites) {
+        self.0.borrow_mut().hand_writes(id, writes);
+    }
     fn jobs_live(&self) -> bool {
         !self.0.borrow().is_empty()
     }
     fn tick_jobs(
         &self,
-        _services: &mut dyn kernel_core::progout::ProgramServices,
+        services: &mut dyn kernel_core::progout::ProgramServices,
         ended: &mut dyn FnMut(u32, &kernel_core::jobs::JobName, &kernel_core::shell::ProgramRun),
     ) {
         let mut jobs = self.0.borrow_mut();
         let Some(job) = jobs.next_turn(0) else { return };
         job.slot -= 1;
         if job.slot == 0 {
+            // As a program's last act: replace `note`, if it was handed that (ADR-300).
+            use kernel_core::progout::{JobTurn, ProgramServices};
+            let writes = job.writes.as_mut();
+            JobTurn { services, writes }.write_object("note", b"by the job");
             let id = job.id;
             let job = jobs.take(id).unwrap();
             let run = kernel_core::shell::ProgramRun {
@@ -2326,4 +2335,135 @@ fn a_run_reaches_only_the_destination_its_operator_typed() {
         assert_eq!(run.net_recv(&mut [0; 4]), u64::MAX);
     }
     assert_eq!(port.dialled.len(), 1);
+}
+
+/// ADR-300: a background job writes what `start` named, as the operator who started it and only
+/// while that operator is at the console.
+#[test]
+fn a_background_job_writes_only_what_it_was_handed_while_its_operator_is_there() {
+    use kernel_core::login::Role;
+    use kernel_core::progout::{JobTurn, JobWrites, ProgramServices};
+    use kernel_core::shell::{JobServices, MAX_RUN_WRITES};
+    let mut dev = device();
+    Filesystem::format(&mut dev).unwrap();
+    let mut fs = Filesystem::mount(&mut dev).unwrap();
+    fs.create(&mut dev, "other", b"old").unwrap();
+    assert!(JobWrites::new("  ", None, Role::Admin).is_none());
+    assert!(JobWrites::new(&"a".repeat(257), None, Role::Admin).is_none());
+    let mut w = JobWrites::new("plan .users", Some("ada"), Role::Operator).unwrap();
+    let write = |fs: &mut Filesystem,
+                 dev: &mut MemBlockDevice,
+                 (user, role, locked): (Option<&str>, Role, bool),
+                 w: Option<&mut JobWrites>,
+                 name: &str| {
+        let mut services = JobServices {
+            fs,
+            dev,
+            user,
+            role,
+            locked,
+            wrote: None,
+        };
+        let ok = JobTurn {
+            services: &mut services,
+            writes: w,
+        }
+        .write_object(name, b"new");
+        assert_eq!(ok, services.wrote.is_some());
+        ok
+    };
+    let ada = (Some("ada"), Role::Operator, false);
+    // Before `plan` exists nobody owns it, so only the console's own check can refuse these.
+    for gone in [
+        (Some("ada"), Role::Operator, true),
+        (Some("bob"), Role::Operator, false),
+        (None, Role::Admin, false),
+        (Some("ada"), Role::Viewer, false),
+    ] {
+        assert!(!write(&mut fs, &mut dev, gone, Some(&mut w), "plan"));
+    }
+    assert!(write(&mut fs, &mut dev, ada, Some(&mut w), "plan"));
+    assert!(!write(&mut fs, &mut dev, ada, Some(&mut w), "other"));
+    assert!(!write(&mut fs, &mut dev, ada, Some(&mut w), ".users"));
+    assert!(
+        !write(&mut fs, &mut dev, ada, None, "plan"),
+        "handed nothing"
+    );
+    // Even over services that would write, a job with no entry does not.
+    let mut run = kernel_core::shell::RunServices::new(
+        &mut fs,
+        &mut dev,
+        Role::Operator,
+        Some("ada"),
+        "plan",
+    );
+    let mut turn = JobTurn {
+        services: &mut run,
+        writes: None,
+    };
+    assert!(!turn.write_object("plan", b"new"));
+    // Removed: the name was granted, so it is made again. Renamed: the new name was not.
+    // (`mv` is a copy and a removal.)
+    fs.create(&mut dev, "moved", b"new").unwrap();
+    fs.remove(&mut dev, "plan").unwrap();
+    assert!(write(&mut fs, &mut dev, ada, Some(&mut w), "plan"));
+    assert!(!write(&mut fs, &mut dev, ada, Some(&mut w), "moved"));
+    // The count lasts as long as the job, not one turn.
+    for _ in 2..MAX_RUN_WRITES {
+        assert!(write(&mut fs, &mut dev, ada, Some(&mut w), "plan"));
+    }
+    assert!(!write(&mut fs, &mut dev, ada, Some(&mut w), "plan"));
+    assert_eq!(w.wrote, MAX_RUN_WRITES);
+    assert_eq!(fs.read(&dev, "other").unwrap(), b"old");
+}
+
+/// ADR-300: the console hands a started job its line's words, the write is reported as it happens,
+/// and a job that was not named `note` leaves it alone.
+#[test]
+fn start_hands_a_job_the_objects_on_its_line() {
+    use kernel_core::elf::{build, hello_code, Machine};
+    let mut dev = device();
+    Filesystem::format(&mut dev).unwrap();
+    let mut fs = Filesystem::mount(&mut dev).unwrap();
+    let image = build(PROGRAM_TARGET, hello_code(Machine::Aarch64));
+    fs.create(&mut dev, "hello", &image).unwrap();
+    for (line, wrote) in [
+        ("start hello 1 other\r", false),
+        ("start hello 1 note\r", true),
+    ] {
+        let host = JobHost(Default::default());
+        let _ = fs.remove(&mut dev, "note");
+        let mut feed = line.bytes();
+        let mut log = String::new();
+        let mut idle = 0;
+        shell::run_loop_serviced(
+            &host,
+            &mut fs,
+            &mut dev,
+            &mut || {
+                feed.next().or_else(|| {
+                    // One idle pass for the job's turn, then end the session.
+                    idle += 1;
+                    if idle == 1 {
+                        None
+                    } else {
+                        feed = "halt\r".bytes();
+                        feed.next()
+                    }
+                })
+            },
+            &mut |s| log.push_str(s),
+            &mut |_, _, _, _| false,
+            &mut shell::BrowserHooks {
+                take_navigation: &mut || None,
+                show_page: &mut |_| {},
+            },
+        );
+        assert_eq!(fs.read(&dev, "note").is_ok(), wrote, "{log}");
+        assert_eq!(
+            log.contains("jobs: a background program wrote note"),
+            wrote,
+            "{log}"
+        );
+    }
 }

@@ -1099,6 +1099,9 @@ pub trait ShellHost {
     ) -> Result<u32, &'static str> {
         Err("this machine cannot start a program from the console")
     }
+    /// Hand background job `id` what it may write with (ADR-300). A target that keeps no jobs
+    /// drops it, and the job writes nothing.
+    fn hand_job_writes(&self, _id: u32, _writes: crate::progout::JobWrites) {}
     /// Whether any background program is still running (ADR-213).
     fn jobs_live(&self) -> bool {
         false
@@ -1886,10 +1889,10 @@ fn start_program(
     args: &[u8],
     bytes: &[u8],
     out: &mut dyn FnMut(&str),
-) {
+) -> Option<u32> {
     let Some(target) = host.program_target() else {
         out("start: this machine cannot start a program from the console");
-        return;
+        return None;
     };
     let program = match crate::elf::judge(bytes, target) {
         Ok(p) => p,
@@ -1900,11 +1903,11 @@ fn start_program(
                 name,
                 m
             );
-            return;
+            return None;
         }
         Err(r) => {
             outf!(out, "start refused: {}: {}", name, r.describe());
-            return;
+            return None;
         }
     };
     let before = crate::mlsched::resident::stats().unwrap_or_default();
@@ -1920,8 +1923,12 @@ fn start_program(
                 after.elevated - before.elevated,
                 after.abstain - before.abstain
             );
+            Some(id)
         }
-        Err(why) => outf!(out, "start: {}: {}", name, why),
+        Err(why) => {
+            outf!(out, "start: {}: {}", name, why);
+            None
+        }
     }
 }
 
@@ -1997,11 +2004,14 @@ pub fn apply_settings<H: ShellHost, D: BlockDevice>(
     for name in s.autostarts() {
         let name = name.as_str();
         match fs.read(dev, name) {
-            Ok(bytes) => start_program(host, name, b"", &bytes, &mut |l: &str| {
-                out("settings: ");
-                out(l);
-                out("\r\n");
-            }),
+            // Nothing was typed after the name, so an autostarted program is handed no writes.
+            Ok(bytes) => {
+                start_program(host, name, b"", &bytes, &mut |l: &str| {
+                    out("settings: ");
+                    out(l);
+                    out("\r\n");
+                });
+            }
             Err(e) => outf!(
                 out,
                 "settings: autostart {} not started ({})\r\n",
@@ -2311,6 +2321,59 @@ fn destination(line: &str) -> Option<crate::progsock::Destination> {
         let port = port.parse::<u16>().ok().filter(|&p| p != 0)?;
         Some(crate::progsock::Destination { ip, port })
     })
+}
+
+/// The namespace as the background jobs see it between two lines of the console (ADR-300): they
+/// read what a foreground program reads, and write only through what `start` handed them, only
+/// while the operator who started them is the one at this console.
+pub struct JobServices<'a, D: BlockDevice> {
+    pub fs: &'a mut Filesystem,
+    pub dev: &'a mut D,
+    /// Who is at the console now, and what they may do.
+    pub user: Option<&'a str>,
+    pub role: crate::login::Role,
+    pub locked: bool,
+    /// The object the last write replaced, for the console to report.
+    pub wrote: Option<crate::jobs::JobName>,
+}
+
+impl<D: BlockDevice> crate::progout::ProgramServices for JobServices<'_, D> {
+    fn read_object(&mut self, name: &str, out: &mut [u8]) -> Result<usize, crate::fs::FsError> {
+        let (fs, dev) = (&*self.fs, &*self.dev);
+        crate::progout::FsServices { fs, dev }.read_object(name, out)
+    }
+
+    fn next_object(
+        &mut self,
+        after: &str,
+        name: &mut [u8; crate::fs::MAX_NAME],
+    ) -> Result<Option<(usize, u64)>, crate::fs::FsError> {
+        let (fs, dev) = (&*self.fs, &*self.dev);
+        crate::progout::FsServices { fs, dev }.next_object(after, name)
+    }
+
+    fn write_for(
+        &mut self,
+        writes: &mut crate::progout::JobWrites,
+        name: &str,
+        bytes: &[u8],
+    ) -> bool {
+        // A job writes as its operator: with nobody, or somebody else, at the console it does not.
+        if self.locked
+            || writes.role != self.role
+            || writes.user.as_ref().map(|u| u.as_str()) != self.user
+        {
+            return false;
+        }
+        let mut run = RunServices::new(self.fs, self.dev, writes.role, self.user, writes.named());
+        run.wrote = writes.wrote;
+        if !run.write_object(name, bytes) {
+            return false;
+        }
+        writes.wrote = run.wrote;
+        self.wrote = Some(crate::jobs::JobName::new(name));
+        true
+    }
 }
 
 /// A job named on the console line: a number is a job id; anything else is the name of a running
@@ -3010,7 +3073,17 @@ pub fn execute_as<H: ShellHost, D: BlockDevice>(
                 );
             } else {
                 match fs.read(dev, name) {
-                    Ok(bytes) => start_program(host, name, args.as_bytes(), &bytes, out),
+                    Ok(bytes) => {
+                        let may_write = authorize(host, role, ShellAction::Write, &mut |_| {});
+                        let id = start_program(host, name, args.as_bytes(), &bytes, out);
+                        // What `run` would let it write, kept with the job (ADR-300).
+                        if let Some((id, writes)) = id
+                            .filter(|_| may_write)
+                            .zip(crate::progout::JobWrites::new(args, user, role))
+                        {
+                            host.hand_job_writes(id, writes);
+                        }
+                    }
                     Err(e) => out(&fs_error(e)),
                 }
             }
@@ -4975,9 +5048,13 @@ pub fn run_loop_serviced<H: ShellHost, D: BlockDevice>(
             // Programs left running get the CPU while nobody types (ADR-213): one turn per pass,
             // so a key pressed during a turn is read as soon as that turn ends.
             if host.jobs_live() {
-                let mut services = crate::progout::FsServices {
-                    fs: &*fs,
-                    dev: &*dev,
+                let mut services = JobServices {
+                    fs: &mut *fs,
+                    dev: &mut *dev,
+                    user: session.auth.user.as_deref(),
+                    role: session.auth.role,
+                    locked: session.auth.locked,
+                    wrote: None,
                 };
                 let mut ended = false;
                 host.tick_jobs(&mut services, &mut |id, name, run| {
@@ -4989,6 +5066,16 @@ pub fn run_loop_serviced<H: ShellHost, D: BlockDevice>(
                     });
                     ended = true;
                 });
+                // Said as it happens (ADR-300), and the desktop shows it as after a typed line.
+                if let Some(object) = services.wrote {
+                    outf!(
+                        out,
+                        "\r\njobs: a background program wrote {}\r\n",
+                        object.as_str()
+                    );
+                    let _ = service(ServicePhase::Settled, fs, dev, &mut *out);
+                    ended = true;
+                }
                 if ended {
                     session.prompt(out);
                 }

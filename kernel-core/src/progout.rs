@@ -628,6 +628,10 @@ pub trait ProgramServices {
     fn write_object(&mut self, _name: &str, _bytes: &[u8]) -> bool {
         false
     }
+    /// Replace object `name` for a background job holding `writes` (ADR-300); refused by default.
+    fn write_for(&mut self, _writes: &mut JobWrites, _name: &str, _bytes: &[u8]) -> bool {
+        false
+    }
     /// The first name after `after` in byte order (ADR-292), copied into `name`: its length and the
     /// object's, `None` when there is no later one, `Err` when the walk is refused. An object that
     /// stays for a whole walk is seen exactly once, and none twice, whatever else changes.
@@ -647,6 +651,68 @@ pub trait ProgramServices {
     }
     fn net_recv(&mut self, _out: &mut [u8]) -> u64 {
         u64::MAX
+    }
+}
+
+/// What `start` hands a background job to write with (ADR-300), held in the job's table entry so
+/// it ends with the job. Everything is kept by value: the line that started it is gone by the time
+/// the job writes.
+#[derive(Clone, Copy, Debug)]
+pub struct JobWrites {
+    named: [u8; crate::elf::MAX_ARGS],
+    len: usize,
+    /// Who started it; `None` on a machine nobody was logged in to.
+    pub user: Option<crate::jobs::JobName>,
+    pub role: crate::login::Role,
+    /// Objects written so far, over the job's whole life.
+    pub wrote: u32,
+}
+
+impl JobWrites {
+    /// `None` when there is nothing to hand out: no words, or more than a program is ever given.
+    pub fn new(named: &str, user: Option<&str>, role: crate::login::Role) -> Option<Self> {
+        let mut bytes = [0u8; crate::elf::MAX_ARGS];
+        bytes
+            .get_mut(..named.len())?
+            .copy_from_slice(named.as_bytes());
+        (!named.trim().is_empty()).then_some(JobWrites {
+            named: bytes,
+            len: named.len(),
+            user: user.map(crate::jobs::JobName::new),
+            role,
+            wrote: 0,
+        })
+    }
+
+    /// The command line's words: the objects it may write.
+    pub fn named(&self) -> &str {
+        core::str::from_utf8(&self.named[..self.len]).unwrap_or("")
+    }
+}
+
+/// One background job's turn (ADR-300): the console's services, with writes made under what THIS
+/// job was handed. A job handed nothing writes nothing.
+pub struct JobTurn<'a> {
+    pub services: &'a mut dyn ProgramServices,
+    pub writes: Option<&'a mut JobWrites>,
+}
+
+impl ProgramServices for JobTurn<'_> {
+    fn read_object(&mut self, name: &str, out: &mut [u8]) -> Result<usize, crate::fs::FsError> {
+        self.services.read_object(name, out)
+    }
+    fn write_object(&mut self, name: &str, bytes: &[u8]) -> bool {
+        match self.writes.as_deref_mut() {
+            Some(w) => self.services.write_for(w, name, bytes),
+            None => false,
+        }
+    }
+    fn next_object(
+        &mut self,
+        after: &str,
+        name: &mut [u8; crate::fs::MAX_NAME],
+    ) -> Result<Option<(usize, u64)>, crate::fs::FsError> {
+        self.services.next_object(after, name)
     }
 }
 

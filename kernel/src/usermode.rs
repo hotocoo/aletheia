@@ -2319,7 +2319,11 @@ pub fn tick_jobs_live(
     // SAFETY: single-threaded, IRQs masked; the table is the console thread's own.
     let jobs = unsafe { &mut *addr_of_mut!(JOBS) };
     let done = jobs.next_turn(now_ns()).and_then(|job| {
-        let outcome = run_slice(&mut job.slot, root_main, services);
+        let mut turn = kernel_core::progout::JobTurn {
+            services,
+            writes: job.writes.as_mut(),
+        };
+        let outcome = run_slice(&mut job.slot, root_main, &mut turn);
         job.wake_ns = job.slot.nap.wake_ns;
         outcome.map(|outcome| (job.id, outcome))
     });
@@ -2380,6 +2384,12 @@ fn reclaim_jobs(
         run.terminated = Some("reclaimed under memory pressure");
         ended(job.id, &job.name, &run);
     }
+}
+
+/// What `start` handed job `id` to write with (ADR-300).
+pub fn hand_job_writes_live(id: u32, writes: kernel_core::progout::JobWrites) {
+    // SAFETY: the console thread's own table; a turn is never in progress while a line runs.
+    unsafe { (*addr_of_mut!(JOBS)).hand_writes(id, writes) }
 }
 
 /// Every background program, as `jobs` shows it (ADR-213).
@@ -3564,6 +3574,57 @@ pub fn selftest() -> Result<u32, (u32, &'static str)> {
                         .is_ok_and(|b| b == b"\napple\nfig\npear\n"),
                 "write: `sort` puts an object's lines in order and writes it back"
             );
+            // A background job writes what `start` named (ADR-300): of two `probe write` jobs, the one
+            // handed `note` replaces it and the one handed another name does not; and with the
+            // console locked even the first is refused.
+            {
+                use kernel_core::progout::JobWrites;
+                use kernel_core::shell::JobServices;
+                let mut jobs = |named: &[&str], locked: bool| {
+                    let reset = fs.replace(&mut dev, "note", b"just words").is_ok();
+                    let mut ids = [0u32; 2];
+                    for (id, name) in ids.iter_mut().zip(named) {
+                        let p = judge(USERLAND_PROBE, t).ok()?;
+                        *id = start_program_live("writer", &p, b"write").ok()?;
+                        hand_job_writes_live(*id, JobWrites::new(name, None, admin)?);
+                    }
+                    let mut ended: [(u32, u64); 2] = [(0, 0); 2];
+                    let mut over = 0;
+                    let mut svc = JobServices {
+                        fs: &mut fs,
+                        dev: &mut dev,
+                        user: None,
+                        role: admin,
+                        locked,
+                        wrote: None,
+                    };
+                    let mut turns = 0;
+                    while jobs_live() && turns < 64 {
+                        tick_jobs_live(&mut svc, &mut |id, _, run| {
+                            if let Some(e) = ended.get_mut(over) {
+                                *e = (id, run.status);
+                            }
+                            over += 1;
+                        });
+                        turns += 1;
+                    }
+                    let note = svc.fs.read(svc.dev, "note").ok()?;
+                    let status = |i: usize| ended.iter().find(|e| e.0 == ids[i]).map(|e| e.1);
+                    (reset && !jobs_live()).then(|| (status(0), status(1), note))
+                };
+                check!(
+                    jobs(&["note", "other"], false).is_some_and(|(a, b, note)| a == Some(9)
+                        && b == Some(u64::MAX)
+                        && note == b"new words"),
+                    "write: a background job writes the object `start` named, and one handed another name writes nothing"
+                );
+                check!(
+                    jobs(&["note"], true)
+                        .is_some_and(|(a, _, note)| a == Some(u64::MAX) && note == b"just words"),
+                    "write: a background job writes nothing while the console is locked"
+                );
+            }
+            let _ = fs.replace(&mut dev, "note", b"\napple\nfig\npear\n");
             // Programs walk the namespace (ADR-292): every name but the machine's own records,
             // and each pointer a walk takes is checked as a read's is.
             let records = [kernel_core::login::RECORD, kernel_core::login::OWNERS]
