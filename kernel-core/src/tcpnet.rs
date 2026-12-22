@@ -307,6 +307,9 @@ pub const REQUEST_GRACE_RTOS: u64 = 15;
 /// 11 bytes a second. A retransmitted or out-of-order byte is never taken, so it does not count.
 pub const REQUEST_PROGRESS_BYTES: usize = 32;
 
+/// An address holding this many slots gives one up to an address that holds none (ADR-305).
+pub const SHARE_YIELDS_AT: usize = 2;
+
 /// Whether the request this connection holds is whole, for a caller whose buffer holds `cap`.
 fn request_whole(c: &Connection, cap: usize) -> bool {
     let got = c.received();
@@ -540,7 +543,7 @@ impl Listener {
                     && s.since.is_some()
                     && now.saturating_sub(s.heard) >= grace;
                 let share = held(s.conn.peer().0);
-                (silent || (newcomer && share >= 2))
+                (silent || (newcomer && share >= SHARE_YIELDS_AT))
                     .then_some((i, (silent, share, unfinished, u64::MAX - s.heard)))
             })
             .max_by_key(|&(_, rank)| rank)
