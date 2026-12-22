@@ -57,7 +57,8 @@ host posts several commands and the disk completes them in any order.
   One boot per CPU on a loaded host (seven agents). A run with 4 in flight is 7x to 10x over one
   command per block, and 1.3x to 2.3x over queued runs one at a time.
 * Gates: `vm-e2e.sh` and `vm-e2e-x86.sh` pass with `ALL 34 AHCI`, 14.9 MB of heap free after every
-  suite; kernel-core tests (1140) and clippy, and the six `check-*.sh` pass. RISC-V runs no AHCI
+  suite. `infer-e2e.sh` passes, including the legs that load and serve a model from SATA, which
+  now goes through `read_run`. kernel-core tests (1140) and clippy, and the six `check-*.sh` pass. RISC-V runs no AHCI
   and its gate was not run.
 
 ## What this is not
