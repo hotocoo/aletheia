@@ -2242,6 +2242,10 @@ fn fsck_drop_keeps_authority() {
     }
 }
 
+/// The on-disk directory layout (`fs.rs`): bytes per slot, and the start block within one.
+const DIR_SLOT_BYTES: usize = 64;
+const E_START: usize = 40;
+
 /// Put a directory slot's start block off the device, with no commit record left to replay.
 fn damage_start(dev: &mut MemBlockDevice, slot: usize) {
     use kernel_core::storage::BLOCK_SIZE;
@@ -2249,6 +2253,6 @@ fn damage_start(dev: &mut MemBlockDevice, slot: usize) {
     let mut dir = [0u8; BLOCK_SIZE];
     dev.read_block(kernel_core::fs::DIR_BLOCK, &mut dir)
         .unwrap();
-    dir[slot * 64 + 40..][..8].fill(0xFF);
+    dir[slot * DIR_SLOT_BYTES + E_START..][..8].fill(0xFF);
     dev.write_block(kernel_core::fs::DIR_BLOCK, &dir).unwrap();
 }

@@ -866,3 +866,22 @@ fn an_undecidable_conflict_offers_both_and_the_drop_is_one_transaction() {
         assert!(now == old || now == new, "allow {allow}");
     }
 }
+
+/// The blame falls on the less trusted entry even when it holds the higher slot, and a slot that
+/// is not live still tells its name, so a machine record's remains are kept.
+#[test]
+fn the_later_of_two_conflicting_entries_is_blamed_when_it_is_the_damaged_one() {
+    let (mut dev, mut fs) = checked_pair();
+    damage_slot(&mut dev, 2, 0, b"big");
+    assert_eq!(problems(&fs, &dev).0.damaged, 1 << 2);
+    refused(&mut fs, &mut dev, 1);
+
+    damage_slot(&mut dev, 2, 0, b".users\0");
+    damage_slot(&mut dev, 2, 56, &[0]);
+    assert_eq!(
+        fs.slot_name(&dev, 2)
+            .unwrap()
+            .map(|n| n.as_str() == ".users"),
+        Some(true)
+    );
+}
