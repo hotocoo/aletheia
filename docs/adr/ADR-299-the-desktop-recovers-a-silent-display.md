@@ -24,14 +24,17 @@ refusal, so one silent command left the screen dark until reboot.
 * **Bounded cost.** The pump runs with interrupts off on all three CPUs. Every command of an attempt
   has a budget of `RECOVERY_BUDGET_NS` (100 ms). A silent device costs one budget, because the first
   unanswered command ends the attempt; a device that answers each command just inside the budget
-  costs five, 500 ms, plus the reset's register writes. The first attempt waits
+  costs five (with the desktop's one resource), 500 ms, plus the reset's register writes. The budget
+  is read from `now_ns`, a free-running counter on all three CPUs (CNTVCT, `rdtime`, HPET or TSC), so
+  it expires with interrupts off. The first attempt waits
   `RECOVERY_BACKOFF_FIRST_NS` (1 s), and the wait doubles to `RECOVERY_BACKOFF_MAX_NS` (30 s).
 * **Probation.** A recovered device keeps the short budget for every command, and the back-off keeps
   its value, until it has stayed up for `RECOVERY_SETTLE_NS` (30 s). A device that answers the
   recovery and stalls on the next frame therefore costs 100 ms per cycle, not 5 s.
 * **Read-out.** `input` prints `display: up|down, N recoveries`.
 * **Mode switch.** `resolution` is refused while the display is down. If the device goes silent during
-  the switch's own teardown, `into_devices` resets it so that no DMA registration outlives the pages.
+  the switch's own teardown, `into_devices` resets it, and a reset that succeeds revokes the DMA
+  registrations before the pages are freed.
 * **An unanswered attach revokes its registrations.** Before, the handles were dropped and stayed live.
 
 ## Evidence
@@ -39,14 +42,20 @@ refusal, so one silent command left the screen dark until reboot.
 * `kernel-core/tests/virtiogpu_recover.rs`, against a simulated device that forgets its resources,
   backing and scanout on reset: silence at each frame command and then at each of the five recovery
   commands; ten minutes and then fifty more attempts against a dead device with zero bytes allocated,
-  DMA regions unchanged and the back-off spacing measured; probation; the attach revocation. Each of
-  these six defects was put in on purpose and failed a test: no re-attach, an allocation per attempt,
-  no revocation, no doubling, no probation budget, no transfer.
+  DMA regions unchanged and the back-off spacing measured; probation; the attach revocation. The backing is
+  two runs. Each of these seven defects was put in on purpose and failed a test: no re-attach, only
+  the first run re-attached, an allocation per attempt, no revocation, no doubling, no probation
+  budget, no transfer.
 * Boot invariant 14 of the GPU suite now also rebuilds a resource with backing on the real device. Its
-  name and the count are unchanged.
+  name and the count are unchanged. `vinput-e2e.sh` asserts `display: up, 0 recoveries` on a live,
+  pumping desktop.
+* Gates: `vm-e2e.sh`, `vm-e2e-riscv.sh`, `vm-e2e-x86.sh`, `vinput-e2e.sh`, `desktop-e2e-dt.sh`. The
+  rebuild half of invariant 14 and the read-out line were not mutated.
 
 ## What this is not
 
+* **A device slower than 100 ms per command is not recovered**, and on probation a frame command has
+  that budget too: a badly starved host can look like a dead device.
 * **The first silence still costs 5 s** with interrupts off: the normal command budget is unchanged.
   Input arriving in that time waits in the device queues.
 * **Silence is noticed only when something is drawn.** An idle desktop learns of it at its next frame.

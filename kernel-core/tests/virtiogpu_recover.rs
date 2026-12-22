@@ -42,7 +42,11 @@ fn advance(ns: u64) {
     CLOCK.with(|c| c.set(c.get() + ns));
 }
 fn frame() -> usize {
-    let l = Layout::from_size_align(PAGE, PAGE).unwrap();
+    frames(1)
+}
+/// `n` adjacent pages.
+fn frames(n: usize) -> usize {
+    let l = Layout::from_size_align(n * PAGE, PAGE).unwrap();
     // SAFETY: non-zero layout; leaked for the test's life (a device frame).
     unsafe { std::alloc::alloc_zeroed(l) as usize }
 }
@@ -72,7 +76,8 @@ struct Dev {
     answers_left: Option<u32>,
     /// What the device remembers. A reset forgets all of it.
     resource: Option<(u32, u32, u32)>,
-    backing: Option<u64>,
+    /// The attached runs, `(address, length)`; a fixed array so the device never allocates.
+    backing: Option<[(u64, u32); 2]>,
     scanout: u32,
     transferred: Option<[u32; 4]>,
     flushed: Option<[u32; 4]>,
@@ -106,7 +111,15 @@ impl Dev {
                     fresh
                 }
                 CMD_RESOURCE_ATTACH_BACKING => {
-                    self.backing = Some((req.add(32) as *const u64).read_unaligned());
+                    let mut runs = [(0, 0); 2];
+                    for (i, run) in runs.iter_mut().enumerate().take(at(28) as usize) {
+                        let e = req.add(32 + 16 * i);
+                        *run = (
+                            (e as *const u64).read_unaligned(),
+                            (e.add(8) as *const u32).read_unaligned(),
+                        );
+                    }
+                    self.backing = Some(runs);
                     known(self.resource, at(24))
                 }
                 CMD_SET_SCANOUT => {
@@ -184,12 +197,13 @@ type Gpu = VirtioGpu<HostHal, Fake>;
 /// A device with one resource, backed and scanned out, as the desktop leaves it.
 fn desktop() -> (Rc<RefCell<Dev>>, Gpu, usize) {
     let dev = Rc::new(RefCell::new(Dev::default()));
-    let page = frame();
+    // Pages 0 and 2 of three: two runs, so a replay that drops one shows.
+    let page = frames(3);
     // SAFETY: the fake is a live device for the test.
     let gpu = unsafe {
         let mut gpu = Gpu::init(Fake(dev.clone())).expect("init");
         gpu.create_resource_2d(RID, W, H).unwrap();
-        gpu.attach_backing(RID, &[page]).unwrap();
+        gpu.attach_backing(RID, &[page, page + 2 * PAGE]).unwrap();
         gpu.set_scanout(0, RID).unwrap();
         gpu
     };
@@ -218,7 +232,12 @@ fn assert_restored(dev: &Rc<RefCell<Dev>>, gpu: &Gpu, page: usize) {
     let d = dev.borrow();
     assert!(!gpu.is_wedged());
     assert_eq!(d.resource, Some((RID, W, H)));
-    assert_eq!(d.backing, Some(page as u64), "the same backing page");
+    let run = |p: usize| (p as u64, PAGE as u32);
+    assert_eq!(
+        d.backing,
+        Some([run(page), run(page + 2 * PAGE)]),
+        "the same backing runs"
+    );
     assert_eq!(d.scanout, RID);
     assert_eq!(d.transferred, Some([0, 0, W, H]), "the whole frame");
     assert_eq!(d.flushed, Some([0, 0, W, H]));

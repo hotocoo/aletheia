@@ -274,6 +274,8 @@ check(posted0 == 0 and dropped0 == 0 and queued0 == 0,
 check(cursor0 == (320, 120, 'shown'),
       'input: the cursor starts where the desktop put it (%r)' % (cursor0,))
 check(focus0 == 'surface 2', 'input: the window holds focus at start (%r)' % (focus0,))
+check('display: up, 0 recoveries' in chunk,
+      'input: the display answers and no recovery has run (ADR-299)')
 
 # 3 — a REAL pointer event moves the machine's cursor to the mapped position. The sample is
 # chosen to land at the CENTER of the window: (20480, 13653) maps to (400, 100) on this
