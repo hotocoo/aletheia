@@ -76,9 +76,8 @@ const SCTL_DET_MASK: u32 = 0xF;
 const SCTL_DET_COMRESET: u32 = 1;
 /// Dwords of one command header in the command list (§4.2.2).
 const HEADER_DWORDS: usize = 8;
-/// The received Set Device Bits FIS inside the received-FIS area (§4.2.1), and its type byte.
+/// The received Set Device Bits FIS inside the received-FIS area (§4.2.1).
 const RFIS_SDB: usize = 0x58;
-const FIS_SDB: u8 = 0xA1;
 const SSTS_DET_PRESENT: u32 = 3; // device present, phy communication established
 /// PxSIG of an ATA disk (§3.3.9; QEMU `SATA_SIGNATURE_DISK`).
 pub const SIG_ATA: u32 = 0x0000_0101;
@@ -690,8 +689,9 @@ impl<H: VirtioHal, R: Regs> AhciDisk<H, R> {
     }
 
     /// Issue the `n` queued commands written into slots `0..n` and wait for all of them. A
-    /// command is complete when PxSACT has dropped its bit and a Set Device Bits FIS arrived;
-    /// completions come in any order. PRDBC is not relied on for queued commands.
+    /// command is complete when PxSACT has dropped its bit and a Set Device Bits FIS arrived. The
+    /// arrival is read from PxIS, not from the FIS in memory: VirtualBox leaves its type byte 0.
+    /// Completions come in any order. PRDBC is not relied on for queued commands.
     unsafe fn run_queued(&self, n: usize) -> Result<(), StorageError> {
         let pb = self.port;
         let issued = u32::MAX >> (32 - n);
@@ -733,12 +733,11 @@ impl<H: VirtioHal, R: Regs> AhciDisk<H, R> {
             }
             let active = self.regs.r32(pb + PX_SACT);
             H::barrier();
-            let seen = read_volatile(sdb as *const u8) == FIS_SDB;
             let claimed = read_volatile((sdb + 4) as *const u32);
-            if (seen && claimed & !issued != 0) || active & !issued != 0 {
+            if claimed & !issued != 0 || active & !issued != 0 {
                 break Some(false);
             }
-            if status & IS_FATAL != 0 || (active == 0 && seen) {
+            if status & IS_FATAL != 0 || (active == 0 && status & IS_SDBS != 0) {
                 break Some(true);
             }
             if H::now_ns().wrapping_sub(started) > budget {

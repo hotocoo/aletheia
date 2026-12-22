@@ -18,8 +18,8 @@ host posts several commands and the disk completes them in any order.
 * **`read_run` sends READ FPDMA QUEUED** of at most `AHCI_RUN_BLOCKS` (8) blocks each, up to the
   depth behind one `PxSACT` then `PxCI` write. Each slot has its own command table and 8 data
   frames, one PRD entry per frame, all registered with the DMA gate and allocated once at open.
-* **Completion** is `PxSACT` empty of the issued bits and a Set Device Bits FIS received, in any
-  order. PRDBC is not relied on. A `PxSACT` or FIS bit that was never issued is a violation.
+* **Completion** is `PxSACT` empty of the issued bits and a Set Device Bits FIS received
+  (`PxIS.SDBS`), in any order. PRDBC is not relied on. A `PxSACT` or FIS bit that was never issued is a violation.
   The driver acknowledges `PxIS`, then `IS`, before each look and once more after the last.
 * **Never mixed.** A run returns only when its batch is complete, or with the port wedged, so a
   queued and a non-queued command are never outstanding together.
@@ -75,5 +75,7 @@ host posts several commands and the disk completes them in any order.
   one-command path; on a booted image only the timing line shows that the disks queued.
 * The simulated COMRESET posts no signature FIS, so a `PxIS` bit landing after `reset` cleared it
   is not modelled, and no boot runs a COMRESET.
-* QEMU's model, not silicon; VirtualBox was not run here. The interrupt group and the timing
+* QEMU's model, not silicon. CI's VirtualBox gate failed on the first version (2026-12-22): it took
+  the FIS as arrived when its type byte in memory was `A1h`, and VirtualBox writes that byte as 0.
+  The simulator now has that case. The interrupt group and the timing
   issue queued reads to every attached disk, the boot disk included (reads only).

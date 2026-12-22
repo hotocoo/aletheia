@@ -77,6 +77,8 @@ struct Faults {
     phantom: bool,
     /// The queued commands finish just as the driver reads PxSACT, after its PxIS read.
     on_sact_read: bool,
+    /// A Set Device Bits FIS arrives with its type byte zero, as VirtualBox writes it.
+    untyped_fis: bool,
 }
 
 struct Disk {
@@ -240,7 +242,7 @@ impl Sim {
         let claimed = done | if f.phantom { 1 << 31 } else { 0 };
         // SAFETY: the Set Device Bits FIS inside the driver's received-FIS area.
         unsafe {
-            ((fb + 0x58) as *mut u32).write_volatile(0xA1);
+            ((fb + 0x58) as *mut u32).write_volatile(if f.untyped_fis { 0 } else { 0xA1 });
             ((fb + 0x5C) as *mut u32).write_volatile(claimed);
         }
         s.r.insert(b + PX_IS, is);
@@ -911,9 +913,10 @@ fn run_of(d: &AhciDisk<HostHal, &Sim>) -> (Result<(), StorageError>, Vec<u8>) {
 #[test]
 fn a_run_is_queued_behind_one_issue_and_completes_in_any_order() {
     for sector in [512, 4096] {
-        for reverse in [false, true] {
+        for (reverse, untyped_fis) in [(false, false), (true, false), (false, true)] {
             let f = Faults {
                 reverse,
+                untyped_fis,
                 ..Default::default()
             };
             let sim = Sim::new(f, sector);
