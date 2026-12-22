@@ -1539,8 +1539,11 @@ impl<H: VirtioHal, R: NvmeRegs> Xhci<H, R> {
         }
         // A spare hub given up for one that then failed is set up again, to see a later plug.
         if let (None, Some(port)) = (&self.hub, spare) {
-            if self.open_port(port, true, &mut false).is_err() {
-                self.release().map_err(|e| (BindStage::Address, e))?;
+            match self.open_port(port, true, &mut false) {
+                // The hub was swapped for a keyboard meanwhile.
+                Ok(Some(kb)) => return Ok(Some(kb)),
+                Ok(None) => {}
+                Err(_) => self.release().map_err(|e| (BindStage::Address, e))?,
             }
             if let Some(hub) = self.hub.as_mut() {
                 hub.settle = [0; HUB_MAX_PORTS as usize];
