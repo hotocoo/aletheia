@@ -80,6 +80,10 @@ boot_once() {
   fi
   : > "$log"
   cp "$VARSSRC" "$vars"
+  # The boot disk carries bootindex=0 (here and in every other x86-64 gate) so that OVMF connects
+  # it alone. Left to connect everything, OVMF starts its PXE client, which asks the virtio-rng
+  # device for bytes and polls for the answer without a bound; one boot in six to fourteen it never
+  # came, and the machine stayed at the firmware's logo with no kernel line (ADR-284).
   # iommu_platform=on + disable-legacy=on on every virtio device: the device then REQUIRES
   # VIRTIO_F_IOMMU_PLATFORM, which both proves the driver negotiates it and routes the device's
   # DMA through the VT-d unit the [dmar] suite programs (ADR-073). Modern-only is required for
@@ -89,7 +93,7 @@ boot_once() {
     -device intel-iommu \
     -drive if=pflash,format=raw,unit=0,file="$CODE",readonly=on \
     -drive if=pflash,format=raw,unit=1,file="$vars" \
-    -drive format=raw,file="$IMG" \
+    -drive if=none,id=boot,format=raw,file="$IMG" -device ide-hd,drive=boot,bus=ide.0,bootindex=0 \
     -drive if=none,format=raw,file="$SCRATCH",id=blk0 \
     -device virtio-blk-pci,drive=blk0,disable-legacy=on,iommu_platform=on \
     -drive if=none,format=raw,file="$PERSIST",id=blk1 \

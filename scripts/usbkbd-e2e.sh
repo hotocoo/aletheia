@@ -193,7 +193,7 @@ hr; echo "==> booting; the operator types on a USB keyboard behind qemu-xhci"; h
 qemu-system-x86_64 -machine q35 -m 256 -cpu qemu64,+smep -display none \
   -drive if=pflash,format=raw,unit=0,readonly=on,file="$OVMF_CODE_PATH" \
   -drive if=pflash,format=raw,unit=1,file="$VARS" \
-  -drive format=raw,file="$IMG" \
+  -drive if=none,id=boot,format=raw,file="$IMG" -device ide-hd,drive=boot,bus=ide.0,bootindex=0 \
   -vga none -device VGA,id=vga0 \
   -device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0,id=usbkbd0,display=vga0 \
   -serial "file:$LOG" \

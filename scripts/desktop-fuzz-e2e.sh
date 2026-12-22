@@ -101,7 +101,7 @@ run_target() {
     args=(qemu-system-x86_64 -machine q35 -m 256 -smp 4 -cpu qemu64,+smep -display none -S
       -drive "if=pflash,format=raw,unit=0,readonly=on,file=$code"
       -drive "if=pflash,format=raw,unit=1,file=$work/vars.fd"
-      -drive "format=raw,file=$img"
+      -drive "if=none,id=boot,format=raw,file=$img" -device ide-hd,drive=boot,bus=ide.0,bootindex=0
       -drive "if=none,format=raw,file=$work/scratch.img,id=blk0" -device virtio-blk-pci,drive=blk0
       -device virtio-gpu-pci,disable-legacy=on,xres=640,yres=240 -device virtio-keyboard-pci -device virtio-tablet-pci
       -netdev user,id=n0 -device virtio-net-pci,netdev=n0 -device virtio-rng-pci,disable-legacy=on

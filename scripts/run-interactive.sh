@@ -87,7 +87,7 @@ case "$TARGET" in
     exec qemu-system-x86_64 -machine q35 -m 256 -smp 4 -cpu qemu64,+smep -nographic \
       -drive "if=pflash,format=raw,unit=0,file=$CODE,readonly=on" \
       -drive "if=pflash,format=raw,unit=1,file=$DIR/build/interactive-vars.fd" \
-      -drive "format=raw,file=$IMG" \
+      -drive "if=none,id=boot,format=raw,file=$IMG" -device ide-hd,drive=boot,bus=ide.0,bootindex=0 \
       -drive "if=none,format=raw,file=$DIR/build/interactive-scratch.img,id=blk0" \
       -device virtio-blk-pci,drive=blk0 \
       -drive "if=none,format=raw,file=$DIR/build/interactive-persistent.img,id=blk1" \

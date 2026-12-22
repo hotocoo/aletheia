@@ -223,7 +223,7 @@ x86_leg() {
   fuzz_one "x86-64" 33 qemu-system-x86_64 -machine q35 -m 256 -smp 4 -cpu qemu64,+smep -display none -serial stdio -monitor none \
     -drive "if=pflash,format=raw,unit=0,file=$code,readonly=on" \
     -drive "if=pflash,format=raw,unit=1,file=$work/vars.fd" \
-    -drive "format=raw,file=$img" \
+    -drive "if=none,id=boot,format=raw,file=$img" -device ide-hd,drive=boot,bus=ide.0,bootindex=0 \
     -drive "if=none,format=raw,file=$work/s.img,id=blk0" -device virtio-blk-pci,drive=blk0 \
     -drive "if=none,format=raw,file=$work/p.img,id=blk1" -device virtio-blk-pci,drive=blk1 \
     -device virtio-rng-pci,disable-legacy=on \

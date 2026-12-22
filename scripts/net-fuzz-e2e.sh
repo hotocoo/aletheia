@@ -303,7 +303,7 @@ x86_leg() {
     -display none -serial stdio -monitor none \
     -drive "if=pflash,format=raw,unit=0,file=$code,readonly=on" \
     -drive "if=pflash,format=raw,unit=1,file=$w/vars.fd" \
-    -drive "format=raw,file=$img" \
+    -drive "if=none,id=boot,format=raw,file=$img" -device ide-hd,drive=boot,bus=ide.0,bootindex=0 \
     -drive "if=none,format=raw,file=$w/s.img,id=blk0" -device virtio-blk-pci,drive=blk0 \
     -drive "if=none,format=raw,file=$w/p.img,id=blk1" -device virtio-blk-pci,drive=blk1 \
     -netdev user,id=n0 -device virtio-net-pci,netdev=n0 -device virtio-rng-pci,disable-legacy=on \

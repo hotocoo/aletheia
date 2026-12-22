@@ -91,7 +91,7 @@ hr; echo "==> booting (paused) with virtio-input keyboard + tablet + GPU; COM1 i
 qemu-system-x86_64 -machine q35 -m 256 -cpu qemu64,+smep -display none -S "${QEMU_ACCEL_ARGS[@]}" \
   -drive if=pflash,format=raw,unit=0,readonly=on,file="$OVMF_CODE_PATH" \
   -drive if=pflash,format=raw,unit=1,file="$VARS" \
-  -drive format=raw,file="$IMG" \
+  -drive if=none,id=boot,format=raw,file="$IMG" -device ide-hd,drive=boot,bus=ide.0,bootindex=0 \
   -device virtio-gpu-pci,disable-legacy=on,xres=640,yres=240 \
   -device virtio-keyboard-pci \
   -device virtio-tablet-pci \
