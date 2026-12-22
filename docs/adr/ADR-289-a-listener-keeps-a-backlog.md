@@ -26,6 +26,7 @@ and a peer that half-opened again and again held the port most of the time.
   and replacement are each counted (`half_open_dropped`).
 * **The oldest whole request is answered first.** A peer that is slow to finish its line holds a
   slot, not the others. Each established peer has its own time limit and is reset when it runs out.
+  Time spent computing one peer's answer is not charged to the peers waiting behind it.
 * **The wait cannot be extended by a flood.** A half-open connection that arrived before the wait
   ran out is seen through; a later one does not hold the caller.
 * **The listener outlives one `serve` call**, so a peer that called while another was answered is
@@ -42,11 +43,13 @@ and a peer that half-opened again and again held the port most of the time.
 
 * Boot invariants on all three CPUs, through the real parser: `tcpnet` 6 to 9. Two interleaved
   peers, one still mid-line while the other is answered, each get their own line back in capitals
-  through their own station; a flood of three SYNs from new addresses before every segment of the
-  real peer, without end, does not keep it out; a stranger's RST and ACK with the right sequence
+  through their own station; four SYNs from strangers fill the backlog first and three more come
+  before every segment of the real peer, without end, and it is served without sending anything
+  twice (the check fails when nothing is evicted); a stranger's RST and ACK with the right sequence
   number and port are refused and the peer is still answered. The interleaved case allocates
   nothing on the caller's heap. Conformance names the three.
-* Host: one listener serves eight peers in turn on its four slots; the ADR-276 pump tests pass.
+* Host: one listener serves eight peers in turn on its four slots; a peer waiting behind an answer
+  that takes twice its own time limit to compute is still served; the ADR-276 pump tests pass.
 * `scripts/tcp-e2e.sh`: the operator types `listen 7777x2 aletheia-answers`; one host client sends
   half its line, a second connects and is answered, then the first finishes. The guest names both and
   both receive the answer. Run on aarch64, RISC-V, x86-64 virtio-net and x86-64 e1000.

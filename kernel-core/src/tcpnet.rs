@@ -464,7 +464,8 @@ pub fn serve_once<L: ServerLink + ?Sized>(
 /// Every wait is bounded and each bound has one owner. Waiting while no peer is established costs
 /// at most `plan.ticks` and says so by name. A half-open peer is bounded by its connection's own
 /// retransmission budget. A peer that completed the handshake has `plan.peer_ticks`, restarted when
-/// its answer is ready, and is reset if it overstays: told, never silently dropped.
+/// its answer is ready and not running while another's is computed, and is reset if it overstays:
+/// told, never silently dropped.
 pub fn serve<L: ServerLink + ?Sized>(
     link: &L,
     listener: &mut Listener,
@@ -542,9 +543,20 @@ pub fn serve<L: ServerLink + ?Sized>(
                 (out.peer, out.peer_port) = slot.conn.peer();
                 out.received = slot.conn.recv(request);
                 if let Answer::Computed(buf, compute) = &mut answer {
+                    let began = now();
                     computed = compute(&request[..out.received], buf).min(buf.len());
-                    // Computing takes as long as it takes; the peer's time starts over.
-                    slot.since = Some(now());
+                    // Computing takes as long as it takes: this peer's time starts over, and the
+                    // peers waiting behind it are not charged for it.
+                    let ended = now();
+                    slot.since = Some(ended);
+                    for (_, other) in listener
+                        .slots
+                        .iter_mut()
+                        .enumerate()
+                        .filter(|(j, _)| *j != i)
+                    {
+                        other.since = other.since.map(|s| s + ended.saturating_sub(began));
+                    }
                 }
             }
         }
@@ -931,7 +943,8 @@ pub mod dialer {
         /// Two callers: the first sends half its line and finishes only once the second has
         /// been answered.
         Interleaved,
-        /// One caller among SYNs from addresses that never answer, without end.
+        /// One caller among SYNs from addresses that never answer, without end. They come first
+        /// and fill the backlog, so the caller gets in only by displacing one.
         Flood,
         /// One caller, and strangers sending resets and acknowledgements that fit its numbers.
         Strays,
@@ -992,6 +1005,11 @@ pub mod dialer {
             let heard = &m.heard[..m.heard_len];
             heard.len() == m.line.len() && heard.eq_ignore_ascii_case(m.line) && heard != m.line
         }
+
+        /// Segments caller `i` had to send again.
+        pub fn retransmits(&self, i: usize) -> u64 {
+            self.state.borrow().members[i].client.retransmits
+        }
     }
 
     impl ServerLink for Crowd {
@@ -1005,7 +1023,9 @@ pub mod dialer {
             st.tick += 1;
             let now = st.tick;
             match self.kind {
-                Crowding::Flood if now % (FLOOD_PER_TURN + 1) != 1 => {
+                Crowding::Flood
+                    if now <= super::LISTEN_BACKLOG as u64 || now % (FLOOD_PER_TURN + 1) != 1 =>
+                {
                     st.forged += 1;
                     let [_, _, hi, lo] = (st.forged as u32).to_be_bytes();
                     let src = [10, 9, hi, lo];
@@ -1027,13 +1047,13 @@ pub mod dialer {
                 }
                 _ => {}
             }
-            st.turns += 1;
             let count = if self.kind == Crowding::Interleaved {
                 2
             } else {
                 1
             };
             let i = (st.turns % count) as usize;
+            st.turns += 1;
             let second_done = st.members[1].heard_len == SECOND_LINE.len();
             let forged = st.forged;
             let m = &mut st.members[i];
@@ -1466,7 +1486,8 @@ pub fn tcpnet_suite(
         let got = serve_crowd(&crowd, &mut listener, &mut tick);
         check!(
             got.is_ok_and(|s| s.peer == dialer::CALLER && s.half_open_dropped > 0)
-                && crowd.echoed(0),
+                && crowd.echoed(0)
+                && crowd.retransmits(0) == 0,
             "tcpnet: a SYN flood that never stops does not keep a real peer out"
         );
     }
@@ -1747,6 +1768,41 @@ mod tests {
             );
             assert!(got.is_ok() && link.answered(dialer::ANSWER), "{got:?}");
         }
+    }
+
+    /// A peer waiting while another's answer is computed is not charged for the computing.
+    #[test]
+    fn a_waiting_peer_outlives_a_long_computation() {
+        let plan = ServePlan {
+            peer_ticks: 1000,
+            ..dialer::PLAN
+        };
+        let crowd = dialer::Crowd::new(dialer::Crowding::Interleaved);
+        let mut conn = Listener::new(dialer::LISTENER, dialer::LISTEN_PORT, dialer::RTO);
+        let tick = core::cell::Cell::new(0u64);
+        for peer in [dialer::SECOND_CALLER, dialer::CALLER] {
+            let (mut request, mut reply) = ([0u8; 32], [0u8; 32]);
+            let mut slow = |asked: &[u8], out: &mut [u8]| {
+                tick.set(tick.get() + plan.peer_ticks * 2);
+                out[..asked.len()].copy_from_slice(&asked.to_ascii_uppercase());
+                asked.len()
+            };
+            let got = serve(
+                &crowd,
+                &mut conn,
+                plan,
+                &mut |_, _| dialer::LISTENER_ISS,
+                &mut request,
+                Answer::Computed(&mut reply, &mut slow),
+                &mut || {
+                    tick.set(tick.get() + 1);
+                    tick.get()
+                },
+            );
+            assert!(got.is_ok_and(|s| s.peer == peer), "{got:?}");
+        }
+        assert!(crowd.echoed(0) && crowd.echoed(1));
+        assert_eq!(conn.overstayed, 0);
     }
 
     /// A link records what was sent and plays back a list of arrivals.
