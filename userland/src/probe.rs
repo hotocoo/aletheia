@@ -44,6 +44,24 @@ pub unsafe extern "C" fn _start(args: *const u8, len: usize) -> ! {
         b"noname" => sys::read_raw(name, 0, stack_buf, 16),
         // A buffer running past the stack page's end.
         b"pastend" => sys::read_raw(name, 4, stack_buf, 0x2000),
+        // Writes (ADR-286): `note` replaced from the stack, then what the kernel must refuse: an
+        // object nobody named, bytes in the code page, bytes past the stack, more than one write
+        // may carry, and a machine record.
+        b"write" => {
+            buf[..9].copy_from_slice(b"new words");
+            sys::write_object_raw(name, 4, stack_buf, 9)
+        }
+        b"unnamed" => {
+            buf[..5].copy_from_slice(b"other");
+            sys::write_object_raw(stack_buf, 5, stack_buf, 5)
+        }
+        b"codesrc" => sys::write_object_raw(name, 4, code_page, 16),
+        b"srcpast" => sys::write_object_raw(name, 4, stack_buf, 0x2000),
+        b"toolong" => sys::write_object_raw(name, 4, stack_buf, 0x10_0000),
+        b"private .users" => {
+            buf[..6].copy_from_slice(b".users");
+            sys::write_object_raw(stack_buf, 6, stack_buf, 6)
+        }
         // The served path allocates nothing per read (ADR-086 storm discipline).
         b"loop16" => reads(16, name, stack_buf),
         b"loop256" => reads(256, name, stack_buf),

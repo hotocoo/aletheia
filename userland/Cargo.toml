@@ -52,6 +52,12 @@ path = "src/probe.rs"
 test = false
 bench = false
 
+[[bin]]
+name = "sort"
+path = "src/sort.rs"
+test = false
+bench = false
+
 [profile.release]
 opt-level = "s"
 panic = "abort"

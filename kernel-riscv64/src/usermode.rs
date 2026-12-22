@@ -43,7 +43,7 @@ use core::ptr::{addr_of, addr_of_mut};
 use kernel_core::frameown::Owner;
 use kernel_core::sched::{RoundRobin, TaskId, TaskState};
 use kernel_core::syscall::{
-    pack_process_info, Syscall, SYS_BRK, SYS_CLOCK, SYS_EMIT, SYS_EXIT, SYS_FS_READ,
+    pack_process_info, Syscall, SYS_BRK, SYS_CLOCK, SYS_EMIT, SYS_EXIT, SYS_FS_READ, SYS_FS_WRITE,
     SYS_POLL_INPUT, SYS_PRESENT, SYS_PROCESS_INFO, SYS_RECV, SYS_SEND, SYS_WRITE_CONSOLE,
     SYS_YIELD,
 };
@@ -497,19 +497,17 @@ extern "C" fn _user_trap_rust(frame: *mut TrapFrame) {
                 let arg = (*frame).regs[10]; // a0
                 let ret = if num == SYS_WRITE_CONSOLE {
                     write_console(arg, (*frame).regs[11]) // a0 = address, a1 = length
-                } else if num == SYS_FS_READ {
+                } else if num == SYS_FS_READ || num == SYS_FS_WRITE {
                     // Admitted here, served by the run loop once the program is off the CPU
                     // (ADR-207): a0..a3 = name, name length, buffer, buffer length.
-                    match kernel_core::progout::admit_read(
+                    match kernel_core::progout::admit_fs(
+                        num,
                         (*addr_of!(PROGRAM_GRANT)).as_ref(),
-                        arg,
-                        (*frame).regs[11],
-                        (*frame).regs[12],
-                        (*frame).regs[13],
+                        [arg, (*frame).regs[11], (*frame).regs[12], (*frame).regs[13]],
                         *addr_of!(PROGRAM_WINDOW_NOW),
                     ) {
                         Some(req) => {
-                            *addr_of_mut!(PENDING_READ) = Some(req);
+                            *addr_of_mut!(PENDING_FS) = Some(req);
                             0
                         }
                         None => u64::MAX,
@@ -1282,8 +1280,9 @@ static mut PENDING_POLL: bool = false;
 static mut PENDING_BRK: Option<usize> = None;
 /// A `SYS_PRESENT` the handler admitted, for the run loop to serve (ADR-215).
 static mut PENDING_PRESENT: Option<kernel_core::progout::PresentRequest> = None;
-/// A `SYS_FS_READ` the handler admitted, for the run loop to serve (ADR-207).
-static mut PENDING_READ: Option<kernel_core::progout::ReadRequest> = None;
+/// A `SYS_FS_READ` or `SYS_FS_WRITE` the handler admitted, for the run loop to serve (ADR-207,
+/// ADR-286).
+static mut PENDING_FS: Option<kernel_core::progout::FsRequest> = None;
 /// What the running program has written (ADR-204).
 static mut PROGRAM_OUT: kernel_core::progout::OutputSink = kernel_core::progout::OutputSink::new();
 
@@ -1292,6 +1291,8 @@ static mut PROGRAM_OUT: kernel_core::progout::OutputSink = kernel_core::progout:
 pub const USERLAND_HELLO: &[u8] = include_bytes!("../../userland/bin/riscv64/hello.elf");
 /// `show`, from `userland/` (ADR-207): seeded, prints an object from the namespace.
 pub const USERLAND_SHOW: &[u8] = include_bytes!("../../userland/bin/riscv64/show.elf");
+/// `sort`, from `userland/` (ADR-286): rewrites the object its operator names.
+pub const USERLAND_SORT: &[u8] = include_bytes!("../../userland/bin/riscv64/sort.elf");
 /// `probe`, from `userland/` (ADR-207): the boot suite's probe of `SYS_FS_READ`; never seeded.
 const USERLAND_PROBE: &[u8] = include_bytes!("../../userland/bin/riscv64/probe.elf");
 /// `counter`, from `userland/` (ADR-210): seeded, a program with real mutable globals.
@@ -1564,7 +1565,7 @@ fn run_slice(
         // SAFETY: single-threaded; the run owns this id's record and gives it back here, and a
         // terminated program's request is never served.
         let reason = unsafe {
-            *addr_of_mut!(PENDING_READ) = None;
+            *addr_of_mut!(PENDING_FS) = None;
             *addr_of_mut!(PENDING_PRESENT) = None;
             *addr_of_mut!(PENDING_POLL) = false;
             *addr_of_mut!(PENDING_BRK) = None;
@@ -1578,10 +1579,10 @@ fn run_slice(
         slot.run.status = status;
         return Some(Outcome::Finished);
     }
-    // A read the handler admitted is served now, through THIS program's frames, and its result
+    // An admitted read or write is served now, through THIS program's frames, and its result
     // lands in its saved a0 (ADR-207).
     // SAFETY: single-threaded; the program is off the CPU.
-    if let Some(req) = unsafe { (*addr_of_mut!(PENDING_READ)).take() } {
+    if let Some(req) = unsafe { (*addr_of_mut!(PENDING_FS)).take() } {
         if let (Some(c), Some(st)) = (slot.code.first().copied(), slot.stack) {
             // SAFETY: `c`, `st` and the data frames are this program's own identity-mapped frames,
             // one page each and distinct, untouched while it is off the CPU.
@@ -1594,7 +1595,7 @@ fn run_slice(
                 });
             // SAFETY: as above.
             slot.frame.regs[10] = unsafe {
-                kernel_core::progout::serve_read(
+                kernel_core::progout::serve_fs(
                     &req,
                     services,
                     core::slice::from_raw_parts(c.addr() as *const u8, frames::FRAME_SIZE),
@@ -1740,7 +1741,7 @@ fn run_programs(
 
     // SAFETY: single-threaded; no read or frame is pending before any program has run.
     unsafe {
-        *addr_of_mut!(PENDING_READ) = None;
+        *addr_of_mut!(PENDING_FS) = None;
         *addr_of_mut!(PENDING_PRESENT) = None;
         *addr_of_mut!(PENDING_POLL) = false;
         *addr_of_mut!(PENDING_BRK) = None;
@@ -3089,6 +3090,57 @@ pub fn selftest() -> Result<u32, (u32, &'static str)> {
                     "read: 256 reads allocate exactly what 16 do - nothing per read"
                 );
             }
+            // Programs write what their operator named (ADR-286): the object is replaced whole, and
+            // everything else a program may point the call at is refused with nothing changed.
+            use kernel_core::shell::RunServices;
+            let admin = kernel_core::login::Role::Admin;
+            let mut write = |img: &[u8], case: &[u8], named: &str| {
+                let mut svc = RunServices::new(&mut fs, &mut dev, admin, None, named);
+                let r = run(img, case, &mut svc);
+                let wrote = svc.wrote;
+                (
+                    r.map(|r| (r.exited, r.status)),
+                    wrote,
+                    fs.read(&dev, "note"),
+                )
+            };
+            let replaced = write(USERLAND_PROBE, b"write", "note");
+            let refused = [
+                (&b"write"[..], ""),
+                (b"unnamed", "note"),
+                (b"codesrc", "note"),
+                (b"srcpast", "note"),
+                (b"toolong", "note"),
+                (b"private .users", ".users"),
+            ]
+            .iter()
+            .all(|(case, named)| {
+                let (r, wrote, note) = write(USERLAND_PROBE, case, named);
+                r == Some((true, u64::MAX)) && wrote == 0 && note.is_ok_and(|b| b == b"new words")
+            });
+            check!(
+                replaced.0 == Some((true, 9))
+                    && replaced.1 == 1
+                    && replaced.2.is_ok_and(|b| b == b"new words"),
+                "write: a program replaces an object its operator named"
+            );
+            check!(
+                refused,
+                "write: an object nobody named, the account record, bytes in the code page or past the stack, and too many are refused with nothing changed"
+            );
+            let listed = fs
+                .replace(&mut dev, "note", b"pear\nfig\n\napple\n")
+                .is_ok();
+            let mut svc = RunServices::new(&mut fs, &mut dev, admin, None, "note");
+            let sorted = run(USERLAND_SORT, b"note", &mut svc);
+            check!(
+                listed
+                    && sorted.is_some_and(|r| r.exited && r.status == 4 && r.output.is_empty())
+                    && fs
+                        .read(&dev, "note")
+                        .is_ok_and(|b| b == b"\napple\nfig\npear\n"),
+                "write: `sort` puts an object's lines in order and writes it back"
+            );
         }
         let cv = t.code_va;
         let write = |addr: u64, len: u64| {

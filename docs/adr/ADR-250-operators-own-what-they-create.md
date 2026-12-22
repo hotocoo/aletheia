@@ -37,4 +37,5 @@ listed per-file permissions as an open row.
 ## What this is not
 
 No read permission, no groups, no `chown` command (an admin replaces or removes the object), and
-programs a session runs are not subject to ownership (they can only read).
+programs a session runs were not subject to ownership because they could only read. Since ADR-286 a
+program may write objects named on its command line, under its operator's ownership.

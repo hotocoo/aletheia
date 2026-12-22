@@ -22,7 +22,9 @@ pub const SYS_PROCESS_INFO: u64 = 7;
 /// buf_len)` in the first four argument registers (x0..x3, a0..a3, rdi/rsi/rdx/r10); returns the
 /// object's full length (copied: at most `buf_len`), or `u64::MAX` when refused.
 pub const SYS_FS_READ: u64 = 8;
-/// Write bytes to a capability-bound filesystem object. Reserved until user-memory copying lands.
+/// Replace an object of the namespace that started the program, whole (ADR-286): `(name, name_len,
+/// buf, len)`, at most `progout::MAX_WRITE` bytes; returns `len`, or `u64::MAX` when refused. A
+/// program may write only the objects its operator named on its command line.
 pub const SYS_FS_WRITE: u64 = 9;
 /// List capability-visible filesystem objects. Reserved until user-memory copying lands.
 pub const SYS_FS_LIST: u64 = 10;

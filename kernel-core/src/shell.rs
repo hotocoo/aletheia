@@ -1703,8 +1703,8 @@ fn split_first(line: &str) -> (&str, &str) {
 }
 
 /// What a freshly formatted namespace starts with (ADR-201..222): the userland programs the target
-/// hands in, each under its name (`hello`, `show`, `counter`, `draw`, the game `snake` - built from
-/// Rust source in `userland/`), then `trap` (executes an undefined instruction) and `spin` (never
+/// hands in, each under its name (`hello`, `show`, `sort`, `counter`, `draw`, the game `snake` -
+/// built from Rust source in `userland/`), then `trap` (executes an undefined instruction) and `spin` (never
 /// yields) for this CPU, so a new machine has something to `run`, and two things that must be
 /// contained. Only ever called on the format path, so an object the operator removed is never
 /// brought back.
@@ -2159,6 +2159,68 @@ impl Owners<'_> {
         if self.operator().is_some() {
             self.set(fs, dev, name, None);
         }
+    }
+}
+
+/// Most objects one run may write (ADR-286): each is a journal transaction the console waits for,
+/// and a run is otherwise bounded only in turns.
+pub const MAX_RUN_WRITES: u32 = 64;
+
+/// The namespace as a program started with `run` sees it (ADR-286). It reads what its operator may
+/// read, and writes only objects named on its command line, under its operator's ownership rules
+/// (ADR-250): a program gets no authority nobody typed.
+pub struct RunServices<'a, D: BlockDevice> {
+    fs: &'a mut Filesystem,
+    dev: &'a mut D,
+    owners: Owners<'a>,
+    named: &'a str,
+    /// Objects written so far.
+    pub wrote: u32,
+}
+
+impl<'a, D: BlockDevice> RunServices<'a, D> {
+    /// `named` is the command line, its words the objects the program may write; empty for a run
+    /// that may write nothing.
+    pub fn new(
+        fs: &'a mut Filesystem,
+        dev: &'a mut D,
+        role: crate::login::Role,
+        user: Option<&'a str>,
+        named: &'a str,
+    ) -> Self {
+        RunServices {
+            fs,
+            dev,
+            owners: Owners { role, user },
+            named,
+            wrote: 0,
+        }
+    }
+}
+
+impl<D: BlockDevice> crate::progout::ProgramServices for RunServices<'_, D> {
+    fn read_object(&mut self, name: &str, out: &mut [u8]) -> Result<usize, crate::fs::FsError> {
+        let (fs, dev) = (&*self.fs, &*self.dev);
+        crate::progout::FsServices { fs, dev }.read_object(name, out)
+    }
+
+    fn write_object(&mut self, name: &str, bytes: &[u8]) -> bool {
+        if self.wrote >= MAX_RUN_WRITES
+            || crate::login::is_private(name)
+            || !self.named.split_whitespace().any(|n| n == name)
+            || !self.owners.may_change(self.fs, self.dev, name, &mut |_| {})
+        {
+            return false;
+        }
+        let new = self.fs.stat(self.dev, name).is_err();
+        if self.fs.replace(self.dev, name, bytes).is_err() {
+            return false;
+        }
+        if new {
+            self.owners.created(self.fs, self.dev, name);
+        }
+        self.wrote += 1;
+        true
     }
 }
 
@@ -2823,8 +2885,13 @@ pub fn execute_as<H: ShellHost, D: BlockDevice>(
             } else {
                 match fs.read(dev, name) {
                     Ok(bytes) => {
-                        let mut services = crate::progout::FsServices { fs, dev };
-                        run_program(host, name, args.as_bytes(), &bytes, &mut services, out)
+                        let may_write = authorize(host, role, ShellAction::Write, &mut |_| {});
+                        let named = if may_write { args } else { "" };
+                        let mut services = RunServices::new(fs, dev, role, user, named);
+                        run_program(host, name, args.as_bytes(), &bytes, &mut services, out);
+                        if services.wrote > 0 {
+                            outf!(out, "run: {} wrote {} time(s)", name, services.wrote);
+                        }
                     }
                     Err(e) => out(&fs_error(e)),
                 }

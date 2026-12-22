@@ -1953,3 +1953,131 @@ fn listen_refuses_a_bad_port_by_usage_a_missing_network_by_name_and_a_viewer_by_
         "{denied}"
     );
 }
+
+/// ADR-286: a run writes only what its operator named, under that operator's ownership rules.
+#[test]
+fn a_program_writes_only_what_its_operator_named_and_may_change() {
+    use kernel_core::login::Role;
+    use kernel_core::progout::ProgramServices;
+    use kernel_core::shell::{RunServices, MAX_RUN_WRITES};
+    let mut dev = device();
+    Filesystem::format(&mut dev).unwrap();
+    let mut fs = Filesystem::mount(&mut dev).unwrap();
+    for (name, bytes) in [("shared", &b"old"[..]), (".users", b"accounts")] {
+        fs.create(&mut dev, name, bytes).unwrap();
+    }
+    let ada = Some("ada");
+    let mut run = RunServices::new(&mut fs, &mut dev, Role::Operator, ada, "plan shared .users");
+    assert!(run.write_object("plan", b"by ada's program"));
+    assert!(run.write_object("shared", b"new"));
+    assert!(!run.write_object("other", b"x"), "nobody named it");
+    assert!(
+        !run.write_object("pla", b"x"),
+        "part of a name is not the name"
+    );
+    assert!(!run.write_object(".users", b"x"), "the account record");
+    assert_eq!(run.wrote, 2);
+    assert_eq!(fs.read(&dev, "plan").unwrap(), b"by ada's program");
+    assert_eq!(fs.read(&dev, "shared").unwrap(), b"new");
+    assert_eq!(fs.read(&dev, ".users").unwrap(), b"accounts");
+    assert!(fs.stat(&dev, "other").is_err());
+
+    // What ada's program created is ada's: bob's program may read it, not change it.
+    let bob = Some("bob");
+    let mut run = RunServices::new(&mut fs, &mut dev, Role::Operator, bob, "plan shared");
+    assert!(!run.write_object("plan", b"bob"));
+    assert_eq!(run.read_object("plan", &mut [0; 32]), Ok(16));
+    // One run writes a bounded number of times, refused ones not counted.
+    for _ in 0..MAX_RUN_WRITES {
+        assert!(run.write_object("shared", b"bob"));
+    }
+    assert!(!run.write_object("shared", b"once more"));
+    assert_eq!(fs.read(&dev, "shared").unwrap(), b"bob");
+}
+
+/// ADR-286: the largest write can be made again over itself, by an operator whose ownership record
+/// changes too: the journal's transaction holds the old blocks and the new.
+#[test]
+fn an_object_written_at_the_bound_can_be_written_again() {
+    use kernel_core::login::Role;
+    use kernel_core::progout::{ProgramServices, MAX_WRITE};
+    let mut dev = device();
+    Filesystem::format(&mut dev).unwrap();
+    let mut fs = Filesystem::mount(&mut dev).unwrap();
+    let ada = Some("ada");
+    let mut run =
+        kernel_core::shell::RunServices::new(&mut fs, &mut dev, Role::Operator, ada, "big");
+    assert!(run.write_object("big", &vec![1; MAX_WRITE]));
+    assert!(run.write_object("big", &vec![2; MAX_WRITE]));
+    assert_eq!(fs.read(&dev, "big").unwrap(), vec![2; MAX_WRITE]);
+}
+
+/// A host whose programs write the object `note`, on a console that may or may not write.
+struct WritingHost {
+    may_write: bool,
+    wrote: std::cell::Cell<Option<bool>>,
+}
+
+impl ShellHost for WritingHost {
+    fn arch(&self) -> &str {
+        "test-host"
+    }
+    fn uptime_ns(&self) -> u64 {
+        0
+    }
+    fn free_frames(&self) -> usize {
+        1
+    }
+    fn total_frames(&self) -> usize {
+        1
+    }
+    fn privilege(&self) -> u64 {
+        1
+    }
+    fn authorize(&self, action: ShellAction) -> bool {
+        self.may_write || action != ShellAction::Write
+    }
+    fn program_target(&self) -> Option<kernel_core::elf::Target> {
+        Some(PROGRAM_TARGET)
+    }
+    fn run_programs(
+        &self,
+        _: &[(&kernel_core::elf::Placement, &[u8])],
+        services: &mut dyn kernel_core::progout::ProgramServices,
+    ) -> Option<Vec<kernel_core::shell::ProgramRun>> {
+        self.wrote.set(Some(services.write_object("note", b"new")));
+        None
+    }
+}
+
+/// ADR-286: only `run`, naming the object, on a console that may write itself, lets it through.
+#[test]
+fn a_run_hands_out_writing_only_where_the_console_may_write() {
+    use kernel_core::elf::{build, hello_code, Machine};
+    let hello = build(PROGRAM_TARGET, hello_code(Machine::Aarch64));
+    for (may_write, line, want) in [
+        (true, "run hello note\r", true),
+        (true, "run hello\r", false),
+        (false, "run hello note\r", false),
+        (true, "together hello hello\r", false),
+    ] {
+        let host = WritingHost {
+            may_write,
+            wrote: Default::default(),
+        };
+        let mut dev = device();
+        Filesystem::format(&mut dev).unwrap();
+        let mut fs = Filesystem::mount(&mut dev).unwrap();
+        fs.create(&mut dev, "hello", &hello).unwrap();
+        fs.create(&mut dev, "note", b"old").unwrap();
+        let mut log = String::new();
+        let mut session = Session::new();
+        for b in line.bytes() {
+            session.feed(b, &host, &mut fs, &mut dev, &mut |s| log.push_str(s));
+        }
+        assert_eq!(host.wrote.get(), Some(want), "{line}: {log}");
+        assert_eq!(log.contains("run: hello wrote 1 time(s)"), want, "{log}");
+        let holds = if want { &b"new"[..] } else { b"old" };
+        assert_eq!(fs.read(&dev, "note").unwrap(), holds, "{line}");
+    }
+}

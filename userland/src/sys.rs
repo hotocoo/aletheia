@@ -4,6 +4,7 @@
 
 pub const SYS_EXIT: u64 = 3;
 pub const SYS_FS_READ: u64 = 8;
+pub const SYS_FS_WRITE: u64 = 9;
 pub const SYS_WRITE_CONSOLE: u64 = 12;
 pub const SYS_PRESENT: u64 = 13;
 pub const SYS_POLL_INPUT: u64 = 14;
@@ -74,6 +75,22 @@ pub fn read(name: &[u8], buf: &mut [u8]) -> Result<usize, ()> {
     }
 }
 
+/// The raw `SYS_FS_WRITE` (ADR-286): for programs that probe the kernel's refusals on purpose.
+pub fn write_object_raw(name: u64, name_len: u64, buf: u64, len: u64) -> u64 {
+    // SAFETY: as `read_raw`; the kernel only reads what it is pointed at.
+    unsafe { syscall4(SYS_FS_WRITE, name, name_len, buf, len) }
+}
+
+/// Replace object `name` with `bytes`, whole or not at all. Only an object the operator named on
+/// this program's command line can be written; `bytes` must lie on the stack or in writable data.
+pub fn write_object(name: &[u8], bytes: &[u8]) -> Result<(), ()> {
+    let (n, b) = (name.as_ptr() as u64, bytes.as_ptr() as u64);
+    match write_object_raw(n, name.len() as u64, b, bytes.len() as u64) {
+        u64::MAX => Err(()),
+        _ => Ok(()),
+    }
+}
+
 /// Write `bytes` to the console that started this program. Returns the bytes the console kept.
 pub fn write(bytes: &[u8]) -> Result<usize, ()> {
     // SAFETY: the kernel validates the range against this program's own pages before reading it.
@@ -131,7 +148,12 @@ pub enum Input {
     Key(u8),
     /// The pointer over the window, in its own coordinates: `held` while the left button is
     /// down, `click` when this event is that button changing.
-    Pointer { x: u32, y: u32, held: bool, click: bool },
+    Pointer {
+        x: u32,
+        y: u32,
+        held: bool,
+        click: bool,
+    },
     /// The window lost the keyboard.
     FocusLost,
 }
