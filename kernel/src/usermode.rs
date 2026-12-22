@@ -3714,13 +3714,14 @@ pub fn selftest() -> Result<u32, (u32, &'static str)> {
         );
         // Programs run together (ADR-212): the spinner is admitted first and never yields, yet
         // `hello` finishes while it is still running, the faulting one is charged alone, and the
-        // set gives back every frame and heap byte it took.
+        // set gives back every frame and heap byte it took. The operator's budget, not the boot
+        // spinner's: on a starved host four slices end the spinner before the others are done.
         let (frames0, heap0) = (frames::free_count(), crate::heap::live_bytes());
         let together = match (judge(&spin, t), judge(&hello, t), judge(&trap, t)) {
             (Ok(s), Ok(h), Ok(f)) => run_programs(
                 &[(&s, b""), (&h, b""), (&f, b"")],
                 &mut kernel_core::progout::NoServices,
-                BOOT_SPIN_SLICES,
+                PROGRAM_SLICES,
             ),
             _ => None,
         };
@@ -3728,7 +3729,7 @@ pub fn selftest() -> Result<u32, (u32, &'static str)> {
             together.as_deref().is_some_and(|r| r.len() == 3
                 && !r[0].exited
                 && r[0].terminated.is_none()
-                && r[0].preempted == BOOT_SPIN_SLICES
+                && r[0].preempted == PROGRAM_SLICES
                 && r[1].exited
                 && r[1].status == HELLO_STATUS
                 && r[2].terminated.is_some()

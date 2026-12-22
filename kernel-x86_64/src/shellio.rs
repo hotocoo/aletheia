@@ -234,13 +234,13 @@ impl ShellHost for Host {
         false
     }
 
-    /// A real TCP conversation with a peer, over the device the boot suite proved (ADR-140). A
-    /// machine with no network keeps the trait's default refusal instead of reporting an empty
-    /// answer that would read as a silent peer.
     fn program_net(&self) -> Option<&'static mut dyn kernel_core::progsock::Port> {
         crate::netstatic::program_net()
     }
 
+    /// A real TCP conversation with a peer, over the device the boot suite proved (ADR-140). A
+    /// machine with no network keeps the trait's default refusal instead of reporting an empty
+    /// answer that would read as a silent peer.
     fn tcp_fetch(
         &self,
         ip: [u8; 4],

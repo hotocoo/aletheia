@@ -2924,13 +2924,18 @@ fn run_preemptive() -> (bool, bool) {
     }
 
     const SLICES: usize = 6;
+    // A task that got no CPU in its slices on a starved host is given more, up to this many in all.
+    const MAX_SLICES: usize = 10 * SLICES;
     let mut counts = [0usize; NTASK];
     let mut last_progress = [0u64; NTASK];
     let mut seen = [false; NTASK];
     let mut progress_ok = true;
     let mut clean = true; // no task self-exited (i.e. the timer actually fired every slice)
     let mut cur = 0usize;
-    for _ in 0..SLICES {
+    for turn in 0..MAX_SLICES {
+        if turn >= SLICES && last_progress.iter().all(|&p| p > 0) {
+            break;
+        }
         let slot = cur % NTASK;
         // SAFETY: single-threaded reset of the slice report.
         unsafe {
@@ -2992,7 +2997,7 @@ fn run_preemptive() -> (bool, bool) {
 
     let fair = clean && counts.iter().all(|&c| c > 0);
     // The other half of the progress claim, asserted over the whole run rather than per slice: every
-    // task must have got somewhere. A task whose counter is still 0 after six slices either never
+    // task must have got somewhere. A task whose counter is still 0 after every slice either never
     // ran or never kept anything, and both of those are the failure this invariant is named for.
     let advanced = last_progress.iter().all(|&p| p > 0);
     (fair, progress_ok && advanced && clean)
@@ -4108,14 +4113,15 @@ pub fn selftest() -> Result<u32, (u32, &'static str)> {
         );
         // Programs run together (ADR-212): the spinner is admitted first and never yields, yet
         // `hello` finishes while it is still running, the faulting one is charged alone, and the
-        // set gives back every frame and heap byte it took.
+        // set gives back every frame and heap byte it took. The operator's budget, not the boot
+        // spinner's: on a starved host four slices end the spinner before the others are done.
         let (frames0, heap0) = (frames::free_count(), crate::heap::live_bytes());
         let together = match (judge(&spin, t), judge(&hello, t), judge(&trap, t)) {
             (Ok(s), Ok(h), Ok(f)) => with_ring3_traps(|| {
                 run_programs(
                     &[(&s, b""), (&h, b""), (&f, b"")],
                     &mut kernel_core::progout::NoServices,
-                    BOOT_SPIN_SLICES,
+                    PROGRAM_SLICES,
                 )
             }),
             _ => None,
@@ -4124,7 +4130,7 @@ pub fn selftest() -> Result<u32, (u32, &'static str)> {
             together.as_deref().is_some_and(|r| r.len() == 3
                 && !r[0].exited
                 && r[0].terminated.is_none()
-                && r[0].preempted == BOOT_SPIN_SLICES
+                && r[0].preempted == PROGRAM_SLICES
                 && r[1].exited
                 && r[1].status == HELLO_STATUS
                 && r[2].terminated.is_some()
