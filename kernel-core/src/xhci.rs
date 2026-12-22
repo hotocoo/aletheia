@@ -1933,9 +1933,9 @@ pub struct KeyboardInput<H: VirtioHal, R: NvmeRegs> {
 const REPORTS_PER_POLL: usize = 8;
 /// Key events one report can mean: eight modifiers, six releases and six presses.
 const EVENTS_PER_REPORT: usize = 20;
-/// The queue's fixed size: a full poll of reports, then the releases of a detach.
 /// Notices kept until the caller takes them; one poll makes at most two.
 const NOTICES: usize = 4;
+/// The queue's fixed size: a full poll of reports, then the releases of a detach.
 const EVENT_QUEUE: usize = (REPORTS_PER_POLL + 1) * EVENTS_PER_REPORT;
 
 impl<H: VirtioHal, R: NvmeRegs> KeyboardInput<H, R> {
