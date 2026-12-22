@@ -322,6 +322,11 @@ pub struct FsServices<'a, D: crate::storage::BlockDevice> {
 
 impl<D: crate::storage::BlockDevice> ProgramServices for FsServices<'_, D> {
     fn read_object(&mut self, name: &str, out: &mut [u8]) -> Result<usize, crate::fs::FsError> {
+        // The shell refuses a typed private name; a program can carry one inside it. Absent, not
+        // refused: the answer does not say the record is there.
+        if crate::login::is_private(name) {
+            return Err(crate::fs::FsError::NotFound);
+        }
         self.fs.read_into(self.dev, name, out)
     }
 }
@@ -434,6 +439,25 @@ mod tests {
     use super::*;
 
     static PAGE: [u8; 64] = [b'a'; 64];
+
+    /// The machine's private records do not exist for a program, whatever name it carries.
+    #[test]
+    fn a_program_cannot_read_the_account_or_ownership_record() {
+        use crate::fs::{Filesystem, FsError, FILE_DATA_START};
+        let mut dev = crate::storage::MemBlockDevice::new(FILE_DATA_START + 16);
+        Filesystem::format(&mut dev).unwrap();
+        let mut fs = Filesystem::mount(&mut dev).unwrap();
+        for name in [crate::login::RECORD, crate::login::OWNERS, "plan"] {
+            fs.create(&mut dev, name, b"secret").unwrap();
+        }
+        let mut services = FsServices { fs: &fs, dev: &dev };
+        let mut buf = [0u8; 8];
+        for name in [crate::login::RECORD, crate::login::OWNERS] {
+            assert_eq!(services.read_object(name, &mut buf), Err(FsError::NotFound));
+        }
+        assert_eq!(buf, [0; 8]);
+        assert_eq!(services.read_object("plan", &mut buf), Ok(6));
+    }
 
     /// A program's three pages: code at 0x1000, stack at 0x2000, data at 0x3000.
     const W: Window = Window {
