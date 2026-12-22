@@ -98,6 +98,13 @@ const LOG_BYTES: usize = 512;
 /// Its byte 0: bit 7 says the error was not a queued command's, bits 4:0 are the failed tag.
 const LOG_NQ: u8 = 1 << 7;
 const LOG_TAG_MASK: u8 = 0x1F;
+const LOG_PAGES: u16 = 1;
+/// The page's byte offsets: NQ and tag, the failed command's status and error registers, and its
+/// LBA, least significant byte first.
+const LOG_OFF_TAG: usize = 0;
+const LOG_OFF_STATUS: usize = 2;
+const LOG_OFF_ERROR: usize = 3;
+const LOG_OFF_LBA: [usize; 6] = [4, 5, 6, 8, 9, 10];
 
 /// Most queued commands behind one PxCI write (ADR-297); CAP.NCS and IDENTIFY word 75 may
 /// allow fewer.
@@ -823,27 +830,28 @@ impl<H: VirtioHal, R: Regs> AhciDisk<H, R> {
     }
 
     /// The failed command by the disk's NCQ error log, `None` where the disk will not say or
-    /// says something that cannot be: a bad checksum, a non-queued error, a tag not in `issued`.
+    /// says something that cannot be: a bad checksum, a non-queued error, a tag not in `issued`,
+    /// a status without ERR (which an all-zero page, checksum and all, would pass as tag 0).
     unsafe fn read_ncq_error(&self, issued: u32) -> Option<NcqError> {
-        self.command(ATA_READ_LOG_EXT, LOG_NCQ_ERROR, 1, LOG_BYTES, false)
+        self.command(ATA_READ_LOG_EXT, LOG_NCQ_ERROR, LOG_PAGES, LOG_BYTES, false)
             .ok()?;
         let log = core::slice::from_raw_parts(self.data as *const u8, LOG_BYTES);
-        let tag = log[0] & LOG_TAG_MASK;
+        let tag = log[LOG_OFF_TAG] & LOG_TAG_MASK;
         if log.iter().fold(0u8, |a, &b| a.wrapping_add(b)) != 0
-            || log[0] & LOG_NQ != 0
+            || log[LOG_OFF_TAG] & LOG_NQ != 0
+            || u32::from(log[LOG_OFF_STATUS]) & TFD_ERR == 0
             || issued & (1 << tag) == 0
         {
             return None;
         }
-        // LBA bytes 0..3 at offset 4, 3..6 at offset 8.
-        let lba = [4, 5, 6, 8, 9, 10]
+        let lba = LOG_OFF_LBA
             .iter()
             .rev()
             .fold(0, |a, &i| a << 8 | log[i] as u64);
         Some(NcqError {
             tag,
-            status: log[2],
-            error: log[3],
+            status: log[LOG_OFF_STATUS],
+            error: log[LOG_OFF_ERROR],
             lba,
         })
     }

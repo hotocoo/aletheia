@@ -85,6 +85,8 @@ struct Faults {
     log_foreign_tag: bool,
     log_nq: bool,
     log_refused: bool,
+    /// The log page is all zeros.
+    log_zero: bool,
 }
 
 struct Disk {
@@ -305,6 +307,9 @@ impl Sim {
         log[4..7].copy_from_slice(&[1, 2, 3]);
         log[8..11].copy_from_slice(&[4, 5, 6]);
         log[511] = 0u8.wrapping_sub(log.iter().fold(0u8, |a, &b| a.wrapping_add(b)));
+        if f.log_zero {
+            log = [0; 512];
+        }
         if f.log_bad_sum {
             log[511] ^= 1;
         }
@@ -1276,6 +1281,10 @@ fn a_log_that_cannot_be_believed_names_nothing_and_the_port_still_recovers() {
             log_refused: true,
             ..fail
         },
+        Faults {
+            log_zero: true,
+            ..fail
+        },
     ] {
         for armed in [false, true] {
             let sim = Sim::new(Faults::default(), 512);
@@ -1318,4 +1327,21 @@ fn write_timing_is_for_the_scratch_disk_and_changes_no_byte() {
     assert_eq!(run_of(&d), (Ok(()), want));
     let boot = disks(&sim);
     assert_eq!(boot[0].time_writes(0, &mut out[..BLOCK_SIZE]), None);
+}
+
+/// One slot makes [`RUN`] three batches: after the first fails, the other two are never posted.
+#[test]
+fn a_failed_batch_of_a_run_write_posts_no_further_batch() {
+    let sim = Sim::new(
+        Faults {
+            slots: 1,
+            ..Default::default()
+        },
+        512,
+    );
+    let (mut d, old) = filled(&sim);
+    sim.0.borrow_mut().f.fail = Some(0);
+    assert_eq!(write_of(&mut d), Err(StorageError::Device));
+    assert_eq!(sim.0.borrow().issues, [(true, 1), (false, 1)]);
+    assert_eq!(landed(&d, &old), [false; RUN]);
 }
