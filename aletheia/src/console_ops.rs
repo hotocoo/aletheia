@@ -136,8 +136,8 @@ fn risk_of(name: &str) -> Risk {
         "jobs" => Risk::Safe,
         "help" | "ver" | "arch" | "uptime" | "mem" | "faults" | "mlstat" | "lsblk" | "df"
         | "ls" | "find" | "stat" | "cat" | "head" | "wc" | "grep" | "hexdump" | "sync"
-        | "history" | "echo" | "clear" | "input" | "date" | "display" | "power" | "boot"
-        | "caps" | "net" => Risk::Safe,
+        | "history" | "echo" | "clear" | "input" | "fsck" | "date" | "display" | "power"
+        | "boot" | "caps" | "net" => Risk::Safe,
         // `tasks` starts two kernel-built user-mode stubs in their own address spaces: nothing on
         // any medium changes and nothing leaves the machine (ADR-199).
         "tasks" => Risk::Safe,
@@ -372,6 +372,7 @@ mod tests {
                     | "grep"
                     | "hexdump"
                     | "sync"
+                    | "fsck"
                     | "history"
                     | "echo"
                     | "clear"
