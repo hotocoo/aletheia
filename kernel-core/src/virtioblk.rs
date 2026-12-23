@@ -735,6 +735,11 @@ impl<H: VirtioHal, T: Transport> VirtioBlk<H, T> {
         Ok(())
     }
 
+    /// Did a request stay with the device? Every request is refused while it holds.
+    pub fn is_wedged(&self) -> bool {
+        self.wedged.get()
+    }
+
     /// Would an address this driver never registered be refused as a descriptor? The suite asks this to
     /// prove the DMA gate denies by default (REQ-DRV-006, ADR-043) rather than merely existing.
     pub fn dma_gate_refuses_unregistered(&self) -> bool {
@@ -929,17 +934,19 @@ impl<H: VirtioHal, T: Transport> VirtioBlk<H, T> {
         (self.qsize as usize / (self.run_blocks() + 2)).clamp(1, IN_FLIGHT)
     }
 
-    /// Post (without ringing the doorbell) request slot `j`: a READ of `m` consecutive blocks
-    /// (1 <= m <= `run_blocks`) from `sector` into slot `j`'s data frames, as the chain header,
-    /// `m` device-writable data descriptors, status, starting at descriptor `j * (RUN_BLOCKS + 2)`.
+    /// Post (without ringing the doorbell) request slot `j`: a READ, or with `write` a WRITE
+    /// (ADR-318), of `m` consecutive blocks (1 <= m <= `run_blocks`) at `sector` through slot `j`'s
+    /// data frames, as the chain header, `m` data descriptors (device-writable for a READ only),
+    /// status, starting at descriptor `j * (RUN_BLOCKS + 2)`.
     /// Every address is gated first. Returns what [`Self::submit_batch`] validates the completion
-    /// against: the head, the exact byte count (`m` blocks plus the status byte), and the status
-    /// byte's address.
+    /// against: the head, the exact byte count (the status byte, plus `m` blocks for a READ), and
+    /// the status byte's address.
     unsafe fn post_run(
         &self,
         j: usize,
         sector: u64,
         m: usize,
+        write: bool,
     ) -> Result<(u16, u32, usize), StorageError> {
         if j >= self.in_flight() || m == 0 || m > self.run_blocks() {
             return Err(StorageError::Device);
@@ -958,7 +965,14 @@ impl<H: VirtioHal, T: Transport> VirtioBlk<H, T> {
             }
         }
         let h = hdr as *mut u32;
-        write_volatile(h.add(0), VIRTIO_BLK_T_IN);
+        write_volatile(
+            h.add(0),
+            if write {
+                VIRTIO_BLK_T_OUT
+            } else {
+                VIRTIO_BLK_T_IN
+            },
+        );
         write_volatile(h.add(1), 0);
         write_volatile((hdr + 8) as *mut u64, sector);
         write_volatile(status as *mut u8, 0xff);
@@ -970,12 +984,13 @@ impl<H: VirtioHal, T: Transport> VirtioBlk<H, T> {
                 d,
                 self.run_frame(j * RUN_BLOCKS + k) as u64,
                 BLOCK_SIZE as u32,
-                VIRTQ_DESC_F_NEXT | VIRTQ_DESC_F_WRITE,
+                VIRTQ_DESC_F_NEXT | if write { 0 } else { VIRTQ_DESC_F_WRITE },
                 (d + 1) as u16,
             );
         }
         self.set_desc(d0 + m + 1, status as u64, 1, VIRTQ_DESC_F_WRITE, 0);
-        Ok((d0 as u16, (m * BLOCK_SIZE + 1) as u32, status))
+        let written = if write { 1 } else { m * BLOCK_SIZE + 1 };
+        Ok((d0 as u16, written as u32, status))
     }
 
     /// Read `out` from block `start` in runs of `run_blocks`, `depth` requests behind each doorbell
@@ -1000,7 +1015,7 @@ impl<H: VirtioHal, T: Transport> VirtioBlk<H, T> {
             unsafe {
                 for (j, run) in batch.chunks(per * BLOCK_SIZE).enumerate() {
                     let sector = (first + j * per) as u64 * SECTORS_PER_BLOCK;
-                    reqs[j] = self.post_run(j, sector, run.len() / BLOCK_SIZE)?;
+                    reqs[j] = self.post_run(j, sector, run.len() / BLOCK_SIZE, false)?;
                 }
                 self.submit_batch(&reqs[..runs])?;
                 for (b, blk) in batch.as_chunks_mut::<BLOCK_SIZE>().0.iter_mut().enumerate() {
@@ -1013,6 +1028,68 @@ impl<H: VirtioHal, T: Transport> VirtioBlk<H, T> {
             }
         }
         Ok(())
+    }
+
+    /// Write `blocks` from block `start` in runs of `run_blocks`, `depth` requests behind each
+    /// doorbell (ADR-318). No order inside the run (ADR-296). The bytes are in the driver's frames
+    /// before the doorbell, a batch is answered whole before the next is posted, and a failed batch
+    /// posts nothing further.
+    fn write_runs(
+        &self,
+        start: usize,
+        blocks: &[&[u8; BLOCK_SIZE]],
+        depth: usize,
+    ) -> Result<(), StorageError> {
+        if start > self.num_blocks() || blocks.len() > self.num_blocks() - start {
+            return Err(StorageError::OutOfRange);
+        }
+        let per = self.run_blocks();
+        let depth = depth.clamp(1, self.in_flight());
+        for (c, batch) in blocks.chunks(depth * per).enumerate() {
+            let first = start + c * depth * per;
+            let mut reqs = [(0u16, 0u32, 0usize); IN_FLIGHT];
+            // SAFETY: as in `read_runs`; `post_run` gates every frame before it is filled.
+            unsafe {
+                for (j, run) in batch.chunks(per).enumerate() {
+                    let sector = (first + j * per) as u64 * SECTORS_PER_BLOCK;
+                    reqs[j] = self.post_run(j, sector, run.len(), true)?;
+                    for (k, block) in run.iter().enumerate() {
+                        core::slice::from_raw_parts_mut(
+                            self.run_frame(j * RUN_BLOCKS + k) as *mut u8,
+                            BLOCK_SIZE,
+                        )
+                        .copy_from_slice(&block[..]);
+                    }
+                }
+                self.submit_batch(&reqs[..batch.len().div_ceil(per)])?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Time writing back the `blocks` blocks from `start` one request per block, then in runs one
+    /// request at a time, then in runs with `in_flight` requests behind each doorbell (ADR-318), in
+    /// nanoseconds of the HAL's clock. The bytes written are the bytes already there. Reported,
+    /// never gated.
+    pub fn time_writes(&mut self, start: usize, blocks: usize) -> Option<(u64, u64, u64)> {
+        let mut held = alloc::vec![0u8; blocks * BLOCK_SIZE];
+        self.read_runs(start, &mut held, 1).ok()?;
+        let refs: alloc::vec::Vec<&[u8; BLOCK_SIZE]> =
+            held.as_chunks::<BLOCK_SIZE>().0.iter().collect();
+        let t0 = H::now_ns();
+        for (i, block) in refs.iter().enumerate() {
+            self.write_block(start + i, &block[..]).ok()?;
+        }
+        let t1 = H::now_ns();
+        self.write_runs(start, &refs, 1).ok()?;
+        let t2 = H::now_ns();
+        self.write_runs(start, &refs, self.in_flight()).ok()?;
+        let t3 = H::now_ns();
+        Some((
+            t1.wrapping_sub(t0),
+            t2.wrapping_sub(t1),
+            t3.wrapping_sub(t2),
+        ))
     }
 
     /// Time reading `blocks` blocks from `start` one request per block, then in runs one request
@@ -1077,6 +1154,14 @@ impl<H: VirtioHal, T: Transport> BlockDevice for VirtioBlk<H, T> {
 
     fn read_run(&self, start: usize, out: &mut [u8]) -> Result<(), StorageError> {
         self.read_runs(start, out, IN_FLIGHT)
+    }
+
+    fn write_run(
+        &mut self,
+        start: usize,
+        blocks: &[&[u8; BLOCK_SIZE]],
+    ) -> Result<(), StorageError> {
+        self.write_runs(start, blocks, IN_FLIGHT)
     }
 
     fn flush(&mut self) -> Result<(), StorageError> {
@@ -1240,6 +1325,17 @@ pub fn device_suite_gated<D: BlockDevice, F: FnMut(usize, bool, &str)>(
             ok &= dev.read_block(base + i, &mut one).is_ok()
                 && one[..] == runs[i * BLOCK_SIZE..(i + 1) * BLOCK_SIZE];
         }
+        // ADR-318: the same blocks rewritten as ONE run, each read back alone; a run that
+        // leaves the device is refused.
+        let new: alloc::vec::Vec<u8> = runs.iter().map(|b| !b).collect();
+        let refs: alloc::vec::Vec<&[u8; BLOCK_SIZE]> =
+            new.as_chunks::<BLOCK_SIZE>().0.iter().collect();
+        ok &= dev.write_run(base, &refs).is_ok() && dev.flush().is_ok();
+        for (i, want) in refs.iter().enumerate() {
+            let mut one = [0u8; BLOCK_SIZE];
+            ok &= dev.read_block(base + i, &mut one).is_ok() && one == **want;
+        }
+        ok &= dev.write_run(dev.num_blocks() - 1, &refs[..2]) == Err(StorageError::OutOfRange);
         check!(
             "virtio-blk: runs in flight behind one doorbell answer what block reads answer",
             ok

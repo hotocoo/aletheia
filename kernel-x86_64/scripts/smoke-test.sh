@@ -167,6 +167,7 @@ if [ "$RC" -eq 33 ] \
    && grep -q 'TERMINATED (Fault(UserNotMapped)); system continues' "$LOG" \
    && grep -q 'ALL 17 FILESYSTEM INVARIANTS HOLD' "$LOG" \
    && grep -q 'ALL 25 VIRTIO-BLK INVARIANTS HOLD' "$LOG" \
+   && grep -Eq '\[virtio\] wrote 48 blocks: .* with 4 runs in flight' "$LOG" \
    && grep -qE '\[nvme\] completions: interrupt-driven \(MSI-X vector 0x54, table entry 1\), [0-9]+ interrupts, [0-9]+ sleeps, 0 bound wakes' "$LOG" \
    && grep -qE '\[ahci\] completions: interrupt-driven \(MSI vector 0x55\), [0-9]+ interrupts, [0-9]+ sleeps, 0 bound wakes' "$LOG" \
    && grep -q 'ALL 10 DURABLE-STORE INVARIANTS HOLD' "$LOG" \

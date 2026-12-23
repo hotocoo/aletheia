@@ -147,6 +147,10 @@ struct Faults {
     duplicate: bool,
     /// Report the `n`th completion of a batch one byte short.
     short_nth: Option<usize>,
+    /// Fail the `n`th request of a batch with IOERR and move none of its bytes.
+    fail_nth: Option<usize>,
+    /// Service the whole batch but never publish its last completion.
+    lose_last: bool,
 }
 
 struct MockDev {
@@ -328,16 +332,19 @@ impl Transport for MockDev {
             let mut data: Vec<usize> = vec![];
             let mut status_addr = 0usize;
             while next != 0 {
-                let (addr, _len, _flags, nxt) = rd_desc(desc, next as usize);
+                let (addr, _len, flags, nxt) = rd_desc(desc, next as usize);
                 if nxt == 0 {
                     status_addr = addr as usize;
                 } else {
+                    // VIRTIO 1.1 5.2.6: a buffer is device-writable exactly for a read.
+                    assert_eq!(flags & 2 != 0, rtype == 0, "data descriptor direction");
                     data.push(addr as usize);
                 }
                 next = nxt;
             }
 
-            for (k, &d) in data.iter().enumerate() {
+            let fails = f.fail_nth == Some(done.len());
+            for (k, &d) in data.iter().enumerate().filter(|_| !fails) {
                 let at = sector * 512 + k * BLOCK_SIZE;
                 for i in 0..BLOCK_SIZE {
                     if rtype == 1 {
@@ -348,7 +355,12 @@ impl Transport for MockDev {
                 }
             }
 
-            MockDev::wr8(status_addr, f.status_byte.unwrap_or(VIRTIO_S_OK));
+            let status = if fails {
+                1
+            } else {
+                f.status_byte.unwrap_or(VIRTIO_S_OK)
+            };
+            MockDev::wr8(status_addr, status);
             // The completion length a device HONESTLY reports is the status byte plus every
             // data buffer for a READ - unless a fault overrides it.
             let honest_len = if rtype == 0 {
@@ -371,6 +383,9 @@ impl Transport for MockDev {
         }
         if f.reverse {
             done.reverse();
+        }
+        if f.lose_last {
+            done.pop();
         }
         for (id, wlen) in done {
             let entry = used + 4 + 8 * (s.dev_used % s.qsize as u16) as usize;
@@ -813,4 +828,111 @@ fn after_a_timeout_every_request_refuses_until_a_reset() {
     blk.write_block(3, &data).unwrap();
     blk.read_block(3, &mut buf).unwrap();
     assert_eq!(buf, data);
+}
+
+// ---- ADR-318: a run write with several requests in flight ----------------------------------------
+
+/// Two full batches and a short third.
+const RUN_WRITE_BLOCKS: usize = 2 * IN_FLIGHT * RUN_BLOCKS + 5;
+
+fn distinct(blocks: usize, salt: usize) -> Vec<[u8; BLOCK_SIZE]> {
+    (0..blocks)
+        .map(|i| core::array::from_fn(|j| (i * 41 + j * 5 + salt) as u8))
+        .collect()
+}
+
+fn on_disk(blk: &mut VirtioBlk<HostHal, MockDev>, base: usize, blocks: usize) -> Vec<bool> {
+    let new = distinct(blocks, 9);
+    (0..blocks)
+        .map(|i| {
+            let mut one = [0u8; BLOCK_SIZE];
+            blk.read_block(base + i, &mut one).expect("read back");
+            one == new[i]
+        })
+        .collect()
+}
+
+fn write_new(blk: &mut VirtioBlk<HostHal, MockDev>, base: usize) -> Result<(), StorageError> {
+    let new = distinct(RUN_WRITE_BLOCKS, 9);
+    let refs: Vec<&[u8; BLOCK_SIZE]> = new.iter().collect();
+    blk.write_run(base, &refs)
+}
+
+#[test]
+fn a_run_write_rings_once_per_batch_and_lands_in_any_completion_order() {
+    for (qmax, reverse, doorbells) in [(QMAX_ROOMY, false, 3), (QMAX_ROOMY, true, 3), (8, false, 9)]
+    {
+        let f = Rc::new(RefCell::new(Faults {
+            reverse,
+            ..Default::default()
+        }));
+        let (mut blk, _r, notifies) = mk_driver_q(CAP, f, qmax);
+        write_new(&mut blk, 40).expect("run write");
+        assert_eq!(notifies.get(), doorbells);
+        assert!(on_disk(&mut blk, 40, RUN_WRITE_BLOCKS).iter().all(|&x| x));
+    }
+}
+
+#[test]
+fn a_run_write_off_the_device_is_refused_before_any_request() {
+    let (mut blk, _r, notifies) =
+        mk_driver_q(CAP, Rc::new(RefCell::new(Faults::default())), QMAX_ROOMY);
+    let new = distinct(2, 9);
+    let refs: Vec<&[u8; BLOCK_SIZE]> = new.iter().collect();
+    for start in [blk.num_blocks() - 1, usize::MAX] {
+        assert_eq!(blk.write_run(start, &refs), Err(StorageError::OutOfRange));
+    }
+    assert_eq!(blk.write_run(0, &[]), Ok(()));
+    assert_eq!(notifies.get(), 0);
+}
+
+#[test]
+fn a_refused_request_in_a_run_write_leaves_a_subset_and_posts_no_further_batch() {
+    let f = Rc::new(RefCell::new(Faults {
+        fail_nth: Some(1),
+        ..Default::default()
+    }));
+    let (mut blk, _r, notifies) = mk_driver_q(CAP, f.clone(), QMAX_ROOMY);
+    assert_eq!(write_new(&mut blk, 40), Err(StorageError::Device));
+    assert_eq!(notifies.get(), 1, "a failed batch posts nothing further");
+    assert!(!blk.is_wedged(), "every request was answered");
+    *f.borrow_mut() = Faults::default();
+    let landed = on_disk(&mut blk, 40, RUN_WRITE_BLOCKS);
+    for (i, &l) in landed.iter().enumerate() {
+        let want = i < IN_FLIGHT * RUN_BLOCKS && i / RUN_BLOCKS != 1;
+        assert_eq!(l, want, "block {i}");
+    }
+}
+
+#[test]
+fn a_lying_or_lost_completion_of_a_run_write_wedges_the_driver() {
+    let lies = [
+        Faults {
+            id_lie: Some(1),
+            ..Default::default()
+        },
+        Faults {
+            duplicate: true,
+            ..Default::default()
+        },
+        Faults {
+            lose_last: true,
+            ..Default::default()
+        },
+    ];
+    for (k, lie) in lies.into_iter().enumerate() {
+        let f = Rc::new(RefCell::new(lie));
+        let (mut blk, _r, notifies) = mk_driver_q(CAP, f.clone(), QMAX_ROOMY);
+        blk.set_completion_budget_ns(1_000_000);
+        assert_eq!(
+            write_new(&mut blk, 40),
+            Err(StorageError::Device),
+            "lie {k}"
+        );
+        assert!(blk.is_wedged(), "lie {k}");
+        assert_eq!(notifies.get(), 1, "lie {k}");
+        *f.borrow_mut() = Faults::default();
+        assert_eq!(write_new(&mut blk, 40), Err(StorageError::Device));
+        assert_eq!(notifies.get(), 1, "a wedged driver rings nothing");
+    }
 }

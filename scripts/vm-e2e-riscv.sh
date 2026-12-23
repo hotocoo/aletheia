@@ -117,6 +117,7 @@ echo "$OUT" | grep "SMP INVARIANTS HOLD" >/dev/null           || { echo "FAIL: S
 echo "$OUT" | grep "ALL 17 FILESYSTEM INVARIANTS HOLD" >/dev/null || { echo "FAIL: filesystem invariants marker missing (REQ-FS-001)"; fail=1; }
 # 5 driver invariants + the 12 filesystem behaviors, all over the REAL device (REQ-DRV-004).
 echo "$OUT" | grep "ALL 25 VIRTIO-BLK INVARIANTS HOLD" >/dev/null || { echo "FAIL: virtio-blk invariants marker missing (disk attached, driver must run)"; fail=1; }
+echo "$OUT" | grep -E '\[virtio\] wrote 48 blocks: .* with 4 runs in flight' >/dev/null || { echo "FAIL: virtio-blk did not write its run with requests in flight (REQ-DRV-033, ADR-318)"; fail=1; }
 echo "$OUT" | grep "ALL 10 NETWORK INVARIANTS HOLD" >/dev/null || { echo "FAIL: network invariants marker missing (REQ-NET-001/003; NIC attached, suite must run)"; fail=1; }
 # Graphics over the REAL device (REQ-GFX-001): display info + the whole 2D resource lifecycle.
 echo "$OUT" | grep "ALL 14 VIRTIO-GPU INVARIANTS HOLD" >/dev/null || { echo "FAIL: virtio-gpu invariants marker missing (REQ-GFX-001; GPU attached, suite must run)"; fail=1; }

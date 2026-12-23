@@ -167,6 +167,20 @@ pub fn block_suite(dev: &mut VirtioBlk) -> Result<u32, (u32, &'static str)> {
                     one / deep.max(1)
                 );
             }
+            // Run writes (ADR-318): the same blocks, their own bytes written back.
+            if let Some((one, run, deep)) =
+                dev.time_writes(kernel_core::storage::DATA_START + 30, 48)
+            {
+                kprintln!(
+                    "[virtio] wrote 48 blocks: {} us one request per block, {} us in runs of {}, {} us with {} runs in flight ({}x)",
+                    one / 1000,
+                    run / 1000,
+                    dev.run_blocks(),
+                    deep / 1000,
+                    dev.in_flight(),
+                    one / deep.max(1)
+                );
+            }
             Ok(n as u32)
         }
         Err((idx, name)) => Err((idx as u32, name)),
