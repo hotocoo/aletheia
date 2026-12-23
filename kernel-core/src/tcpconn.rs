@@ -18,12 +18,18 @@
 //!
 //! ## What this connection deliberately does NOT do
 //!
-//! No reassembly of out-of-order segments (they are dropped and re-acknowledged, which makes the
-//! peer retransmit), no selective acknowledgement, no window scaling, and no simultaneous open.
+//! No selective acknowledgement, no window scaling, and no simultaneous open.
 //! The retransmission timeout is estimated from measured round trips (RFC 6298, ADR-233), never
 //! below the caller's initial value. Each omission is a thing a browser's
 //! transport can live without on this wire, and each is stated here rather than discovered by
 //! someone reading the code for it.
+//!
+//! ## Segments that arrive out of order (REQ-NET-014, ADR-316)
+//!
+//! Data inside the advertised window is put in the receive buffer at its own offset and recorded
+//! in a table of [`HELD_RANGES`] ranges; it is delivered when the gap before it fills. A byte once
+//! accepted or held is never written again: a later, different copy of the same sequence numbers
+//! is how data is injected into a stream, so the first copy wins.
 
 use crate::tcp::{
     build_segment, seq_leq, seq_lt, Segment, TcpView, ACK, FIN, PSH, RST, SYN, TCP_HDR_MIN,
@@ -47,6 +53,12 @@ const FIRST_GROUP_OCTET: u8 = 224;
 pub fn no_such_peer(src: [u8; 4], local: [u8; 4]) -> bool {
     src == [0; 4] || src[0] >= FIRST_GROUP_OCTET || src == local
 }
+/// Separate runs of out-of-order bytes held at once; a segment needing one more is dropped. Four
+/// covers one loss in a full window (at most three segments can follow it) with one to spare.
+pub const HELD_RANGES: usize = 4;
+/// Duplicate acknowledgements owed at once: enough for a peer's three-duplicate threshold, and a
+/// bound on what a flood of out-of-order segments can make this side send.
+const DUP_ACKS_OWED_MAX: u8 = 8;
 /// How many times one segment is retransmitted before the connection declares the peer gone.
 pub const MAX_RETRIES: u8 = 5;
 /// The estimated timeout never exceeds this many initial timeouts (60 s at the console's 200 ms).
@@ -89,8 +101,8 @@ pub enum TcpRefusal {
     SendFull,
     /// A segment whose ports are not this connection's pair.
     NotOurs,
-    /// A segment outside the receive window: not the next byte expected. Dropped and
-    /// re-acknowledged rather than reassembled.
+    /// A segment that is neither the next byte expected nor one this side can hold: outside the
+    /// receive window, a range too many, or no data. Dropped and re-acknowledged.
     OutOfWindow,
     /// An acknowledgement of bytes that were never sent.
     AckTooHigh,
@@ -160,6 +172,12 @@ pub struct Connection {
 
     recv: [u8; RECV_CAP],
     recv_len: usize,
+    /// Out-of-order bytes waiting in `recv`: `[start, end)` as offsets from `rcv_nxt`, disjoint
+    /// and not touching, the first `held_len` entries. Offsets, so sequence wrap never shows.
+    held: [(usize, usize); HELD_RANGES],
+    held_len: usize,
+    /// Acknowledgements still owed for out-of-order segments, one each (the peer counts them).
+    dup_acks_owed: u8,
 
     /// The application asked to close; a FIN follows once the staged bytes are acknowledged.
     close_pending: bool,
@@ -195,6 +213,8 @@ pub struct Connection {
     pub refusals: u64,
     pub bytes_in: u64,
     pub bytes_out: u64,
+    /// Segments that arrived ahead of a gap and were kept.
+    pub segments_held: u64,
 }
 
 impl Connection {
@@ -216,6 +236,9 @@ impl Connection {
             in_flight: 0,
             recv: [0; RECV_CAP],
             recv_len: 0,
+            held: [(0, 0); HELD_RANGES],
+            held_len: 0,
+            dup_acks_owed: 0,
             close_pending: false,
             fin_seq: None,
             ack_due: false,
@@ -234,6 +257,7 @@ impl Connection {
             refusals: 0,
             bytes_in: 0,
             bytes_out: 0,
+            segments_held: 0,
         }
     }
 
@@ -413,6 +437,8 @@ impl Connection {
         self.retries = 0;
         self.syn_due = true;
         self.last_tx = now;
+        self.held_len = 0;
+        self.dup_acks_owed = 0;
         Ok(())
     }
 
@@ -439,7 +465,8 @@ impl Connection {
     pub fn recv(&mut self, out: &mut [u8]) -> usize {
         let take = self.recv_len.min(out.len());
         out[..take].copy_from_slice(&self.recv[..take]);
-        self.recv.copy_within(take..self.recv_len, 0);
+        // The whole tail moves: held bytes sit beyond `recv_len`.
+        self.recv.copy_within(take.., 0);
         self.recv_len -= take;
         take
     }
@@ -592,33 +619,57 @@ impl Connection {
                 return TcpEvent::Refused(r);
             }
         }
-        // Out of order, or a retransmission of something already taken: acknowledge what we DO
-        // have and drop the rest. This stack reassembles nothing, by stated scope, so the peer's
-        // retransmission is what makes progress.
-        if seg.seq != self.rcv_nxt {
-            if seg.seq_len() > 0 {
-                self.ack_due = true;
-                self.refusals += 1;
-                return TcpEvent::Refused(TcpRefusal::OutOfWindow);
+        // How much of this segment was already taken. A resend that carries something new past
+        // `rcv_nxt` (bytes, or a FIN) is in order once that front is cut off; the bytes already
+        // accepted are not written again.
+        let old = self.rcv_nxt.wrapping_sub(seg.seq) as usize;
+        let len = seg.payload.len();
+        let resend = !seg.has(SYN) && (old < len || (old == len && seg.has(FIN)));
+        if old != 0 && !resend {
+            if seg.seq_len() == 0 {
+                return self.after_ack_event();
             }
-            return self.after_ack_event();
+            if seq_lt(self.rcv_nxt, seg.seq) {
+                // Ahead of a gap: keep what fits the window, and acknowledge each such segment
+                // so the peer can tell a loss from a delay.
+                self.dup_acks_owed = (self.dup_acks_owed + 1).min(DUP_ACKS_OWED_MAX);
+                if self.hold(seg) {
+                    self.segments_held += 1;
+                    return TcpEvent::Nothing;
+                }
+            } else {
+                self.ack_due = true;
+            }
+            self.refusals += 1;
+            return TcpEvent::Refused(TcpRefusal::OutOfWindow);
         }
+        let payload = &seg.payload[old..];
         let mut event = TcpEvent::Nothing;
-        if !seg.payload.is_empty() {
-            if seg.payload.len() > RECV_CAP - self.recv_len {
+        if !payload.is_empty() || seg.has(FIN) {
+            if payload.len() > RECV_CAP - self.recv_len {
                 // No room: do NOT advance the acknowledgement. The peer will send it again after
                 // the application reads, which is exactly what a closed window means.
                 self.ack_due = true;
                 self.refusals += 1;
                 return TcpEvent::Refused(TcpRefusal::RecvFull);
             }
-            self.recv[self.recv_len..self.recv_len + seg.payload.len()]
-                .copy_from_slice(seg.payload);
-            self.recv_len += seg.payload.len();
-            self.rcv_nxt = self.rcv_nxt.wrapping_add(seg.payload.len() as u32);
-            self.bytes_in += seg.payload.len() as u64;
+            self.place(0, payload);
+            // Nothing lies beyond a FIN, so whatever was held past it is discarded.
+            let advance = if seg.has(FIN) {
+                self.held_len = 0;
+                payload.len()
+            } else {
+                self.drain_held(payload.len())
+            };
+            // The cumulative acknowledgement says more than any duplicate still owed.
+            self.dup_acks_owed = 0;
             self.ack_due = true;
-            event = TcpEvent::Data(seg.payload.len());
+            if advance > 0 {
+                self.recv_len += advance;
+                self.rcv_nxt = self.rcv_nxt.wrapping_add(advance as u32);
+                self.bytes_in += advance as u64;
+                event = TcpEvent::Data(advance);
+            }
         }
         if seg.has(FIN) {
             self.rcv_nxt = self.rcv_nxt.wrapping_add(1);
@@ -635,6 +686,77 @@ impl Connection {
             return self.after_ack_event();
         }
         event
+    }
+
+    /// Keep an out-of-order segment's bytes, if they lie wholly inside the window and the table
+    /// has room. Only while the peer may still send, and never its FIN: it sends that again.
+    fn hold(&mut self, seg: &TcpView<'_>) -> bool {
+        let start = seg.seq.wrapping_sub(self.rcv_nxt) as usize;
+        let window = RECV_CAP - self.recv_len;
+        let open = matches!(
+            self.state,
+            TcpState::Established | TcpState::FinWait1 | TcpState::FinWait2
+        );
+        if !open
+            || seg.has(SYN)
+            || seg.payload.is_empty()
+            || start >= window
+            || seg.payload.len() > window - start
+        {
+            return false;
+        }
+        // Merge with every range it overlaps or touches.
+        let (mut lo, mut hi) = (start, start + seg.payload.len());
+        let mut kept = [(0, 0); HELD_RANGES];
+        let mut n = 0;
+        for &(a, b) in &self.held[..self.held_len] {
+            if b < start || a > start + seg.payload.len() {
+                kept[n] = (a, b);
+                n += 1;
+            } else {
+                lo = lo.min(a);
+                hi = hi.max(b);
+            }
+        }
+        if n == HELD_RANGES {
+            return false;
+        }
+        self.place(start, seg.payload);
+        kept[n] = (lo, hi);
+        self.held = kept;
+        self.held_len = n + 1;
+        true
+    }
+
+    /// Write `bytes` at offset `at` from `rcv_nxt`, leaving every byte already held as it is.
+    /// The caller has checked that they fit the window.
+    fn place(&mut self, at: usize, bytes: &[u8]) {
+        for (offset, &byte) in (at..).zip(bytes) {
+            let held = self.held[..self.held_len]
+                .iter()
+                .any(|&(a, b)| (a..b).contains(&offset));
+            if !held {
+                self.recv[self.recv_len + offset] = byte;
+            }
+        }
+    }
+
+    /// `n` in-order bytes arrived: take in every held range they reach, rebase the rest, and
+    /// return how far the stream advanced.
+    fn drain_held(&mut self, n: usize) -> usize {
+        let mut advance = n;
+        while let Some(i) = self.held[..self.held_len]
+            .iter()
+            .position(|&(a, _)| a <= advance)
+        {
+            advance = advance.max(self.held[i].1);
+            self.held_len -= 1;
+            self.held[i] = self.held[self.held_len];
+        }
+        for range in &mut self.held[..self.held_len] {
+            *range = (range.0 - advance, range.1 - advance);
+        }
+        advance
     }
 
     /// What a pure acknowledgement meant: possibly the end of the connection.
@@ -763,6 +885,13 @@ impl Connection {
         let window = self.snd_wnd.min(SEND_CAP as u32) as usize;
         let unsent = self.send_len - self.in_flight;
 
+        // A duplicate acknowledgement carries no data, or the peer does not count it.
+        if self.dup_acks_owed > 0 {
+            self.dup_acks_owed -= 1;
+            self.ack_due = false;
+            return self.emit_ack(buf);
+        }
+
         // 1. New data, bounded by the peer's window and one MSS.
         if unsent > 0 && self.in_flight < window {
             let room = (window - self.in_flight).min(MSS).min(unsent);
@@ -817,7 +946,9 @@ impl Connection {
 
         // 3. Our FIN, once everything staged is acknowledged.
         if self.close_pending && self.send_len == 0 {
-            let retransmit = self.fin_seq.is_some() && expired;
+            // An acknowledged FIN is never sent again: in FIN-WAIT-2 the peer may still be sending,
+            // and repeating it would spend the retry budget and end a half-closed connection.
+            let retransmit = expired && self.fin_seq.is_some_and(|fs| seq_leq(self.snd_una, fs));
             if self.fin_seq.is_none() || retransmit {
                 if retransmit {
                     if self.retries >= MAX_RETRIES {
@@ -857,18 +988,23 @@ impl Connection {
         // 4. A bare acknowledgement for something that arrived.
         if self.ack_due {
             self.ack_due = false;
-            return self.emit(
-                buf,
-                Segment {
-                    seq: self.snd_nxt,
-                    ack: self.rcv_nxt,
-                    flags: ACK,
-                    window: (RECV_CAP - self.recv_len) as u16,
-                    payload: &[],
-                },
-            );
+            return self.emit_ack(buf);
         }
         None
+    }
+
+    /// An acknowledgement with nothing else in it.
+    fn emit_ack(&mut self, buf: &mut [u8]) -> Option<usize> {
+        self.emit(
+            buf,
+            Segment {
+                seq: self.snd_nxt,
+                ack: self.rcv_nxt,
+                flags: ACK,
+                window: (RECV_CAP - self.recv_len) as u16,
+                payload: &[],
+            },
+        )
     }
 
     /// Put one segment on the caller's buffer and count it.

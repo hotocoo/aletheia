@@ -371,7 +371,7 @@ CONTRACT=(
   "tcpconn: a zero window stops data, and the bytes stay staged rather than lost"
   "tcpconn: an acknowledgement of data never sent is refused and changes nothing"
   "tcpconn: in-order data is readable once and acknowledged by exactly its length"
-  "tcpconn: an out-of-order segment is dropped, re-acknowledged and counted"
+  "tcpconn: an out-of-order segment is held, re-acknowledged and delivered when the gap fills"
   "tcpconn: data with no room is dropped without acknowledging it"
   "tcpconn: a reset ends the connection by name and it transmits nothing after"
   "tcpconn: a close sends FIN after the staged bytes and walks to TIME-WAIT"

@@ -327,26 +327,26 @@ pub fn tcpconn_suite(
         );
     }
 
-    // 9 — an out-of-order segment is dropped and RE-acknowledged, never reassembled. The peer's
-    //     retransmission is what makes progress, and the refusal is counted.
+    // 9 — a segment ahead of a gap is kept, not delivered: it is acknowledged with what we DO
+    //     have, and delivered once the gap fills. A later copy of held bytes changes nothing.
     {
         let mut c = Connection::new(CLIENT, CPORT, SERVER, SPORT, RTO);
         let now = handshake(&mut c, &mut tx, &mut rx);
-        let ev = deliver(
-            &mut c,
-            &mut rx,
-            0x5001 + 100,
-            0x1001,
-            ACK | PSH,
-            4096,
-            b"future",
-            now,
-        );
+        c.poll_transmit(now, &mut tx);
+        let data = ACK | PSH;
+        let early = deliver(&mut c, &mut rx, 0x5005, 0x1001, data, 4096, b"gap", now);
+        let waiting = c.readable() == 0;
         let n1 = c.poll_transmit(now + 1, &mut tx).unwrap_or(0);
-        let reacked = sent(&tx, n1).is_some_and(|s| s.ack == 0x5001);
+        let reacked = sent(&tx, n1).is_some_and(|s| s.ack == 0x5001 && s.payload.is_empty());
+        deliver(&mut c, &mut rx, 0x5005, 0x1001, data, 4096, b"BAD", now);
+        let filled = deliver(&mut c, &mut rx, 0x5001, 0x1001, data, 4096, b"the ", now);
         check!(
-            ev == TcpEvent::Refused(TcpRefusal::OutOfWindow) && c.readable() == 0 && reacked,
-            "tcpconn: an out-of-order segment is dropped, re-acknowledged and counted"
+            early == TcpEvent::Nothing
+                && waiting
+                && reacked
+                && filled == TcpEvent::Data(7)
+                && c.received() == b"the gap",
+            "tcpconn: an out-of-order segment is held, re-acknowledged and delivered when the gap fills"
         );
     }
 
@@ -604,15 +604,19 @@ pub fn tcpconn_suite(
             let k = c.poll_transmit(now, &mut tx).unwrap_or(0);
             let flight = sent(&tx, k).map(|s| s.payload.len() as u32).unwrap_or(0);
             ack = ack.wrapping_add(flight);
+            // The second half first, so every round holds a segment and then fills the gap.
+            let ahead = seq.wrapping_add(payload.len() as u32);
+            deliver(&mut c, &mut rx, ahead, ack, ACK | PSH, 4096, &payload, now);
+            c.poll_transmit(now, &mut tx);
             deliver(&mut c, &mut rx, seq, ack, ACK | PSH, 4096, &payload, now);
-            seq = seq.wrapping_add(payload.len() as u32);
-            let mut sink = [0u8; 64];
+            seq = ahead.wrapping_add(payload.len() as u32);
+            let mut sink = [0u8; 128];
             c.recv(&mut sink);
             now += 1;
         }
         let after = used_bytes();
         check!(
-            after == before && c.segments_out > 100 && c.bytes_in > 1000,
+            after == before && c.segments_out > 100 && c.bytes_in > 1000 && c.segments_held > 100,
             "tcpconn: two hundred segments in and out allocate nothing at all"
         );
     }
