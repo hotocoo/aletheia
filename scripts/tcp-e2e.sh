@@ -497,7 +497,7 @@ x86_leg() {
   local img="$ROOT/kernel-x86_64/build/aletheia-x86_64-interactive.img"
   CARGO_FEATURES=interactive IMG="$img" "$ROOT/kernel-x86_64/scripts/build-image-linux.sh" \
     || { echo "  FAIL [$label] build"; fail=1; return 1; }
-  local work; work="$(mktemp -d)"
+  local work; work="$(mktemp -d)" || { echo "  FAIL no scratch directory"; fail=1; return 1; }
   dd if=/dev/zero of="$work/scratch.img" bs=1048576 count=1 2>/dev/null
   dd if=/dev/zero of="$work/persist.img" bs=1048576 count=1 2>/dev/null
   cp "$vars" "$work/vars.fd"

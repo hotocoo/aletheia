@@ -48,7 +48,9 @@ run_target() {
   fi
 
   "${args[@]}" & local pid=$!
-  trap 'kill -9 "$pid" 2>/dev/null || true; rm -f "$qmp" "$ser"' RETURN
+  # EXIT too: under `set -e` a failed step leaves the script, not the function.
+  # shellcheck disable=SC2064
+  trap "kill -9 $pid 2>/dev/null || true; rm -f '$qmp' '$ser'" RETURN EXIT
 
   python3 - "$qmp" "$ser" "$log" "$dir/target/desktop-e2e-$arch.ppm" "$ROOT/kernel-core/assets/wallpaper-640x240.bgr" <<'PY'
 import json, re, socket, sys, threading, time
@@ -262,7 +264,7 @@ print(f'cat memo: {got!r}')
 assert '\nhyellos\nworlds\n' in got, 'the saved object is not what was typed'
 print('DESKTOP LIVE E2E: PASS')
 PY
-  kill -9 "$pid" 2>/dev/null || true; trap - RETURN; rm -f "$qmp" "$ser"
+  kill -9 "$pid" 2>/dev/null || true; trap - RETURN EXIT; rm -f "$qmp" "$ser"
   echo "DESKTOP-E2E-$arch: PASS"
 }
 
