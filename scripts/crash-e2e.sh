@@ -22,6 +22,93 @@ CRASH_TARGETS="${CRASH_TARGETS:-aarch64 riscv64 x86-64}"
 want() { case " $CRASH_TARGETS " in *" $1 "*) return 0 ;; esac; return 1; }
 fail=0; declare -a RESULTS=()
 
+# ADR-319: a virtio-blk disk that keeps a write is reset. QMP throttles the persistent disk to one
+# byte a second, so a commit outlasts the driver's twenty-second budget; the driver must fail that
+# command, reset the device, go on reading, refuse to write until the next boot has replayed the
+# journal, and that boot must find the object whole.
+wedge() {
+  local label="$1"; shift
+  local q; q="$(mktemp -d)"
+  python3 - "$label" "$q/qmp" "$@" <<'PY'
+import atexit, json, os, select, socket, subprocess, sys, time
+label, path = sys.argv[1:3]
+argv = sys.argv[3:] + ["-qmp", f"unix:{path},server=on,wait=off"]
+STALL_BPS = 1
+OLD, NEW = b"w-before-the-stall", b"w-during-the-stall"
+KEPT = b"r-never-read-this-boot"
+p = None; buf = bytearray()
+# No exit, by a failed check or an exception, leaves a QEMU behind.
+atexit.register(lambda: p and p.poll() is None and p.kill())
+def fail(why):
+    print(f"  FAIL [{label}] wedge: {why}")
+    print("    last bytes: " + bytes(buf[-600:]).decode("utf-8", "replace").replace("\n", "\n    | "))
+    sys.exit(1)
+def pump(t):
+    r, _, _ = select.select([p.stdout], [], [], t)
+    if r: buf.extend(os.read(p.stdout.fileno(), 65536))
+def run(cmd, limit=120):
+    mark = len(buf)
+    if cmd: p.stdin.write(cmd + b"\r"); p.stdin.flush()
+    end = time.time() + limit
+    while buf.find(b"aletheia> ", mark + len(cmd)) < 0:
+        if p.poll() is not None or time.time() > end: fail(f"`{cmd[:20]!r}` did not answer")
+        pump(0.05)
+    return bytes(buf[mark + len(cmd):])
+def boot():
+    global p, buf
+    buf = bytearray()
+    p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    # The boot suites print prompts of their own: the console's comes after its banner.
+    end = time.time() + 400
+    while not (b"interactive console" in buf
+               and b"aletheia> " in buf[buf.find(b"interactive console"):]):
+        if p.poll() is not None or time.time() > end: fail("the machine never reached its console")
+        pump(0.05)
+    time.sleep(1); pump(0.2)
+def halt():
+    p.stdin.write(b"halt\r"); p.stdin.flush()
+    try: p.wait(timeout=60)
+    except subprocess.TimeoutExpired: p.kill()
+def throttle(bps):
+    s = socket.socket(socket.AF_UNIX); s.connect(path); f = s.makefile("rw")
+    f.readline()
+    # Both disks: virtio-mmio hands out its slots from the top, so which drive the console took
+    # differs by machine, and the other one is idle there.
+    for msg in [{"execute": "qmp_capabilities"}] + [
+                {"execute": "block_set_io_throttle", "arguments": {"device": d, "bps": 0,
+                 "bps_rd": 0, "bps_wr": bps, "iops": 0, "iops_rd": 0, "iops_wr": 0}}
+                for d in ("blk0", "blk1")]:
+        f.write(json.dumps(msg) + "\n"); f.flush()
+        while True:
+            got = json.loads(f.readline())
+            if "error" in got: fail(f"QMP refused: {got['error']}")
+            if "return" in got: break
+    s.close()
+
+boot()
+if b"wrote" not in run(b"write r " + KEPT): fail("the object to read later was not written")
+halt()
+boot()
+if b"wrote" not in run(b"write w " + OLD): fail("the write before the stall failed")
+throttle(STALL_BPS)
+t0 = time.time()
+if b"wrote" in run(b"write w " + NEW): fail("the stalled write was reported as done")
+stalled = time.time() - t0
+if stalled < 15: fail(f"the write failed after {stalled:.0f} s, before the driver's budget")
+throttle(0)
+if KEPT not in run(b"cat r"): fail("the disk did not answer a read after the reset")
+if b"wrote" in run(b"write w again"): fail("a disk with a write of unknown outcome took another")
+halt()
+boot()
+got = run(b"cat w")
+if (OLD in got) == (NEW in got): fail("after reboot the object is neither whole version")
+if b"wrote" not in run(b"write w after-reboot"): fail("after reboot the disk still refused writes")
+halt()
+print(f"    wedge: a write stalled {stalled:.0f} s was failed, the reset disk read on, refused writes until reboot, and the object came back whole")
+PY
+  local rc=$?; rm -rf "$q"; return $rc
+}
+
 rounds() {
   local label="$1"; shift
   python3 - "$label" "$CRASH_SEED" "$CRASH_ROUNDS" "$@" <<'PY'
@@ -137,6 +224,8 @@ print(f"    {kills} crashes, {version} versions issued, {checked} object checks 
 if present == 0:
     fail("no object was ever found present - the check proved nothing")
 PY
+  local rc=$?; [ "$rc" -eq 0 ] || return "$rc"
+  wedge "$label" "$@"
 }
 
 mmio_leg() {

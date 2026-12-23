@@ -315,6 +315,8 @@ fn getc() -> Option<u8> {
 fn mount_or_format<D: BlockDevice>(dev: &mut D) -> Option<Filesystem> {
     let mut fs = match Filesystem::mount(dev) {
         Ok(fs) => fs,
+        // A disk that did not answer is not a blank one: never format it (ADR-319).
+        Err(fs::FsError::Storage(_)) => return None,
         Err(_) => {
             kprintln!("[console] no namespace on this device — formatting a fresh one");
             Filesystem::format(dev).ok()?;
@@ -428,6 +430,8 @@ pub fn interactive() -> ! {
     kprintln!("========================================");
     match crate::virtio::persistent_device() {
         Some(mut disk) => {
+            // A request left with the device resets it instead of ending the disk (ADR-319).
+            disk.enable_recovery();
             // Block completions wake the CPU (ADR-261): the PLIC source is routed by
             // `conirq::init`, and until then the wait spins.
             if crate::virtio::persistent_base().is_some_and(crate::conirq::arm_blk) {

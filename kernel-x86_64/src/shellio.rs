@@ -364,6 +364,8 @@ fn getc() -> Option<u8> {
 fn mount_or_format<D: BlockDevice>(dev: &mut D) -> Option<Filesystem> {
     let mut fs = match Filesystem::mount(dev) {
         Ok(fs) => fs,
+        // A disk that did not answer is not a blank one: never format it (ADR-319).
+        Err(fs::FsError::Storage(_)) => return None,
         Err(_) => {
             kprintln!("[console] no namespace on this device — formatting a fresh one");
             Filesystem::format(dev).ok()?;
@@ -552,6 +554,11 @@ pub fn interactive(disk_opt: Option<crate::virtio::VirtioBlk>) -> ! {
     // remapping unit, which the emulator mishandles (ADR-073).
     match disk_opt {
         Some(mut disk) => {
+            // A request left with the device resets it instead of ending the disk (ADR-319).
+            disk.enable_recovery();
+            // The VT-d gate shortened this disk's wait to make its probes quick; a console write gets
+            // the whole budget back, or a slow host would look like a wedge.
+            disk.set_completion_budget_ns(kernel_core::virtioblk::SUBMIT_BUDGET_NS);
             #[cfg(feature = "interactive")]
             arm_blk_interrupt(&mut disk);
             kprintln!(

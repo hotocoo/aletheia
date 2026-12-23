@@ -95,6 +95,11 @@ const PAGE: usize = 4096;
 /// DMA-able identity-mapped frame inside a hosted process (VA == PA trivially).
 struct HostHal;
 
+thread_local! {
+    /// Frames this test's driver asked for.
+    static FRAMES: Cell<usize> = const { Cell::new(0) };
+}
+
 // The host stand-in's clock: a counter that advances by `HOST_CLOCK_STEP_NS` every time the driver
 // looks at it, so a test can decide how much "time" one poll costs - and prove the completion
 // wait is bounded by the clock and not by how many times the driver looked (ADR-150). Thread-local
@@ -119,6 +124,7 @@ impl VirtioHal for HostHal {
         HOST_CLOCK_NS.with(|c| c.fetch_add(step, Ordering::Relaxed))
     }
     fn alloc_frame() -> Option<usize> {
+        FRAMES.with(|c| c.set(c.get() + 1));
         unsafe {
             let layout = std::alloc::Layout::from_size_align(PAGE, PAGE).unwrap();
             let p = std::alloc::alloc_zeroed(layout);
@@ -151,6 +157,10 @@ struct Faults {
     fail_nth: Option<usize>,
     /// Service the whole batch but never publish its last completion.
     lose_last: bool,
+    /// The status register never reads back 0 after a reset.
+    stuck_reset: bool,
+    /// The device stops offering FLUSH.
+    drop_flush: bool,
 }
 
 struct MockDev {
@@ -160,6 +170,8 @@ struct MockDev {
     faults: SharedFaults,
     /// How many times the driver rang the doorbell.
     notifies: Rc<Cell<u32>>,
+    /// How many times the driver bound the queue's interrupt.
+    binds: Rc<Cell<u32>>,
 }
 
 struct MockState {
@@ -210,6 +222,7 @@ impl MockDev {
             }),
             faults,
             notifies: Rc::new(Cell::new(0)),
+            binds: Rc::new(Cell::new(0)),
         }
     }
 }
@@ -248,7 +261,9 @@ impl Transport for MockDev {
     }
     unsafe fn device_features(&self, sel: u32) -> u32 {
         let s = self.st.borrow();
-        if sel == 0 {
+        if sel == 0 && self.faults.borrow().drop_flush {
+            0
+        } else if sel == 0 {
             s.feat_lo
         } else {
             s.feat_hi
@@ -261,6 +276,9 @@ impl Transport for MockDev {
     unsafe fn set_status(&self, value: u32) {
         let mut s = self.st.borrow_mut();
         s.regs[0x070 / 4] = value;
+        if value == 0 && self.faults.borrow().stuck_reset {
+            s.regs[0x070 / 4] = 0x40; // DEVICE_NEEDS_RESET
+        }
         if value == 0 {
             // A device reset forgets where it was in the rings, as real hardware does.
             s.dev_avail = 0;
@@ -268,6 +286,10 @@ impl Transport for MockDev {
         }
     }
     unsafe fn select_queue(&self, _queue: u16) {}
+    unsafe fn configure_queue_interrupt(&self, _queue: u16, _vector: u16) -> bool {
+        self.binds.set(self.binds.get() + 1);
+        true
+    }
     unsafe fn queue_num_max(&self) -> u32 {
         self.st.borrow().qmax
     }
@@ -934,5 +956,138 @@ fn a_lying_or_lost_completion_of_a_run_write_wedges_the_driver() {
         *f.borrow_mut() = Faults::default();
         assert_eq!(write_new(&mut blk, 40), Err(StorageError::Device));
         assert_eq!(notifies.get(), 1, "a wedged driver rings nothing");
+    }
+}
+
+// ---- ADR-319: a disk that keeps a request is reset --------------------------------------------
+
+/// A driver, its faults and its doorbell and interrupt-binding counters.
+type Rig = (
+    VirtioBlk<HostHal, MockDev>,
+    SharedFaults,
+    Rc<Cell<u32>>,
+    Rc<Cell<u32>>,
+);
+
+/// A [`Rig`] with recovery on.
+fn recovering() -> Rig {
+    let f = Rc::new(RefCell::new(Faults::default()));
+    let dev = MockDev::new(CAP, f.clone(), QMAX_ROOMY);
+    let (notifies, binds) = (dev.notifies.clone(), dev.binds.clone());
+    let (mut blk, _r) = unsafe { VirtioBlk::<HostHal, _>::init(dev) }.expect("mock device inits");
+    blk.set_completion_budget_ns(1_000_000);
+    host_clock_step(1_000);
+    blk.enable_recovery();
+    (blk, f, notifies, binds)
+}
+
+fn silent() -> Faults {
+    Faults {
+        skip_completion: true,
+        ..Faults::default()
+    }
+}
+
+#[test]
+fn a_read_left_with_the_device_is_failed_and_the_disk_comes_back_whole() {
+    for lie in [
+        silent(),
+        Faults {
+            id_lie: Some(1),
+            ..Default::default()
+        },
+    ] {
+        let (mut blk, f, _n, binds) = recovering();
+        assert!(blk.bind_queue_interrupt(0));
+        let held = (FRAMES.with(Cell::get), blk.dma_regions());
+        blk.write_block(3, &[7; BLOCK_SIZE]).unwrap();
+        *f.borrow_mut() = lie;
+        let mut buf = [0u8; BLOCK_SIZE];
+        assert_eq!(blk.read_block(3, &mut buf), Err(StorageError::Device));
+        assert_eq!(buf, [0; BLOCK_SIZE], "the failed read is not retried");
+        assert!(!blk.is_wedged() && !blk.is_read_only());
+        assert_eq!(
+            (FRAMES.with(Cell::get), blk.dma_regions()),
+            held,
+            "a recovery takes no frame"
+        );
+        assert_eq!(binds.get(), 2, "the reset device is bound again");
+        *f.borrow_mut() = Faults::default();
+        blk.read_block(3, &mut buf).unwrap();
+        assert_eq!(buf, [7; BLOCK_SIZE]);
+        blk.write_block(4, &buf).unwrap();
+        blk.flush().unwrap();
+    }
+}
+
+#[test]
+fn a_write_or_flush_left_with_the_device_leaves_the_disk_read_only() {
+    type Op = fn(&mut VirtioBlk<HostHal, MockDev>) -> Result<(), StorageError>;
+    let ops: [Op; 3] = [
+        |b| b.write_block(3, &[9; BLOCK_SIZE]),
+        |b| b.write_run(3, &[&[9; BLOCK_SIZE]]),
+        |b| b.flush(),
+    ];
+    for op in ops {
+        let (mut blk, f, notifies, _b) = recovering();
+        blk.write_block(3, &[7; BLOCK_SIZE]).unwrap();
+        *f.borrow_mut() = silent();
+        assert_eq!(op(&mut blk), Err(StorageError::Device));
+        assert!(!blk.is_wedged() && blk.is_read_only());
+        *f.borrow_mut() = Faults::default();
+        let mut buf = [0u8; BLOCK_SIZE];
+        blk.read_block(3, &mut buf).unwrap();
+        // The reset took the request back: it does not land behind the reader.
+        assert_eq!(buf, [7; BLOCK_SIZE]);
+        let rung = notifies.get();
+        for later in ops {
+            assert_eq!(later(&mut blk), Err(StorageError::Device));
+        }
+        assert_eq!(
+            notifies.get(),
+            rung,
+            "a read-only disk is asked for no write"
+        );
+    }
+}
+
+#[test]
+fn recovery_is_tried_a_bounded_number_of_times() {
+    let (blk, f, _n, _b) = recovering();
+    let mut buf = [0u8; BLOCK_SIZE];
+    *f.borrow_mut() = silent();
+    for k in 0..=kernel_core::virtioblk::RECOVERY_LIMIT {
+        assert_eq!(blk.read_block(0, &mut buf), Err(StorageError::Device));
+        assert_eq!(
+            blk.is_wedged(),
+            k == kernel_core::virtioblk::RECOVERY_LIMIT,
+            "wedge {k}"
+        );
+    }
+    *f.borrow_mut() = Faults::default();
+    assert_eq!(blk.read_block(0, &mut buf), Err(StorageError::Device));
+}
+
+#[test]
+fn a_device_that_does_not_come_back_the_same_stays_wedged() {
+    for broken in [
+        Faults {
+            stuck_reset: true,
+            ..silent()
+        },
+        Faults {
+            drop_flush: true,
+            ..silent()
+        },
+    ] {
+        let (blk, f, notifies, _b) = recovering();
+        *f.borrow_mut() = broken;
+        host_clock_step(1_000_000);
+        let mut buf = [0u8; BLOCK_SIZE];
+        assert_eq!(blk.read_block(0, &mut buf), Err(StorageError::Device));
+        assert!(blk.is_wedged());
+        let rung = notifies.get();
+        assert_eq!(blk.read_block(0, &mut buf), Err(StorageError::Device));
+        assert_eq!(notifies.get(), rung);
     }
 }

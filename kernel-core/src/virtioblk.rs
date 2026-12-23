@@ -490,6 +490,16 @@ pub struct VirtioBlk<H: VirtioHal, T: Transport> {
     /// it late, where the next request would take that answer (or that DMA) for its own. Every
     /// request refuses until [`reset`](Self::reset) brings both sides' rings back to zero.
     wedged: core::cell::Cell<bool>,
+    /// Reset the device as soon as a request is left with it (ADR-319). Off until the owner asks:
+    /// the boot suites wedge the scratch disk on purpose and read the faults it leaves.
+    recovery: bool,
+    /// Automatic resets spent, of [`RECOVERY_LIMIT`].
+    recoveries: core::cell::Cell<u32>,
+    /// A write or flush was left with the device and the device was recovered: what it put on the
+    /// medium is unknown, so nothing may be written over it before the journal has replayed.
+    read_only: core::cell::Cell<bool>,
+    /// The MSI-X entry the queue was bound to: a device reset forgets it.
+    irq_entry: Option<u16>,
     _hal: PhantomData<H>,
 }
 
@@ -504,6 +514,12 @@ pub type CompletionWait = fn(ready: &dyn Fn() -> bool);
 /// on how many times this CPU managed to look (ADR-150: on a loaded CI runner an iteration count
 /// that was generous on an idle machine declared a healthy disk dead, twice).
 pub const SUBMIT_BUDGET_NS: u64 = 20_000_000_000;
+
+/// Automatic resets one boot may spend on a disk that keeps requests (ADR-319). Each costs the
+/// request's whole completion budget first; past this the disk stays wedged until reboot.
+pub const RECOVERY_LIMIT: u32 = 3;
+/// How long a device may take to read back status 0 after a reset (VIRTIO 1.1 §4.1.4.3.2).
+const RESET_BUDGET_NS: u64 = 1_000_000_000;
 
 impl<H: VirtioHal, T: Transport> VirtioBlk<H, T> {
     /// Bring the device up: reset → feature negotiation → queue 0 setup → DRIVER_OK. Returns the
@@ -617,6 +633,10 @@ impl<H: VirtioHal, T: Transport> VirtioBlk<H, T> {
                 slept: core::cell::Cell::new(0),
                 polled: core::cell::Cell::new(0),
                 wedged: core::cell::Cell::new(false),
+                recovery: false,
+                recoveries: core::cell::Cell::new(0),
+                read_only: core::cell::Cell::new(false),
+                irq_entry: None,
                 _hal: PhantomData,
             },
             InitReport {
@@ -652,7 +672,31 @@ impl<H: VirtioHal, T: Transport> VirtioBlk<H, T> {
     pub fn bind_queue_interrupt(&mut self, entry: u16) -> bool {
         // SAFETY: the transport's registers are mapped; queue 0 is the only queue and no request
         // is in flight while the caller rebinds it.
-        unsafe { self.transport.configure_queue_interrupt(0, entry) }
+        let bound = unsafe { self.transport.configure_queue_interrupt(0, entry) };
+        self.irq_entry = bound.then_some(entry);
+        bound
+    }
+
+    /// From here on, a request left with the device resets it at once (ADR-319).
+    pub fn enable_recovery(&mut self) {
+        self.recovery = true;
+    }
+
+    /// Did an automatic recovery fence this disk against writes? (ADR-319)
+    pub fn is_read_only(&self) -> bool {
+        self.read_only.get()
+    }
+
+    /// A request stayed with the device. The failing call still returns its error; with recovery on,
+    /// the device is reset BEFORE it does, so nothing of that request can land afterwards.
+    fn wedge(&self, mutating: bool) {
+        self.wedged.set(true);
+        if self.recovery && self.recoveries.get() < RECOVERY_LIMIT {
+            self.recoveries.set(self.recoveries.get() + 1);
+            self.read_only.set(self.read_only.get() || mutating);
+            // A reset that fails leaves the driver wedged, which is the answer already.
+            let _ = self.rebuild();
+        }
     }
 
     /// Batches completed while sleeping on the platform's wait, and while spinning.
@@ -677,8 +721,26 @@ impl<H: VirtioHal, T: Transport> VirtioBlk<H, T> {
     /// zero on both sides, which is exactly what a fresh init produces, so no request can be
     /// half-answered afterwards. Idempotent: resetting a healthy device is harmless.
     pub fn reset(&mut self) -> Result<(), &'static str> {
+        self.rebuild()?;
+        // SAFETY: queue 0 is still selected.
+        unsafe { self.transport.after_queue_select() };
+        Ok(())
+    }
+
+    /// [`Self::reset`] without `&mut`, for a read that must recover (ADR-319). It does not latch the
+    /// queue's notify address again: that is a property of queue 0, which no reset moves.
+    fn rebuild(&self) -> Result<(), &'static str> {
+        // Wedged until DRIVER_OK: a reset that fails half way must not look healthy.
+        self.wedged.set(true);
         unsafe {
             self.transport.set_status(0);
+            let started = H::now_ns();
+            while self.transport.status() != 0 {
+                if H::now_ns().wrapping_sub(started) > RESET_BUDGET_NS {
+                    return Err("reset: the device never read back as reset");
+                }
+                core::hint::spin_loop();
+            }
             let mut status = S_ACKNOWLEDGE;
             self.transport.set_status(status);
             status |= S_DRIVER;
@@ -690,7 +752,12 @@ impl<H: VirtioHal, T: Transport> VirtioBlk<H, T> {
             if !version1 {
                 return Err("reset: device no longer offers VIRTIO_F_VERSION_1 — fail closed");
             }
-            self.flush_ok = (features_lo & (1 << F_BLK_FLUSH_BIT)) != 0;
+            // A disk that comes back without FLUSH, or another size, is not the one mounted.
+            if (features_lo & (1 << F_BLK_FLUSH_BIT) != 0) != self.flush_ok
+                || self.transport.config_u64(0) != self.capacity_sectors
+            {
+                return Err("reset: the device's features or capacity changed — fail closed");
+            }
             let iommu_platform = (features_hi & (1 << F_IOMMU_PLATFORM_BIT)) != 0;
             let drv_lo = if self.flush_ok {
                 1 << F_BLK_FLUSH_BIT
@@ -714,9 +781,13 @@ impl<H: VirtioHal, T: Transport> VirtioBlk<H, T> {
             }
 
             self.transport.select_queue(0);
-            self.transport.after_queue_select();
-            if self.transport.queue_num_max() == 0 {
-                return Err("reset: queue 0 unavailable (QueueNumMax == 0)");
+            if self.transport.queue_num_max() < self.qsize as u32 {
+                return Err("reset: queue 0 unavailable or shrunk");
+            }
+            if let Some(entry) = self.irq_entry {
+                if !self.transport.configure_queue_interrupt(0, entry) {
+                    return Err("reset: the queue's interrupt vector was not taken back");
+                }
             }
             self.transport.set_queue_num(self.qsize as u32);
             // The indices live in OUR memory: a device reset restarts its own count at zero, so
@@ -784,7 +855,11 @@ impl<H: VirtioHal, T: Transport> VirtioBlk<H, T> {
     /// name a head of THIS batch not already answered (a device naming another descriptor, or the
     /// same one twice, is lying about whose request finished), its byte count must be exactly that
     /// request's, and its status byte must be OK.
-    unsafe fn submit_batch(&self, reqs: &[(u16, u32, usize)]) -> Result<(), StorageError> {
+    unsafe fn submit_batch(
+        &self,
+        reqs: &[(u16, u32, usize)],
+        mutating: bool,
+    ) -> Result<(), StorageError> {
         if reqs.is_empty() || reqs.len() > IN_FLIGHT || self.wedged.get() {
             return Err(StorageError::Device);
         }
@@ -814,7 +889,7 @@ impl<H: VirtioHal, T: Transport> VirtioBlk<H, T> {
         for _ in 0..reqs.len() {
             while read_volatile(used_idx_ptr) == seen {
                 if H::now_ns().wrapping_sub(started) > self.completion_budget_ns {
-                    self.wedged.set(true);
+                    self.wedge(mutating);
                     return Err(StorageError::Device);
                 }
                 match self.wait {
@@ -831,7 +906,7 @@ impl<H: VirtioHal, T: Transport> VirtioBlk<H, T> {
             let len = read_volatile(entry.add(1));
             seen = seen.wrapping_add(1);
             let Some(i) = (0..reqs.len()).find(|&i| reqs[i].0 as u32 == id && !answered[i]) else {
-                self.wedged.set(true);
+                self.wedge(mutating);
                 return Err(StorageError::Device);
             };
             answered[i] = true;
@@ -908,7 +983,7 @@ impl<H: VirtioHal, T: Transport> VirtioBlk<H, T> {
         } else {
             1
         };
-        self.submit_batch(&[(0, expect_wlen, self.status)])
+        self.submit_batch(&[(0, expect_wlen, self.status)], rtype != VIRTIO_BLK_T_IN)
     }
 
     /// The data frame for block `k` of a run.
@@ -1017,7 +1092,7 @@ impl<H: VirtioHal, T: Transport> VirtioBlk<H, T> {
                     let sector = (first + j * per) as u64 * SECTORS_PER_BLOCK;
                     reqs[j] = self.post_run(j, sector, run.len() / BLOCK_SIZE, false)?;
                 }
-                self.submit_batch(&reqs[..runs])?;
+                self.submit_batch(&reqs[..runs], false)?;
                 for (b, blk) in batch.as_chunks_mut::<BLOCK_SIZE>().0.iter_mut().enumerate() {
                     let src = core::slice::from_raw_parts(
                         self.run_frame((b / per) * RUN_BLOCKS + b % per) as *const u8,
@@ -1043,6 +1118,9 @@ impl<H: VirtioHal, T: Transport> VirtioBlk<H, T> {
         if start > self.num_blocks() || blocks.len() > self.num_blocks() - start {
             return Err(StorageError::OutOfRange);
         }
+        if self.read_only.get() {
+            return Err(StorageError::Device);
+        }
         let per = self.run_blocks();
         let depth = depth.clamp(1, self.in_flight());
         for (c, batch) in blocks.chunks(depth * per).enumerate() {
@@ -1061,7 +1139,7 @@ impl<H: VirtioHal, T: Transport> VirtioBlk<H, T> {
                         .copy_from_slice(&block[..]);
                     }
                 }
-                self.submit_batch(&reqs[..batch.len().div_ceil(per)])?;
+                self.submit_batch(&reqs[..batch.len().div_ceil(per)], true)?;
             }
         }
         Ok(())
@@ -1144,6 +1222,9 @@ impl<H: VirtioHal, T: Transport> BlockDevice for VirtioBlk<H, T> {
 
     fn write_block(&mut self, idx: usize, buf: &[u8]) -> Result<(), StorageError> {
         let sector = self.check_block(idx, buf.len())?;
+        if self.read_only.get() {
+            return Err(StorageError::Device);
+        }
         // SAFETY: as above; the bytes are staged into the data frame, then handed to the device.
         unsafe {
             let dst = core::slice::from_raw_parts_mut(self.data as *mut u8, BLOCK_SIZE);
@@ -1165,6 +1246,9 @@ impl<H: VirtioHal, T: Transport> BlockDevice for VirtioBlk<H, T> {
     }
 
     fn flush(&mut self) -> Result<(), StorageError> {
+        if self.read_only.get() {
+            return Err(StorageError::Device);
+        }
         if !self.flush_ok {
             // No FLUSH feature: QEMU's default cache mode makes each write durable on completion, so
             // there is no separate barrier to issue. (Honest: on a device/host that reorders, this
