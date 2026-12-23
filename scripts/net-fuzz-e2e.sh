@@ -35,7 +35,8 @@ NET_FUZZ_TARGETS="${NET_FUZZ_TARGETS:-aarch64 riscv64 x86-64}"
 want() { case " $NET_FUZZ_TARGETS " in *" $1 "*) return 0 ;; esac; return 1; }
 SERVER_NAME="aletheia.test"
 
-WORK="$(mktemp -d)"
+# No scratch directory, no run: an empty WORK would put the fixture keys in the current directory.
+WORK="$(mktemp -d)" || { echo "NET-FUZZ-E2E: FAIL (no scratch directory)"; exit 1; }
 PIN="$(python3 "$ROOT/scripts/tls-fixtures.py" pem "$WORK")" || { echo "NET-FUZZ-E2E: FAIL (fixture PEMs)"; exit 1; }
 PEER_LOG="$WORK/peer.log"
 cat > "$WORK/peer.py" <<'PYSRC'
