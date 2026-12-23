@@ -190,11 +190,20 @@ fn write_runs<'a, D: BlockDevice>(
 /// device.
 pub struct Journal {
     seq: u64,
+    /// Mark each commit record so that a kernel without the mark refuses to recover it, with
+    /// `OutOfRange`, before it writes anything (ADR-329). This one strips the mark.
+    pub(crate) fence: bool,
 }
+
+/// The mark: set on the record's first home index, which puts it off every device.
+const FENCE: u64 = 1 << 63;
 
 impl Journal {
     pub fn new() -> Self {
-        Journal { seq: 0 }
+        Journal {
+            seq: 0,
+            fence: false,
+        }
     }
 
     /// Commit a transaction: a set of `(home_block_index, new_contents)` updates, applied all-or-
@@ -233,7 +242,8 @@ impl Journal {
         put64(&mut rec, OFF_SEQ, self.seq);
         put64(&mut rec, OFF_COUNT, updates.len() as u64);
         for (i, (idx, _)) in updates.iter().enumerate() {
-            put64(&mut rec, OFF_INDICES + i * 8, *idx as u64);
+            let mark = if self.fence && i == 0 { FENCE } else { 0 };
+            put64(&mut rec, OFF_INDICES + i * 8, *idx as u64 | mark);
         }
         // Checksum covers the record header (everything but the checksum field) AND the journal
         // payload, so a torn record OR a torn journal block is detected as uncommitted.
@@ -282,7 +292,7 @@ impl Journal {
             return Ok(false); // torn commit record or torn journal → uncommitted, roll back
         }
         // Valid commit → replay the journal into the home blocks (idempotent).
-        let home = |i: usize| le64(&rec, OFF_INDICES + i * 8) as usize;
+        let home = |i: usize| (le64(&rec, OFF_INDICES + i * 8) & !FENCE) as usize;
         if (0..count).any(|i| home(i) < DATA_START || home(i) >= n) {
             return Err(StorageError::OutOfRange);
         }

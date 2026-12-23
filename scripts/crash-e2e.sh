@@ -117,7 +117,7 @@ PY
 rounds() {
   local label="$1"; shift
   python3 - "$label" "$CRASH_SEED" "$CRASH_ROUNDS" "$@" <<'PY'
-import os, random, re, select, signal, subprocess, sys, time
+import atexit, os, random, re, select, signal, subprocess, sys, time
 label, seed, rounds = sys.argv[1:4]
 argv = sys.argv[4:]
 rounds = int(rounds)
@@ -136,6 +136,8 @@ version = 0
 
 def boot():
     p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    # A failed check exits: no QEMU is left holding the images.
+    atexit.register(lambda: p.poll() is None and p.kill())
     return p, bytearray()
 def pump(p, buf, t):
     r, _, _ = select.select([p.stdout], [], [], t)
@@ -229,28 +231,64 @@ print(f"    {kills} crashes, {version} versions issued, {checked} object checks 
 if present == 0:
     fail("no object was ever found present - the check proved nothing")
 
+# More objects than one directory block's 63 (ADR-329), and the plug pulled while it holds them.
+MANY = 70
+p, buf = boot()
+if not wait_prompt(p, buf, 0, 400):
+    fail("directory: the machine never reached its prompt", buf)
+time.sleep(1)
+while pump(p, buf, 0.2): pass
+for i in range(MANY):
+    if b"wrote" not in (run(p, buf, b"write g%d value-%d-end" % (i, i)) or b""):
+        fail(f"directory: g{i} was not written", buf)
+p.stdin.write(b"write g%d value-%d-end\r" % (MANY, MANY)); p.stdin.flush()
+time.sleep(rng.uniform(0.0, 0.3))
+p.send_signal(signal.SIGKILL); p.wait()
+p, buf = boot()
+if not wait_prompt(p, buf, 0, 400):
+    fail("directory: no prompt after the crash", buf)
+time.sleep(1)
+while pump(p, buf, 0.2): pass
+for i in range(MANY + 1):
+    out = run(p, buf, b"cat g%d" % i)
+    if out is None or (b"value-%d-end" % i not in out and not (i == MANY and b"no such object" in out)):
+        fail(f"directory: g{i} is not whole after the crash", buf)
+if b"fsck: clean" not in (run(p, buf, b"fsck") or b""):
+    fail("directory: the grown namespace is not clean", buf)
+p.send_signal(signal.SIGKILL); p.wait()
+print(f"    directory: {MANY + N} objects and more, each whole after the plug was pulled; fsck clean")
+
 # The machine's records and the header keep a second copy (ADR-312), on the disk the rounds left.
 BLOCK, SLOT, DIR = 4096, 64, 65
 PASSWORD = b"Sesame-42"
 images = [a.split("file=", 1)[1].split(",")[0] for a in argv if "file=" in a and ",id=blk" in a]
+def directory(f):
+    # The block numbers of the directory (ADR-329): the first, then those its header names.
+    f.seek(DIR * BLOCK); head = f.read(40)
+    return [DIR] + [b for b in (int.from_bytes(head[at:at + 8], "little") for at in (16, 24, 32)) if b]
+def find(f, name):
+    # The offset on the disk of the entry called `name`.
+    for block in directory(f):
+        f.seek(block * BLOCK); d = f.read(BLOCK)
+        for i in range(SLOT, BLOCK, SLOT):
+            if d[i:i + 40].rstrip(b"\0") == name:
+                return block * BLOCK + i
 def persistent():
     # Which image the machine took as its persistent one differs by bus: the one holding the record.
     for path in images:
         with open(path, "rb") as f:
-            f.seek(DIR * BLOCK)
-            if b".users\0" in f.read(BLOCK):
+            if find(f, b"o0") is not None or find(f, b".users") is not None:
                 return path
     fail("records: no image holds the account record")
 def rot(names, header=False):
     with open(disk, "r+b") as f:
         f.write(bytes(BLOCK))  # no commit record left to replay over the damage
-        f.seek(DIR * BLOCK); d = bytearray(f.read(BLOCK))
         for name in names:
-            at = next(i for i in range(SLOT, BLOCK, SLOT) if d[i:i + 40].rstrip(b"\0") == name)
-            data = int.from_bytes(d[at + 40:at + 48], "little") * BLOCK
+            f.seek(find(f, name) + 40)
+            data = int.from_bytes(f.read(8), "little") * BLOCK
             f.seek(data); byte = f.read(1)[0]; f.seek(data); f.write(bytes([byte ^ 0x40]))
         if header:
-            f.seek(DIR * BLOCK); f.write(bytes([d[0] ^ 0xff]))
+            f.seek(DIR * BLOCK); byte = f.read(1)[0]; f.seek(DIR * BLOCK); f.write(bytes([byte ^ 0xff]))
 def say(p, buf, line, want, limit=90):
     mark = len(buf)
     p.stdin.write(line + b"\r"); p.stdin.flush()
@@ -269,8 +307,11 @@ def session(steps):
         say(p, buf, line, want)
     p.send_signal(signal.SIGKILL); p.wait()
     return bytes(buf)
-session([(b"passwd ada", b"password"), (PASSWORD, b"confirm"), (PASSWORD, b"passwd: ada set")])
+session([(b"rm g0", b"removed"), (b"passwd ada", b"password"), (PASSWORD, b"confirm"), (PASSWORD, b"passwd: ada set")])
 disk = persistent()
+with open(disk, "rb") as f:
+    if find(f, b".users") // BLOCK == find(f, b"/users") // BLOCK:
+        fail("records: the record and its copy share a directory block")
 rot([b".users"], header=True)
 log = session([(b"login ada", b"password"), (PASSWORD, b"welcome, ada (admin)"),
                # The damaged record's old block frees nothing until the repair takes and erases it.
@@ -295,8 +336,8 @@ while b"Fs(Corrupt)" not in buf:
         fail("records: no refusal to mount a disk with both header copies lost", buf)
 p.send_signal(signal.SIGKILL); p.wait()
 with open(disk, "rb") as f:
-    f.seek(DIR * BLOCK); d = f.read(BLOCK)
-if b"formatting a fresh one" in buf or b".users\0" not in d:
+    kept = find(f, b".users")
+if b"formatting a fresh one" in buf or kept is None:
     fail("records: a damaged disk was formatted", buf)
 print("    records: a damaged account record and header were restored from their copies; "
       "with both copies damaged the console stayed locked; "

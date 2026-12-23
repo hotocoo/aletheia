@@ -4304,11 +4304,11 @@ pub fn execute_as<H: ShellHost, D: BlockDevice>(
                 return Outcome::Continue;
             }
             let slot = rest.trim().parse::<usize>().ok();
-            let Some(slot) = slot.filter(|s| (1..=crate::fs::MAX_FILES).contains(s)) else {
+            let Some(slot) = slot.filter(|&s| crate::fs::is_slot(s)) else {
                 outf!(
                     out,
                     "usage: fsck-drop SLOT (a directory slot, 1..{}, that `fsck` judges damaged)",
-                    crate::fs::MAX_FILES
+                    crate::fs::LAST_SLOT
                 );
                 return Outcome::Continue;
             };
@@ -4374,7 +4374,7 @@ pub fn execute_as<H: ShellHost, D: BlockDevice>(
             }
             let checked = fs.fsck(dev, |p| outf!(out, "fsck: {}", p));
             if let Ok(s) = checked {
-                for slot in (1..=crate::fs::MAX_FILES).filter(|&n| s.damaged & (1 << n) != 0) {
+                for slot in (1..=crate::fs::LAST_SLOT).filter(|&n| s.damaged.has(n)) {
                     match fs.slot_name(dev, slot) {
                         Ok(Some(n)) if crate::login::is_private(n.as_str()) => outf!(
                             out,

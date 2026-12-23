@@ -7,11 +7,11 @@
 extern crate alloc;
 
 use kernel_core::fs::{
-    DirEntry, Dropped, FaultDevice, Filesystem, FsError, FsckSummary, Problem, Repair,
-    BITMAP_BLOCK, DIR_BLOCK, ERASE_PER_COMMIT, FILE_DATA_START, MAX_FILES, MAX_FILE_BYTES,
-    MAX_NAME,
+    DirEntry, Dropped, FaultDevice, Filesystem, FsError, FsckSummary, Problem, Repair, SlotSet,
+    BITMAP_BLOCK, DIR_BLOCK, ERASE_PER_COMMIT, FILE_DATA_START, LAST_SLOT, MAX_DIR_BLOCKS,
+    MAX_FILES, MAX_FILE_BYTES, MAX_NAME,
 };
-use kernel_core::storage::{BlockDevice, MemBlockDevice, BLOCK_SIZE};
+use kernel_core::storage::{BlockDevice, MemBlockDevice, StorageError, BLOCK_SIZE};
 
 /// A formatted device with `blocks` data blocks.
 fn fresh(blocks: usize) -> MemBlockDevice {
@@ -47,7 +47,8 @@ fn assert_structurally_sound(dev: &mut MemBlockDevice) -> alloc::vec::Vec<DirEnt
             assert!(disjoint, "two objects share a data block");
         }
     }
-    let held: usize = entries.iter().map(|e| e.blocks()).sum();
+    // The further directory blocks are spoken for too (ADR-329).
+    let held: usize = entries.iter().map(|e| e.blocks()).sum::<usize>() + pointers(dev).len();
     let capacity = dev.num_blocks() - FILE_DATA_START;
     assert_eq!(
         fs.free_blocks(dev).expect("free"),
@@ -558,7 +559,7 @@ fn fsck_compares_the_bitmap_and_the_extents_both_ways() {
                 objects: 2,
                 unchecked: 0,
                 problems: 0,
-                damaged: 0
+                damaged: SlotSet::default()
             },
             Vec::new()
         )
@@ -810,7 +811,7 @@ fn a_damaged_entry_is_dropped_and_then_the_map_repairs() {
     for (field, value) in cases {
         let (mut dev, mut fs) = checked_pair();
         damage_slot(&mut dev, 1, field, value);
-        assert_eq!(problems(&fs, &dev).0.damaged, 1 << 1, "field {field}");
+        assert_eq!(problems(&fs, &dev).0.damaged, slots(&[1]), "field {field}");
         for healthy in [0, 2, 3, MAX_FILES, MAX_FILES + 1] {
             refused(&mut fs, &mut dev, healthy);
         }
@@ -847,7 +848,7 @@ fn an_undecidable_conflict_offers_both_and_the_drop_is_one_transaction() {
         damage_slot(&mut dev, slot, 56, &1u64.to_le_bytes());
     }
     damage_slot(&mut dev, 2, 0, b"big");
-    assert_eq!(problems(&fs, &dev).0.damaged, 0b110);
+    assert_eq!(problems(&fs, &dev).0.damaged, slots(&[1, 2]));
 
     let dir_of = |dev: &MemBlockDevice| {
         let mut b = [0u8; BLOCK_SIZE];
@@ -875,7 +876,7 @@ fn an_undecidable_conflict_offers_both_and_the_drop_is_one_transaction() {
 fn the_later_of_two_conflicting_entries_is_blamed_when_it_is_the_damaged_one() {
     let (mut dev, mut fs) = checked_pair();
     damage_slot(&mut dev, 2, 0, b"big");
-    assert_eq!(problems(&fs, &dev).0.damaged, 1 << 2);
+    assert_eq!(problems(&fs, &dev).0.damaged, slots(&[2]));
     refused(&mut fs, &mut dev, 1);
 
     damage_slot(&mut dev, 2, 0, b".users\0");
@@ -994,7 +995,7 @@ fn slot_of(dev: &MemBlockDevice, name: &str) -> usize {
     let dir = dir_block(dev);
     let mut field = [0u8; MAX_NAME];
     field[..name.len()].copy_from_slice(name.as_bytes());
-    (1..=MAX_FILES)
+    (1..64)
         .find(|s| dir[s * SLOT_BYTES..][..MAX_NAME] == field)
         .unwrap_or_else(|| panic!("no slot named {name}"))
 }
@@ -1285,4 +1286,344 @@ fn a_damaged_header_is_restored_and_a_lost_one_is_never_taken_for_a_blank_disk()
         Filesystem::mount(&mut blank).err(),
         Some(FsError::NotFormatted)
     );
+}
+
+// ---- ADR-329: the directory grows ----------------------------------------------------------
+
+/// The further directory blocks the header names.
+fn pointers(dev: &MemBlockDevice) -> Vec<usize> {
+    let dir = dir_block(dev);
+    (0..MAX_DIR_BLOCKS - 1)
+        .map(|k| u64::from_le_bytes(dir[16 + k * 8..][..8].try_into().unwrap()) as usize)
+        .filter(|&d| d != 0)
+        .collect()
+}
+
+fn slots(of: &[usize]) -> SlotSet {
+    let mut set = [0u64; MAX_DIR_BLOCKS];
+    for &s in of {
+        set[s / 64] |= 1 << (s % 64);
+    }
+    SlotSet(set)
+}
+
+fn version(dev: &MemBlockDevice) -> u64 {
+    u64::from_le_bytes(dir_block(dev)[8..16].try_into().unwrap())
+}
+
+fn block_of(dev: &MemBlockDevice, at: usize) -> [u8; BLOCK_SIZE] {
+    let mut b = [0u8; BLOCK_SIZE];
+    dev.read_block(at, &mut b).unwrap();
+    b
+}
+
+/// The directory block number and slot number of `name`.
+fn find(dev: &MemBlockDevice, name: &str) -> Option<(usize, usize)> {
+    let mut field = [0u8; MAX_NAME];
+    field[..name.len()].copy_from_slice(name.as_bytes());
+    let mut blocks = vec![DIR_BLOCK];
+    blocks.extend(pointers(dev));
+    blocks.iter().enumerate().find_map(|(k, &at)| {
+        let b = block_of(dev, at);
+        (1..64)
+            .find(|i| b[i * SLOT_BYTES..][..MAX_NAME] == field)
+            .map(|i| (k, k * 64 + i))
+    })
+}
+
+/// `n` one-block objects `f0..`, after the account and ownership records when `records`.
+fn filled(n: usize, records: bool) -> (MemBlockDevice, Filesystem) {
+    let mut dev = fresh(300);
+    let mut fs = Filesystem::mount(&mut dev).unwrap();
+    if records {
+        fs.create(&mut dev, USERS, NEW).unwrap();
+        fs.create(&mut dev, ".owners", b"f0:ada\n").unwrap();
+    }
+    for i in 0..n {
+        fs.create(&mut dev, &alloc::format!("f{i}"), &body(i as u8, 9))
+            .unwrap();
+    }
+    (dev, fs)
+}
+
+fn all_read(dev: &mut MemBlockDevice, n: usize) {
+    let fs = Filesystem::mount(dev).unwrap();
+    for i in 0..n {
+        assert_eq!(
+            fs.read(dev, &alloc::format!("f{i}")),
+            Ok(body(i as u8, 9)),
+            "f{i}"
+        );
+    }
+}
+
+#[test]
+fn the_sixty_fourth_object_grows_the_directory() {
+    let (mut dev, mut fs) = filled(63, false);
+    assert_eq!((version(&dev), pointers(&dev).len()), (1, 0));
+    let before = block_of(&dev, DIR_BLOCK);
+    fs.create(&mut dev, "f63", &body(63, 9)).unwrap();
+    assert_eq!((version(&dev), pointers(&dev).len()), (2, 1));
+    // The first block's entries are where they were.
+    assert_eq!(block_of(&dev, DIR_BLOCK)[64..], before[64..]);
+    assert_eq!(find(&dev, "f63"), Some((1, 65)));
+    all_read(&mut dev, 64);
+    assert_eq!(assert_structurally_sound(&mut dev).len(), 64);
+    assert_eq!(problems(&fs, &dev).0.problems, 0);
+    // Every verb reaches an entry past the first block.
+    fs.replace(&mut dev, "f63", b"new").unwrap();
+    assert_eq!(fs.read(&dev, "f63").as_deref(), Ok(&b"new"[..]));
+    assert_eq!(fs.create(&mut dev, "f63", b"x"), Err(FsError::Exists));
+    assert_eq!(fs.stat(&dev, "f63").map(|e| e.len), Ok(3));
+    fs.remove(&mut dev, "f63").unwrap();
+    assert_eq!(fs.read(&dev, "f63"), Err(FsError::NotFound));
+    // It never shrinks.
+    assert_eq!((version(&dev), problems(&fs, &dev).0.problems), (2, 0));
+}
+
+#[test]
+fn an_image_that_never_grew_is_left_as_it_is() {
+    for records in [false, true] {
+        let (mut dev, _) = filled(5, records);
+        dev.write_block(0, &[0u8; BLOCK_SIZE]).unwrap();
+        let before = dev.snapshot();
+        Filesystem::mount(&mut dev).unwrap();
+        assert_eq!(dev.snapshot(), before);
+        assert_eq!(version(&dev), 1);
+    }
+    // A full first block without copies, as before ADR-312: a mount adds none and grows nothing.
+    let (mut dev, mut fs) = filled(61, false);
+    fs.create(&mut dev, USERS, NEW).unwrap();
+    wipe_slot(&mut dev, "/users");
+    // Through the handle already mounted: a mount would give the copy its slot back first.
+    fs.create(&mut dev, "last", b"x").unwrap();
+    Filesystem::mount(&mut dev).unwrap();
+    assert_eq!((version(&dev), find(&dev, "/users")), (1, None));
+}
+
+/// Cut at every write and flush: the objects before are whole, and the new one is there or not.
+#[test]
+fn growing_and_creating_is_old_or_new_at_every_crash_point() {
+    // The first block exactly full, with the records and their copies and without.
+    let (mut dev, _) = filled(59, true);
+    assert_eq!(pointers(&dev).len(), 0);
+    let (mut dev2, _) = filled(63, false);
+    for (dev, n) in [(&mut dev, 59), (&mut dev2, 63)] {
+        let snap = dev.snapshot();
+        let new = alloc::format!("f{n}");
+        for allow in 0.. {
+            dev.restore(&snap);
+            let mut fs = Filesystem::mount(dev).unwrap();
+            let done = fs
+                .create(&mut FaultDevice::new(dev, allow), &new, &body(n as u8, 9))
+                .is_ok();
+            all_read(dev, n);
+            let fs = Filesystem::mount(dev).unwrap();
+            match fs.read(dev, &new) {
+                Ok(b) => assert_eq!(b, body(n as u8, 9)),
+                e => assert_eq!(e, Err(FsError::NotFound), "allow={allow}"),
+            }
+            assert_eq!(problems(&fs, dev).0.problems, 0, "allow={allow}");
+            if done {
+                break;
+            }
+        }
+    }
+}
+
+#[test]
+fn a_record_and_its_copy_are_in_different_directory_blocks() {
+    let (dev, _) = filled(0, true);
+    assert_eq!(
+        find(&dev, USERS).unwrap().0,
+        find(&dev, "/users").unwrap().0
+    );
+    // Growth moves the copies out; a record written after it starts apart.
+    let (mut dev, _) = filled(60, true);
+    for (name, copy) in [(USERS, "/users"), (".owners", "/owners")] {
+        assert_eq!(find(&dev, name).unwrap().0, 0);
+        assert_eq!(find(&dev, copy).unwrap().0, 1, "{copy}");
+    }
+    let (mut late, mut fs) = filled(64, false);
+    fs.remove(&mut late, "f0").unwrap();
+    fs.create(&mut late, USERS, NEW).unwrap();
+    assert_ne!(
+        find(&late, USERS).unwrap().0,
+        find(&late, "/users").unwrap().0
+    );
+    // Either directory block lost whole, the record survives. A rewrite keeps them apart.
+    let snap = dev.snapshot();
+    for at in [DIR_BLOCK, pointers(&dev)[0]] {
+        dev.restore(&snap);
+        dev.write_block(0, &[0u8; BLOCK_SIZE]).unwrap();
+        dev.write_block(at, &[0u8; BLOCK_SIZE]).unwrap();
+        assert_eq!(users(&mut dev), Ok(NEW.to_vec()), "block {at} lost");
+        let mut fs = Filesystem::mount(&mut dev).unwrap();
+        fs.replace(&mut dev, USERS, OLD).unwrap();
+        assert_ne!(
+            find(&dev, USERS).unwrap().0,
+            find(&dev, "/users").unwrap().0
+        );
+    }
+}
+
+#[test]
+fn a_lost_or_wrong_directory_pointer_frees_nothing() {
+    let (mut dev, _) = filled(70, false);
+    let snap = dev.snapshot();
+    let at = pointers(&dev)[0];
+    let tail = BLOCK_SIZE - 64;
+    // Either copy of the pointers damaged: the other restores it.
+    for (block, byte) in [(DIR_BLOCK, 16), (DIR_BLOCK, 8), (BITMAP_BLOCK, tail + 24)] {
+        dev.restore(&snap);
+        rot(&mut dev, block, byte, 0x03);
+        all_read(&mut dev, 70);
+        let fs = Filesystem::mount(&mut dev).unwrap();
+        assert_eq!(problems(&fs, &dev).0.problems, 0, "{block} {byte}");
+    }
+    // Both damaged: refused without a write, and not as a blank disk.
+    dev.restore(&snap);
+    rot(&mut dev, DIR_BLOCK, 16, 0x03);
+    rot(&mut dev, BITMAP_BLOCK, tail + 24, 0x03);
+    let before = dev.snapshot();
+    assert_eq!(Filesystem::mount(&mut dev).err(), Some(FsError::Corrupt));
+    assert_eq!(dev.snapshot(), before);
+    // Damaged under a running system: repair still refuses, and writes nothing.
+    dev.restore(&snap);
+    let mut fs = Filesystem::mount(&mut dev).unwrap();
+    rot(&mut dev, DIR_BLOCK, 16, 0x03);
+    let mut counting = FaultDevice::new(&mut dev, usize::MAX);
+    assert!(matches!(
+        fs.repair(&mut counting, |_| {}),
+        Ok(Repair::Refused { .. })
+    ));
+    assert_eq!(counting.used(), 0);
+    // A further block that no longer says it is one: its entries are not read, nothing is freed.
+    dev.restore(&snap);
+    rot(&mut dev, at, 0, 0x01);
+    let mut fs = Filesystem::mount(&mut dev).unwrap();
+    assert!(problems(&fs, &dev)
+        .1
+        .contains(&Problem::Directory { block: at }));
+    assert!(matches!(
+        fs.repair(&mut dev, |_| {}),
+        Ok(Repair::Refused { .. })
+    ));
+    // Zeroed whole, its entries are gone: a mount names it again and repair returns the blocks.
+    dev.restore(&snap);
+    dev.write_block(0, &[0u8; BLOCK_SIZE]).unwrap();
+    dev.write_block(at, &[0u8; BLOCK_SIZE]).unwrap();
+    let mut fs = Filesystem::mount(&mut dev).unwrap();
+    assert!(matches!(
+        fs.repair(&mut dev, |_| {}),
+        Ok(Repair::Done { freed: 7, .. })
+    ));
+    assert_eq!(problems(&fs, &dev).0.problems, 0);
+}
+
+#[test]
+fn fsck_compares_and_drops_across_directory_blocks() {
+    let (mut dev, mut fs) = filled(70, false);
+    let at = pointers(&dev)[0];
+    let (_, slot) = find(&dev, "f65").unwrap();
+    // The name of an entry in the first block, in the second.
+    dev.write_block(0, &[0u8; BLOCK_SIZE]).unwrap();
+    let mut b = block_of(&dev, at);
+    b[slot % 64 * SLOT_BYTES..][..3].copy_from_slice(b"f1\0");
+    dev.write_block(at, &b).unwrap();
+    let (sum, found) = problems(&fs, &dev);
+    assert!(
+        found.contains(&Problem::Duplicate("f1".into())),
+        "{found:?}"
+    );
+    assert_eq!(sum.damaged, slots(&[slot]));
+    assert!(slot > 64 && slot <= LAST_SLOT);
+    assert!(matches!(
+        fs.drop_damaged(&mut dev, slot),
+        Ok(Dropped::Done { .. })
+    ));
+    assert!(matches!(
+        fs.repair(&mut dev, |_| {}),
+        Ok(Repair::Done { .. })
+    ));
+    assert_eq!(problems(&fs, &dev).0.problems, 0);
+    all_read(&mut dev, 65);
+}
+
+/// A kernel without ADR-329 refuses a grown image while recovering, before it can write or format:
+/// the record's first home index is off every device.
+#[test]
+fn a_grown_image_marks_its_commit_record() {
+    let mark = |dev: &MemBlockDevice| block_of(dev, 0)[24 + 7] & 0x80 != 0;
+    let (mut dev, mut fs) = filled(62, false);
+    assert!(!mark(&dev));
+    fs.create(&mut dev, "f62", b"x").unwrap();
+    assert!(!mark(&dev));
+    fs.create(&mut dev, "f63", b"x").unwrap();
+    assert!(mark(&dev));
+    // And after a mount.
+    let mut fs = Filesystem::mount(&mut dev).unwrap();
+    fs.remove(&mut dev, "f0").unwrap();
+    assert!(mark(&dev));
+}
+
+/// Device reads and writes a lookup and a create cost, by directory size.
+#[test]
+fn lookup_and_create_stay_bounded() {
+    struct Counting<'a>(&'a mut MemBlockDevice, std::cell::Cell<usize>, usize);
+    impl BlockDevice for Counting<'_> {
+        fn num_blocks(&self) -> usize {
+            self.0.num_blocks()
+        }
+        fn read_block(&self, i: usize, b: &mut [u8]) -> Result<(), StorageError> {
+            self.1.set(self.1.get() + 1);
+            self.0.read_block(i, b)
+        }
+        fn write_block(&mut self, i: usize, b: &[u8]) -> Result<(), StorageError> {
+            self.2 += 1;
+            self.0.write_block(i, b)
+        }
+        fn flush(&mut self) -> Result<(), StorageError> {
+            Ok(())
+        }
+    }
+    for n in [62, 63, 126, MAX_FILES - 1] {
+        let (mut dev, mut fs) = filled(n, false);
+        let mut c = Counting(&mut dev, Default::default(), 0);
+        fs.stat(&c, &alloc::format!("f{}", n - 1)).unwrap();
+        let stat = c.1.replace(0);
+        assert!(fs.stat(&c, "absent").is_err());
+        let miss = c.1.replace(0);
+        fs.create(&mut c, "one", b"x").unwrap();
+        println!(
+            "{n} objects: stat {stat} reads, miss {miss}, create {} reads {} writes",
+            c.1.get(),
+            c.2
+        );
+        assert!(stat <= 1 + MAX_DIR_BLOCKS && miss <= 1 + MAX_DIR_BLOCKS);
+    }
+}
+
+#[test]
+fn a_directory_block_the_map_calls_free_is_never_allocated() {
+    let (mut dev, mut fs) = filled(70, false);
+    let at = pointers(&dev)[0];
+    let b = at - FILE_DATA_START;
+    flip(&mut dev, BITMAP_BLOCK, b / 8, 1 << (b % 8));
+    // Fill every block the map calls free.
+    let mut i = 0;
+    while fs
+        .create(&mut dev, &alloc::format!("g{i}"), &body(1, 2 * BLOCK_SIZE))
+        .is_ok()
+    {
+        i += 1;
+    }
+    // Nothing took the block: no object, and no second pointer to it.
+    let entries = fs.list(&dev).unwrap();
+    assert_eq!(entries.len(), 70 + i);
+    assert!(entries
+        .iter()
+        .all(|e| !(e.start..e.start + e.blocks()).contains(&at)));
+    assert_eq!(pointers(&dev).iter().filter(|&&p| p == at).count(), 1);
+    all_read(&mut dev, 70);
 }
