@@ -126,8 +126,9 @@ impl Crew {
         self.helped.load(Ordering::SeqCst)
     }
 
-    /// Take one part of the present job and do it. `false` if there is none to take.
-    fn take(&self) -> bool {
+    /// Take one part of the present job and do it. `false` if there is none to take. A member's part
+    /// is counted before it is finished, so a caller back from [`Crew::run`] sees every one.
+    fn take(&self, member: bool) -> bool {
         let (job, part) = {
             let mut task = self.task.lock();
             let Some(job) = task.job else { return false };
@@ -141,6 +142,9 @@ impl Crew {
         };
         let _finished = Finished(self);
         job(part);
+        if member {
+            self.helped.fetch_add(1, Ordering::SeqCst);
+        }
         true
     }
 
@@ -168,7 +172,7 @@ impl Crew {
                 if self.asleep.load(Ordering::SeqCst) > 0 {
                     (self.hooks.wake)();
                 }
-                while self.take() {}
+                while self.take(false) {}
                 return;
             }
         }
@@ -181,9 +185,7 @@ impl Crew {
         let mut looks = 0;
         while stay() {
             if self.open.load(Ordering::Relaxed) > 0 {
-                if self.take() {
-                    self.helped.fetch_add(1, Ordering::SeqCst);
-                }
+                self.take(true);
                 looks = 0;
             } else if looks < IDLE_LOOKS {
                 looks += 1;
