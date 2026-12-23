@@ -1,4 +1,5 @@
 //! `sort NAME` (ADR-286): sort the lines of an object and write it back, whole or not at all.
+//! With no name, after a `|`, it sorts its input and prints it (ADR-314).
 #![no_std]
 #![no_main]
 
@@ -23,6 +24,21 @@ fn say(text: &[u8], status: u64) -> ! {
     sys::exit(status)
 }
 
+/// The whole of this run's input, which must fit `buf`; a run handed none is a usage error.
+fn read_all(buf: &mut [u8]) -> usize {
+    let mut size = 0;
+    loop {
+        match sys::read_input(&mut buf[size..]) {
+            Ok(0) => return size,
+            Ok(n) => size += n,
+            Err(()) => say(b"usage: sort NAME\n", 1),
+        }
+        if size == buf.len() {
+            say(b"sort: input larger than one page\n", 2);
+        }
+    }
+}
+
 /// The entry point the kernel jumps to.
 ///
 /// # Safety
@@ -40,13 +56,14 @@ pub unsafe extern "C" fn _start(args: *const u8, len: usize) -> ! {
             &mut *core::ptr::addr_of_mut!(LINES),
         )
     };
-    if name.is_empty() {
-        say(b"usage: sort NAME\n", 1);
-    }
-    let size = match sys::read(name, input) {
-        Ok(n) if n <= MAX_BYTES => n,
-        Ok(_) => say(b"sort: larger than one page, left as it was\n", 2),
-        Err(()) => say(b"sort: no such object\n", 2),
+    let size = if name.is_empty() {
+        read_all(input)
+    } else {
+        match sys::read(name, input) {
+            Ok(n) if n <= MAX_BYTES => n,
+            Ok(_) => say(b"sort: larger than one page, left as it was\n", 2),
+            Err(()) => say(b"sort: no such object\n", 2),
+        }
     };
     let text = &input[..size];
     let mut count = 0;
@@ -79,6 +96,10 @@ pub unsafe extern "C" fn _start(args: *const u8, len: usize) -> ! {
     if text.last() == Some(&b'\n') {
         output[at] = b'\n';
         at += 1;
+    }
+    if name.is_empty() {
+        let _ = sys::write(&output[..at]);
+        sys::exit(count as u64);
     }
     match sys::write_object(name, &output[..at]) {
         Ok(()) => sys::exit(count as u64),

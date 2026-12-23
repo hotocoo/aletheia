@@ -2793,3 +2793,127 @@ fn a_runs_output_is_redirected_by_the_console_alone() {
     run("write note a > b", &mut fs, &mut dev);
     assert_eq!(fs.read(&dev, "note").unwrap(), b"a > b");
 }
+
+/// A host whose first program says `said` and whose second reads its input, eight bytes a call.
+#[derive(Default)]
+struct PipeHost {
+    first: std::cell::RefCell<kernel_core::shell::ProgramRun>,
+    runs: std::cell::RefCell<Vec<(String, Vec<u8>, bool)>>,
+}
+
+impl ShellHost for PipeHost {
+    fn arch(&self) -> &str {
+        "test-host"
+    }
+    fn uptime_ns(&self) -> u64 {
+        0
+    }
+    fn free_frames(&self) -> usize {
+        1
+    }
+    fn total_frames(&self) -> usize {
+        1
+    }
+    fn privilege(&self) -> u64 {
+        1
+    }
+    fn authorize(&self, _: ShellAction) -> bool {
+        true
+    }
+    fn program_target(&self) -> Option<kernel_core::elf::Target> {
+        Some(PROGRAM_TARGET)
+    }
+    fn run_programs(
+        &self,
+        set: &[(&kernel_core::elf::Placement, &[u8])],
+        services: &mut dyn kernel_core::progout::ProgramServices,
+    ) -> Option<Vec<kernel_core::shell::ProgramRun>> {
+        let (mut input, mut chunk) = (Vec::new(), [0u8; 8]);
+        let handed = loop {
+            match services.read_input(&mut chunk) {
+                u64::MAX => break false,
+                0 => break true,
+                n => input.extend_from_slice(&chunk[..n as usize]),
+            }
+        };
+        let args = String::from_utf8_lossy(set[0].1).into_owned();
+        let may_write_first = services.write_object("a", b"x");
+        self.runs
+            .borrow_mut()
+            .push((args, input.clone(), may_write_first));
+        Some(vec![if handed {
+            said(&input.to_ascii_uppercase())
+        } else {
+            self.first.borrow().clone()
+        }])
+    }
+}
+
+/// ADR-314: the second program of a `|` reads what the first wrote, each with its own write list.
+#[test]
+fn a_pipe_hands_the_first_programs_output_to_the_second() {
+    use kernel_core::elf::{build, hello_code, Machine};
+    let hello = build(PROGRAM_TARGET, hello_code(Machine::Aarch64));
+    let mut dev = device();
+    Filesystem::format(&mut dev).unwrap();
+    let mut fs = Filesystem::mount(&mut dev).unwrap();
+    fs.create(&mut dev, "hello", &hello).unwrap();
+    fs.create(&mut dev, "text", b"not a program").unwrap();
+    let host = PipeHost::default();
+    let mut nav = kernel_core::browser::Navigator::new();
+    let mut run = |line: &str, fs: &mut Filesystem, dev: &mut MemBlockDevice| {
+        let mut log = String::new();
+        kernel_core::shell::execute(line, &host, fs, dev, &[], &mut nav, &mut |s| {
+            log.push_str(s)
+        });
+        log
+    };
+
+    *host.first.borrow_mut() = said(b"pear\napple\n");
+    let log = run("run hello a x|y | hello b > out", &mut fs, &mut dev);
+    assert!(
+        log.contains("run: 11 byte(s) of hello's output into hello"),
+        "{log}"
+    );
+    assert!(!log.contains("hello said"), "{log}");
+    assert_eq!(fs.read(&dev, "out").unwrap(), b"PEAR\nAPPLE\n");
+    let runs = host.runs.borrow().clone();
+    // The first is handed no input and may write its own `a`; the second may not.
+    assert_eq!(runs[0], ("a x|y".into(), vec![], true));
+    assert_eq!(runs[1], ("b".into(), b"pear\napple\n".to_vec(), false));
+
+    let log = run("run hello | hello", &mut fs, &mut dev);
+    assert!(log.contains("run: hello said:PEAR"), "{log}");
+
+    host.first.borrow_mut().dropped = 3;
+    let log = run("run hello | hello", &mut fs, &mut dev);
+    assert!(
+        log.contains("3 more byte(s) did not fit and do not reach hello"),
+        "{log}"
+    );
+
+    // Refused before the first program runs.
+    let ran = host.runs.borrow().len();
+    for (line, why) in [
+        ("run hello |", "usage: run"),
+        ("run | hello", "usage: run"),
+        ("run hello | hello | hello", "usage: run"),
+        ("run hello > out | hello", "usage: run"),
+        ("run hello | nothing", "no such object"),
+        ("run hello | text", "run refused: text"),
+    ] {
+        let log = run(line, &mut fs, &mut dev);
+        assert!(log.contains(why), "{line}: {log}");
+    }
+    assert_eq!(host.runs.borrow().len(), ran);
+
+    // A first program that did not exit starts no second one and leaves the target.
+    *host.first.borrow_mut() = Default::default();
+    let log = run("run hello | hello > out", &mut fs, &mut dev);
+    assert!(
+        log.contains("run: hello not started: hello did not exit"),
+        "{log}"
+    );
+    assert_eq!(host.runs.borrow().len(), ran + 1);
+    assert_eq!(fs.read(&dev, "out").unwrap(), b"PEAR\nAPPLE\n");
+}

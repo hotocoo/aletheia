@@ -379,7 +379,8 @@ pub enum NetRequest {
     Recv(NetBuf),
 }
 
-/// A buffer in the stack page or in one data page, as [`place_buf`] places it.
+/// A buffer in the stack page or in one data page, as [`place_buf`] places it: a network call's,
+/// or the one input is read into.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NetBuf {
     pub in_data: bool,
@@ -440,19 +441,41 @@ pub fn serve_net(
         NetRequest::Send(b) => (b, true),
         NetRequest::Recv(b) => (b, false),
     };
-    let page: &mut [u8] = if b.in_data {
-        match data_pages.get_mut(b.data_page) {
-            Some(p) => p,
-            None => return u64::MAX,
-        }
-    } else {
-        stack_page
-    };
-    match page.get_mut(b.off..b.off + b.len) {
+    match buf_page(b, stack_page, data_pages) {
         Some(bytes) if send => services.net_send(bytes),
         Some(bytes) => services.net_recv(bytes),
         None => u64::MAX,
     }
+}
+
+/// The bytes of the program's page a placed buffer names.
+fn buf_page<'p>(
+    b: &NetBuf,
+    stack_page: &'p mut [u8],
+    data_pages: &'p mut [&mut [u8]],
+) -> Option<&'p mut [u8]> {
+    let page: &mut [u8] = if b.in_data {
+        data_pages.get_mut(b.data_page)?
+    } else {
+        stack_page
+    };
+    page.get_mut(b.off..b.off + b.len)
+}
+
+/// Admit `SYS_READ_INPUT(buf, len)` (ADR-314) or refuse it, touching no memory: a buffer of the
+/// stack page or of one data page, as a read takes one.
+pub fn admit_input(grant: Option<&Grant>, buf: u64, len: u64, w: Window) -> Option<NetBuf> {
+    if !grant.is_some_and(|g| g.allows(FS_READ)) {
+        return None;
+    }
+    let len = usize::try_from(len).ok().filter(|&n| n > 0)?;
+    let (in_data, data_page, off) = place_buf(buf, len, w)?;
+    Some(NetBuf {
+        in_data,
+        data_page,
+        off,
+        len,
+    })
 }
 
 /// Whether a served request told its program to wait (ADR-301): the run loop then puts it to sleep.
@@ -468,6 +491,7 @@ pub enum FsRequest {
     Write(WriteRequest),
     List(ReadRequest),
     Net(NetRequest),
+    Input(NetBuf),
 }
 
 /// Admit namespace or network syscall `num` with its four arguments: [`admit_read`],
@@ -491,6 +515,9 @@ pub fn admit_fs(num: u64, grant: Option<&Grant>, args: [u64; 4], w: Window) -> O
         | crate::syscall::SYS_NET_ACCEPT => {
             admit_net(num, grant, name, name_len, w).map(FsRequest::Net)
         }
+        crate::syscall::SYS_READ_INPUT => {
+            admit_input(grant, name, name_len, w).map(FsRequest::Input)
+        }
         _ => None,
     }
 }
@@ -508,6 +535,10 @@ pub fn serve_fs(
         FsRequest::Write(w) => serve_object_write(w, services, code_page, stack_page, data_pages),
         FsRequest::List(l) => serve_list(l, services, code_page, stack_page, data_pages),
         FsRequest::Net(n) => serve_net(n, services, stack_page, data_pages),
+        FsRequest::Input(b) => match buf_page(b, stack_page, data_pages) {
+            Some(out) => services.read_input(out),
+            None => u64::MAX,
+        },
     }
 }
 
@@ -671,6 +702,11 @@ pub trait ProgramServices {
         u64::MAX
     }
     fn net_recv(&mut self, _out: &mut [u8]) -> u64 {
+        u64::MAX
+    }
+    /// The next of the run's input into `out` (ADR-314): the bytes copied, 0 at the end, refused
+    /// when the run was handed none.
+    fn read_input(&mut self, _out: &mut [u8]) -> u64 {
         u64::MAX
     }
 }

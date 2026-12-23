@@ -45,7 +45,7 @@ use kernel_core::sched::{RoundRobin, TaskId, TaskState};
 use kernel_core::syscall::{
     pack_process_info, Syscall, SYS_BRK, SYS_CLOCK, SYS_EMIT, SYS_EXIT, SYS_FS_LIST, SYS_FS_READ,
     SYS_FS_WRITE, SYS_NET_ACCEPT, SYS_NET_CONNECT, SYS_NET_LISTEN, SYS_NET_RECV, SYS_NET_SEND,
-    SYS_POLL_INPUT, SYS_PRESENT, SYS_PROCESS_INFO, SYS_RECV, SYS_SEND, SYS_SLEEP,
+    SYS_POLL_INPUT, SYS_PRESENT, SYS_PROCESS_INFO, SYS_READ_INPUT, SYS_RECV, SYS_SEND, SYS_SLEEP,
     SYS_WRITE_CONSOLE, SYS_YIELD,
 };
 // REQ-IPC-008: the shared grant-table is the arch-independent authority/lifecycle layer over a
@@ -508,6 +508,7 @@ extern "C" fn _user_trap_rust(frame: *mut TrapFrame) {
                         | SYS_NET_ACCEPT
                         | SYS_NET_SEND
                         | SYS_NET_RECV
+                        | SYS_READ_INPUT
                 ) {
                     // Admitted here, served by the run loop once the program is off the CPU
                     // (ADR-207): a0..a3 = name, name length, buffer, buffer length.

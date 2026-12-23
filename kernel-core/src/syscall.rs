@@ -68,6 +68,9 @@ pub const SYS_NET_LISTEN: u64 = 21;
 /// `SYS_NET_ACCEPT()` (ADR-309): finish with the peer held and take the next one. 0 once one is
 /// held for [`SYS_NET_SEND`] and [`SYS_NET_RECV`], [`crate::progsock::AGAIN`] while none called.
 pub const SYS_NET_ACCEPT: u64 = 22;
+/// `SYS_READ_INPUT(buf, len)` (ADR-314): the next of the run's input, from the program before it
+/// on the line; the bytes copied, 0 at the end, refused when the run was handed none.
+pub const SYS_READ_INPUT: u64 = 25;
 /// Upper 32 bits of [`SYS_PROCESS_INFO`] response.
 pub const PROCESS_INFO_TERMINATED_SHIFT: u32 = 32;
 
@@ -109,6 +112,7 @@ pub enum Syscall {
     NetRecv,
     NetListen,
     NetAccept,
+    ReadInput,
 }
 
 impl Syscall {
@@ -137,6 +141,7 @@ impl Syscall {
             SYS_NET_RECV => Some(Self::NetRecv),
             SYS_NET_LISTEN => Some(Self::NetListen),
             SYS_NET_ACCEPT => Some(Self::NetAccept),
+            SYS_READ_INPUT => Some(Self::ReadInput),
             _ => None,
         }
     }
@@ -166,6 +171,7 @@ impl Syscall {
             Self::NetRecv => SYS_NET_RECV,
             Self::NetListen => SYS_NET_LISTEN,
             Self::NetAccept => SYS_NET_ACCEPT,
+            Self::ReadInput => SYS_READ_INPUT,
         }
     }
 
@@ -176,7 +182,7 @@ impl Syscall {
             Self::Emit => Some("event.emit"),
             Self::Send | Self::Recv => Some("ipc.msg"),
             Self::ProcessInfo => Some("process.inspect"),
-            Self::FsRead => Some("fs.read"),
+            Self::FsRead | Self::ReadInput => Some("fs.read"),
             Self::FsWrite => Some("fs.write"),
             Self::FsList => Some("fs.inspect"),
             Self::ProcessKill => Some("process.kill"),
@@ -226,6 +232,7 @@ mod tests {
             Syscall::NetRecv,
             Syscall::NetListen,
             Syscall::NetAccept,
+            Syscall::ReadInput,
         ] {
             assert_eq!(Syscall::decode(syscall.number()), Some(syscall));
         }

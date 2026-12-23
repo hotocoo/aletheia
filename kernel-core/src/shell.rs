@@ -1249,7 +1249,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ),
     (
         "run NAME [TEXT]",
-        "run the program in object NAME as a user-mode task, handed TEXT as its arguments, admitted through the resident risk advisor; a last `> OBJECT` or `>> OBJECT` puts what it prints there",
+        "run the program in object NAME as a user-mode task, handed TEXT as its arguments, admitted through the resident risk advisor; a last `> OBJECT` or `>> OBJECT` puts what it prints there, and `| NAME2` hands it to a second program",
     ),
     (
         "together NAME1 NAME2 [NAME3] [NAME4]",
@@ -1767,6 +1767,35 @@ pub fn seed_namespace<D: BlockDevice>(
     fs.create(dev, "spin", &spin)
 }
 
+/// The program object `bytes` holds, placed for this CPU, or `None` with the refusal said.
+fn judged<'b>(
+    host: &dyn ShellHost,
+    name: &str,
+    bytes: &'b [u8],
+    out: &mut dyn FnMut(&str),
+) -> Option<crate::elf::Placement<'b>> {
+    let Some(target) = host.program_target() else {
+        out("run: this machine cannot start a program from the console");
+        return None;
+    };
+    match crate::elf::judge(bytes, target) {
+        Ok(p) => Some(p),
+        Err(crate::elf::Refusal::WrongMachine(m)) => {
+            outf!(
+                out,
+                "run refused: {} is built for another CPU (e_machine {})",
+                name,
+                m
+            );
+            None
+        }
+        Err(r) => {
+            outf!(out, "run refused: {}: {}", name, r.describe());
+            None
+        }
+    }
+}
+
 /// `run NAME` (ADR-201): judge the object's bytes as a program for this CPU, refuse by name what
 /// cannot be placed, and otherwise run it as one user-mode task admitted through the resident
 /// advisor, reporting that admission's verdict and the program's exit status.
@@ -1778,26 +1807,7 @@ fn run_program(
     services: &mut dyn crate::progout::ProgramServices,
     out: &mut dyn FnMut(&str),
 ) -> Option<ProgramRun> {
-    let Some(target) = host.program_target() else {
-        out("run: this machine cannot start a program from the console");
-        return None;
-    };
-    let program = match crate::elf::judge(bytes, target) {
-        Ok(p) => p,
-        Err(crate::elf::Refusal::WrongMachine(m)) => {
-            outf!(
-                out,
-                "run refused: {} is built for another CPU (e_machine {})",
-                name,
-                m
-            );
-            return None;
-        }
-        Err(r) => {
-            outf!(out, "run refused: {}: {}", name, r.describe());
-            return None;
-        }
-    };
+    let program = judged(host, name, bytes, out)?;
     let before = crate::mlsched::resident::stats().unwrap_or_default();
     let Some(run) = host
         .run_programs(&[(&program, args)], services)
@@ -1817,6 +1827,9 @@ fn run_program(
     );
     Some(run)
 }
+
+/// What `run` says to a line it cannot take apart.
+const RUN_USAGE: &str = "usage: run NAME [TEXT] [| NAME2 [TEXT]] [> OBJECT | >> OBJECT]";
 
 /// Where a `run` line sends what the program writes to the console (ADR-310).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1850,6 +1863,65 @@ fn split_redirect(args: &str) -> Result<(&str, Option<Redirect<'_>>), ()> {
         true => Err(()),
         false => Ok((kept, redirect)),
     }
+}
+
+/// The first program's arguments, then the second's name and arguments if there is a `|`.
+type Piped<'a> = (&'a str, Option<(&'a str, &'a str)>);
+
+/// Split a `run` line's text at a word that is exactly `|` (ADR-314): the first program's
+/// arguments, and the second program's name and arguments. A second `|` is refused.
+fn split_pipe(args: &str) -> Result<Piped<'_>, ()> {
+    let bar = args.match_indices('|').find(|&(i, _)| {
+        args[..i]
+            .chars()
+            .next_back()
+            .is_none_or(char::is_whitespace)
+            && args[i + 1..].chars().next().is_none_or(char::is_whitespace)
+    });
+    let Some((at, _)) = bar else {
+        return Ok((args, None));
+    };
+    let (name, rest) = split_first(args[at + 1..].trim_start());
+    if name.is_empty() || rest.split_whitespace().any(|w| w == "|") {
+        return Err(());
+    }
+    Ok((args[..at].trim_end(), Some((name, rest))))
+}
+
+/// One program of a `run` line: its own write list from its own arguments (ADR-286), its input if
+/// a `|` hands it one. Returns what it did and how many objects it wrote.
+#[allow(clippy::too_many_arguments)]
+fn run_stage<H: ShellHost, D: BlockDevice>(
+    host: &H,
+    fs: &mut Filesystem,
+    dev: &mut D,
+    owners: &Owners<'_>,
+    (name, args, bytes): (&str, &str, &[u8]),
+    input: Option<&[u8]>,
+    out: &mut dyn FnMut(&str),
+) -> (Option<ProgramRun>, u32) {
+    let may_write = authorize(host, owners.role, ShellAction::Write, &mut |_| {});
+    let named = if may_write { args } else { "" };
+    let mut services = RunServices::new(fs, dev, owners.role, owners.user, named)
+        .with_net(host.program_net())
+        .with_input(input);
+    let run = run_program(host, name, args.as_bytes(), bytes, &mut services, out);
+    services.hang_up();
+    (run, services.wrote)
+}
+
+/// `run`'s report of one program, after its output went somewhere other than the screen.
+fn report_taken(name: &str, run: &mut ProgramRun, out: &mut dyn FnMut(&str)) {
+    let output = core::mem::take(&mut run.output);
+    let dropped = core::mem::take(&mut run.dropped);
+    report_run(name, run, out);
+    run.output = output;
+    run.dropped = dropped;
+}
+
+/// A program that did not reach its exit left nothing to hand on.
+fn finished(run: &ProgramRun) -> bool {
+    run.exited && run.terminated.is_none()
 }
 
 /// Whether the console may put a program's output into `object`, judged before the program runs;
@@ -1891,7 +1963,7 @@ fn redirect_output<D: BlockDevice>(
     run: &ProgramRun,
     out: &mut dyn FnMut(&str),
 ) {
-    if !run.exited || run.terminated.is_some() {
+    if !finished(run) {
         outf!(
             out,
             "run: {} left as it was: the program did not exit",
@@ -2345,6 +2417,8 @@ pub struct RunServices<'a, D: BlockDevice> {
         crate::progsock::Reach,
         &'a mut (dyn crate::progsock::Port + 'static),
     )>,
+    /// What the program before this one wrote, not yet read (ADR-314); `None` outside a `|`.
+    input: Option<&'a [u8]>,
     /// Objects written so far.
     pub wrote: u32,
 }
@@ -2365,8 +2439,15 @@ impl<'a, D: BlockDevice> RunServices<'a, D> {
             owners: Owners { role, user },
             named,
             net: None,
+            input: None,
             wrote: 0,
         }
+    }
+
+    /// Hand the run what it reads as its input (ADR-314).
+    pub fn with_input(mut self, input: Option<&'a [u8]>) -> Self {
+        self.input = input;
+        self
     }
 
     /// Hand the run what its operator typed, the first `ADDR:PORT` or `:PORT` word of the command
@@ -2418,6 +2499,16 @@ impl<D: BlockDevice> crate::progout::ProgramServices for RunServices<'_, D> {
         }
         self.wrote += 1;
         true
+    }
+
+    fn read_input(&mut self, out: &mut [u8]) -> u64 {
+        let Some(left) = self.input.as_mut() else {
+            return u64::MAX;
+        };
+        let n = left.len().min(out.len());
+        out[..n].copy_from_slice(&left[..n]);
+        *left = &left[n..];
+        n as u64
     }
 
     fn net_connect(&mut self, to: crate::progsock::Destination) -> u64 {
@@ -3255,67 +3346,121 @@ pub fn execute_as<H: ShellHost, D: BlockDevice>(
                 return Outcome::Continue;
             }
             let (name, args) = split_first(rest);
-            // The redirection is the console's: it is cut off before the program is handed its
-            // arguments, and before they become the list of objects it may write (ADR-310).
-            let Ok((args, redirect)) = split_redirect(args) else {
-                out("usage: run NAME [TEXT] [> OBJECT | >> OBJECT]");
+            // `|` and the redirection are the console's: both are cut off before a program is
+            // handed its arguments, and before they become the list of objects it may write
+            // (ADR-310, ADR-314).
+            let split = split_redirect(args)
+                .and_then(|(args, to)| split_pipe(args).map(|(args, next)| (args, next, to)));
+            let Ok((args, next, redirect)) = split else {
+                out(RUN_USAGE);
                 return Outcome::Continue;
             };
-            if name.is_empty() {
-                out("usage: run NAME [TEXT] [> OBJECT | >> OBJECT]");
-            } else if args.len() > crate::elf::MAX_ARGS {
+            if name.is_empty() || name == "|" {
+                out(RUN_USAGE);
+                return Outcome::Continue;
+            }
+            if let Some(n) = [Some(args), next.map(|(_, a)| a)]
+                .into_iter()
+                .flatten()
+                .map(str::len)
+                .find(|&n| n > crate::elf::MAX_ARGS)
+            {
                 outf!(
                     out,
                     "run refused: {} bytes of arguments; a program is handed at most {}",
-                    args.len(),
+                    n,
                     crate::elf::MAX_ARGS
                 );
-            } else {
-                if redirect.is_some_and(|to| !may_redirect(host, fs, dev, &owners, to.object, out))
-                {
+                return Outcome::Continue;
+            }
+            if redirect.is_some_and(|to| !may_redirect(host, fs, dev, &owners, to.object, out)) {
+                return Outcome::Continue;
+            }
+            let bytes = match fs.read(dev, name) {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    out(&fs_error(e));
                     return Outcome::Continue;
                 }
-                match fs.read(dev, name) {
+            };
+            // The second program is read and judged before the first one runs.
+            let next = match next {
+                None => None,
+                Some((second, args)) => match fs.read(dev, second) {
                     Ok(bytes) => {
-                        let may_write = authorize(host, role, ShellAction::Write, &mut |_| {});
-                        // A typed name is looked up before the program starts (ADR-313), and only
-                        // for an operator who could have typed the `resolve` themselves.
-                        let mut looked_up =
-                            crate::linebuf::LineBuf::<{ crate::elf::MAX_ARGS }>::new();
-                        let args = if may_write {
-                            match resolve_typed(host, nav.nameserver, args, &mut looked_up, out) {
-                                Some(line) => line,
-                                None => return Outcome::Continue,
-                            }
-                        } else {
-                            args
-                        };
-                        let named = if may_write { args } else { "" };
-                        let mut services = RunServices::new(fs, dev, role, user, named)
-                            .with_net(host.program_net());
-                        let run =
-                            run_program(host, name, args.as_bytes(), &bytes, &mut services, out);
-                        services.hang_up();
-                        let wrote = services.wrote;
-                        if let Some(mut run) = run {
-                            match redirect {
-                                Some(to) => {
-                                    let output = core::mem::take(&mut run.output);
-                                    let dropped = core::mem::take(&mut run.dropped);
-                                    report_run(name, &run, out);
-                                    run.output = output;
-                                    run.dropped = dropped;
-                                    redirect_output(fs, dev, &owners, to, &run, out);
-                                }
-                                None => report_run(name, &run, out),
-                            }
+                        if judged(host, second, &bytes, out).is_none() {
+                            return Outcome::Continue;
                         }
-                        if wrote > 0 {
-                            outf!(out, "run: {} wrote {} time(s)", name, wrote);
-                        }
+                        Some((second, args, bytes))
                     }
-                    Err(e) => out(&fs_error(e)),
+                    Err(e) => {
+                        out(&fs_error(e));
+                        return Outcome::Continue;
+                    }
+                },
+            };
+            // A typed name is looked up before any program starts (ADR-313), and only for an operator
+            // who could have typed the `resolve` themselves.
+            let mut lines =
+                [const { crate::linebuf::LineBuf::<{ crate::elf::MAX_ARGS }>::new() }; 2];
+            let [line, next_line] = &mut lines;
+            let (mut args, mut next) = (args, next);
+            if authorize(host, role, ShellAction::Write, &mut |_| {}) {
+                match resolve_typed(host, nav.nameserver, args, line, out) {
+                    Some(resolved) => args = resolved,
+                    None => return Outcome::Continue,
                 }
+                if let Some((_, args, _)) = next.as_mut() {
+                    match resolve_typed(host, nav.nameserver, args, next_line, out) {
+                        Some(resolved) => *args = resolved,
+                        None => return Outcome::Continue,
+                    }
+                }
+            }
+            let first = (name, args, &bytes[..]);
+            let (mut run, mut wrote) = run_stage(host, fs, dev, &owners, first, None, out);
+            let mut last = name;
+            if let Some(((second, args, bytes), mut piped)) =
+                next.and_then(|n| Some((n, run.take()?)))
+            {
+                report_taken(name, &mut piped, out);
+                if wrote > 0 {
+                    outf!(out, "run: {} wrote {} time(s)", name, wrote);
+                }
+                if !finished(&piped) {
+                    outf!(out, "run: {} not started: {} did not exit", second, name);
+                    return Outcome::Continue;
+                }
+                if piped.dropped > 0 {
+                    outf!(
+                        out,
+                        "run: {} more byte(s) did not fit and do not reach {}",
+                        piped.dropped,
+                        second
+                    );
+                }
+                outf!(
+                    out,
+                    "run: {} byte(s) of {}'s output into {}",
+                    piped.output.len(),
+                    name,
+                    second
+                );
+                let stage = (second, args, &bytes[..]);
+                (run, wrote) = run_stage(host, fs, dev, &owners, stage, Some(&piped.output), out);
+                last = second;
+            }
+            if let Some(mut run) = run {
+                match redirect {
+                    Some(to) => {
+                        report_taken(last, &mut run, out);
+                        redirect_output(fs, dev, &owners, to, &run, out);
+                    }
+                    None => report_run(last, &run, out),
+                }
+            }
+            if wrote > 0 {
+                outf!(out, "run: {} wrote {} time(s)", last, wrote);
             }
         }
         "start" => {

@@ -17,6 +17,7 @@ pub const SYS_NET_SEND: u64 = 19;
 pub const SYS_NET_RECV: u64 = 20;
 pub const SYS_NET_LISTEN: u64 = 21;
 pub const SYS_NET_ACCEPT: u64 = 22;
+pub const SYS_READ_INPUT: u64 = 25;
 
 #[cfg(target_arch = "aarch64")]
 unsafe fn syscall2(num: u64, a0: u64, a1: u64) -> u64 {
@@ -115,6 +116,18 @@ pub fn next_object(name: &mut [u8; MAX_NAME], len: usize) -> Result<Option<(usiz
         u64::MAX => Err(()),
         0 => Ok(None),
         r => Ok(Some(((r & 0xFFFF_FFFF) as usize, r >> 32))),
+    }
+}
+
+/// Read the next of the input the console handed this run (ADR-314) into `buf`, in the stack or
+/// one writable page: the bytes copied, 0 at the end, `Err` when the run was handed none.
+pub fn read_input(buf: &mut [u8]) -> Result<usize, ()> {
+    // SAFETY: the kernel validates the range against this program's own pages before writing it.
+    let r = unsafe { syscall2(SYS_READ_INPUT, buf.as_mut_ptr() as u64, buf.len() as u64) };
+    if r == u64::MAX {
+        Err(())
+    } else {
+        Ok(r as usize)
     }
 }
 
