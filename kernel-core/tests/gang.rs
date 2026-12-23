@@ -64,6 +64,16 @@ fn a_finished_program_is_not_picked_and_one_processor_picks_one() {
 
 static WOKEN: AtomicBool = AtomicBool::new(false);
 
+/// Lets the member threads go however the test ends, so that a failed assert fails the test
+/// instead of leaving `thread::scope` waiting for them.
+struct Release<'a>(&'a AtomicBool);
+
+impl Drop for Release<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
 #[test]
 fn a_processor_that_never_answers_costs_the_wait_and_not_the_programs() {
     // A member that fell asleep and is not woken until the test ends.
@@ -79,6 +89,7 @@ fn a_processor_that_never_answers_costs_the_wait_and_not_the_programs() {
     });
     thread::scope(|s| {
         s.spawn(|| crew.serve(|| !WOKEN.load(Ordering::SeqCst)));
+        let _release = Release(&WOKEN);
         // Long enough for the member to have given up looking and gone to sleep.
         thread::sleep(Duration::from_millis(300));
         let items = [Some(SpinLock::new(0u32)), Some(SpinLock::new(0u32))];
@@ -87,7 +98,6 @@ fn a_processor_that_never_answers_costs_the_wait_and_not_the_programs() {
         assert!(!together, "nobody else took a program");
         assert!(now_ns() - started >= gang::ROUND_WAIT_NS);
         assert!(items.iter().all(|i| *i.as_ref().unwrap().lock() == 1));
-        WOKEN.store(true, Ordering::SeqCst);
     });
 }
 
@@ -111,6 +121,7 @@ fn adversarial_members_come_and_go_during_rounds() {
                 }
             });
         }
+        let _release = Release(&stop);
         for round in 0..300usize {
             let width = 2 + round % 3;
             let items: Vec<_> = (0..4)
@@ -136,6 +147,5 @@ fn adversarial_members_come_and_go_during_rounds() {
             }
             assert!(inside.iter().all(|c| c.load(Ordering::SeqCst) == 0));
         }
-        stop.store(true, Ordering::SeqCst);
     });
 }

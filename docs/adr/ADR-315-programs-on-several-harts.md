@@ -45,12 +45,14 @@ timer), so only `KERNEL_CTX` had to move.
 * Host (`kernel-core/tests/gang.rs`): a round never holds a program twice and narrow rounds rotate
   fairly; a sleeping member costs the wait and not the programs; 300 rounds against members joining
   and leaving run every program exactly once, never twice at the same time.
-* Boot, riscv64, `-smp 4` (`[usersmp]`, 4 invariants): two spinners run on two harts in one round,
+* Boot, riscv64, `-smp 4` (`[usersmp]`, 6 invariants): two spinners run on two harts in one round,
   by the kernel's per-hart slice count; a store into code and a load from kernel memory faulting off
   the boot hart each cost only that program, with spinners beside them; every frame and heap byte
-  returns; the crew still musters.
+  returns; a program left alone after a round is still preempted; every hart idles with the
+  same `sie` and `stvec` as before and no pending timer.
 * Live console, riscv64 (`scripts/console-e2e.sh`): `together` with the harts in the crew, its
-  finishing order, and Ctrl-C on four spinners.
+  finishing order, and Ctrl-C on four spinners. That leg does not tell the harts apart: it passes on
+  one hart too.
 
 ## What this is not
 

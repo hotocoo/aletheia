@@ -1726,6 +1726,10 @@ fn run_slice(
 // --- Programs on several harts at once (ADR-315) ------------------------------------------------
 // The boot hart owns every static above. A hart in a round reads and writes only its own `Lane` (the
 // frame, under the lane's lock) and these counters, which only the boot suite reads.
+//
+// SAFETY (all three statics): atomics that any hart may bump and none reads to decide anything
+// about memory. The boot suite reads them after `Crew::run` has returned, which orders them after
+// every hart's part.
 
 /// User slices each hart has run in a round.
 static HART_SLICES: [AtomicU32; crate::smp::MAX_CPUS] =
@@ -1757,6 +1761,8 @@ fn run_round(slots: &mut [Slot], ids: &[TaskId]) {
     let together = gang::run(&crate::smp::CREW, now_ns, &lanes[..ids.len()], &|lane| {
         harts.fetch_or(1 << run_away(lane), Ordering::SeqCst);
     });
+    // The boot hart left its part with the timer off, and a slice it runs alone next needs one.
+    timer_arm();
     if together && harts.load(Ordering::SeqCst).count_ones() > 1 {
         SHARED_ROUNDS.fetch_add(1, Ordering::SeqCst);
     }
@@ -1805,6 +1811,46 @@ fn run_away(lane: &mut Lane) -> usize {
     hart
 }
 
+/// What a hart's idle wait depends on (ADR-285): `sie`, `stvec`, and whether a timer is pending.
+/// A pending software interrupt is not looked at: it is the wake-up of the very job that asks.
+type IdleState = (usize, usize, usize);
+
+/// Every started hart but the boot hart reports its own [`IdleState`] from a crew job. Tried
+/// again while a busy host keeps a hart from answering; `None` if one never does.
+fn idle_states() -> Option<[IdleState; crate::smp::MAX_CPUS]> {
+    let harts = crate::smp::CREW.processors().min(MAX_PARTS);
+    for _ in 0..FAULT_TRIES {
+        let items: [Option<SpinLock<(usize, IdleState)>>; MAX_PARTS] =
+            core::array::from_fn(|i| (i < harts).then(|| SpinLock::new((0, (0, 0, 0)))));
+        let all = gang::run(&crate::smp::CREW, now_ns, &items[..harts], &|state| {
+            let (sie, stvec, sip): (usize, usize, usize);
+            // SAFETY: reading this hart's own CSRs.
+            unsafe {
+                asm!("csrr {}, sie", out(reg) sie, options(nomem, nostack));
+                asm!("csrr {}, stvec", out(reg) stvec, options(nomem, nostack));
+                asm!("csrr {}, sip", out(reg) sip, options(nomem, nostack));
+            }
+            // `sip` STIP is at `sie` STIE's position.
+            *state = (
+                crate::smp::this_hart(),
+                (sie, stvec, sip & SIE_STIE as usize),
+            );
+        });
+        if all {
+            let mut by_hart = [(0, 0, 0); crate::smp::MAX_CPUS];
+            for item in items.iter().flatten() {
+                let (hart, idle) = *item.lock();
+                // The boot hart does not wait in the crew.
+                if hart != crate::smp::boot_hart() {
+                    by_hart[hart] = idle;
+                }
+            }
+            return Some(by_hart);
+        }
+    }
+    None
+}
+
 /// The multi-hart invariants (ADR-315), run once the SMP suite has put the other harts in the crew.
 pub fn cores_selftest() -> Result<u32, (u32, &'static str)> {
     let mut n = 0u32;
@@ -1818,9 +1864,16 @@ pub fn cores_selftest() -> Result<u32, (u32, &'static str)> {
             kprintln!("  [pass {:>2}] {}", n, $name);
         }};
     }
-    use kernel_core::elf::{build, judge, spin_code};
+    use kernel_core::elf::{build, judge};
     let t = PROGRAM_TARGET;
-    let spin = build(t, spin_code(t.machine));
+    // li t0,1; slli t0,t0,31; 1: addi t0,t0,-1; bnez t0,1b; li a7,3; ecall; j .  -- spins for
+    // far longer than any budget here, then exits: a kernel that fails to preempt it fails the
+    // check instead of hanging the machine.
+    const COUNTDOWN: [u8; 28] = [
+        0x93, 2, 0x10, 0, 0x93, 0x92, 0xf2, 0x01, 0x93, 0x82, 0xf2, 0xff, 0xe3, 0x9e, 2, 0xfe,
+        0x93, 8, 0x30, 0, 0x73, 0, 0, 0, 0x6f, 0, 0, 0,
+    ];
+    let spin = build(t, &COUNTDOWN);
     // auipc t0, 0; sw zero, 0(t0); j .  -- a store into its own code page (W^X).
     let patch = build(t, &[0x97, 2, 0, 0, 0x23, 0xa0, 2, 0, 0x6f, 0, 0, 0]);
     // li t0, 1; slli t0, t0, 31; ld t1, 0(t0); j .  -- a load from the kernel's RAM.
@@ -1830,13 +1883,22 @@ pub fn cores_selftest() -> Result<u32, (u32, &'static str)> {
             0x93, 2, 0x10, 0, 0x93, 0x92, 0xf2, 0x01, 0x03, 0xb3, 2, 0, 0x6f, 0, 0, 0,
         ],
     );
-    let (Ok(spin), Ok(patch), Ok(peek)) = (judge(&spin, t), judge(&patch, t), judge(&peek, t))
-    else {
+    // li a7, 2 (SYS_YIELD); ecall; then the countdown.
+    let mut yields = alloc::vec![0x93, 8, 0x20, 0, 0x73, 0, 0, 0];
+    yields.extend_from_slice(&COUNTDOWN);
+    let yielder = build(t, &yields);
+    let (Ok(spin), Ok(patch), Ok(peek), Ok(yielder)) = (
+        judge(&spin, t),
+        judge(&patch, t),
+        judge(&peek, t),
+        judge(&yielder, t),
+    ) else {
         return Err((0, "cores: the suite's own programs were refused"));
     };
     let run = |set: &[(&kernel_core::elf::Placement, &[u8])], slices| {
         run_programs(set, &mut kernel_core::progout::NoServices, false, slices)
     };
+    let idle = idle_states();
     install_trap_vector();
 
     let before: [u32; crate::smp::MAX_CPUS] =
@@ -1854,38 +1916,57 @@ pub fn cores_selftest() -> Result<u32, (u32, &'static str)> {
     );
 
     let (frames0, heap0) = (frames::free_count(), crate::heap::live_bytes());
-    let faults = AWAY_FAULTS.load(Ordering::SeqCst);
-    let mut contained = true;
-    for _ in 0..FAULT_TRIES {
-        let dead = supervisor().terminated();
-        let set = run(
-            &[(&spin, b""), (&patch, b""), (&peek, b""), (&spin, b"")],
-            BOOT_SPIN_SLICES,
-        );
-        contained &= set.is_some_and(|r| {
-            r[1].terminated.is_some()
-                && r[2].terminated.is_some()
-                && [&r[0], &r[3]]
-                    .iter()
-                    .all(|p| p.terminated.is_none() && p.preempted == BOOT_SPIN_SLICES)
-        }) && supervisor().terminated() == dead + 2;
-        if !contained || AWAY_FAULTS.load(Ordering::SeqCst) > faults {
-            break;
+    // One hostile program a run, so the fault seen off the boot hart is that program's.
+    let contained_off_boot = |hostile: &kernel_core::elf::Placement| {
+        let faults = AWAY_FAULTS.load(Ordering::SeqCst);
+        for _ in 0..FAULT_TRIES {
+            let dead = supervisor().terminated();
+            let set = run(
+                &[(&spin, b""), (hostile, b""), (&spin, b"")],
+                BOOT_SPIN_SLICES,
+            );
+            let contained = set.is_some_and(|r| {
+                r[1].terminated.is_some()
+                    && [&r[0], &r[2]]
+                        .iter()
+                        .all(|p| p.terminated.is_none() && p.preempted == BOOT_SPIN_SLICES)
+            }) && supervisor().terminated() == dead + 1;
+            if !contained || AWAY_FAULTS.load(Ordering::SeqCst) > faults {
+                return contained && AWAY_FAULTS.load(Ordering::SeqCst) > faults;
+            }
         }
-    }
+        false
+    };
     check!(
-        contained && AWAY_FAULTS.load(Ordering::SeqCst) > faults,
-        "cores: a store into code and a load from the kernel, faulting off the boot hart, each cost only that program"
+        contained_off_boot(&patch),
+        "cores: a store into code, faulting off the boot hart, costs only that program"
+    );
+    check!(
+        contained_off_boot(&peek),
+        "cores: a load from the kernel, faulting off the boot hart, costs only that program"
+    );
+    // The boot hart takes a part of the first round; the survivor then runs on it alone.
+    let lone = run(&[(&yielder, b""), (&patch, b"")], BOOT_SPIN_SLICES);
+    check!(
+        lone.is_some_and(|r| r[0].preempted == BOOT_SPIN_SLICES && r[1].terminated.is_some()),
+        "cores: a program left alone after a round is still preempted by the timer"
     );
     check!(
         frames::free_count() == frames0 && crate::heap::live_bytes() == heap0,
         "cores: programs run on several harts give back every frame and heap byte"
     );
     crate::trap::init();
-    let helped = crate::smp::CREW.helped();
+    // The same sources and vector as before the first round, and no timer left to end a `wfi`
+    // (one the firmware left pending before the first round is not the kernel's).
+    let unchanged = idle.zip(idle_states()).is_some_and(|(before, after)| {
+        before
+            .iter()
+            .zip(&after)
+            .all(|(b, a)| (b.0, b.1) == (a.0, a.1) && a.2 == 0)
+    });
     check!(
-        crate::smp::CREW.muster() && crate::smp::CREW.helped() > helped,
-        "cores: every hart is back in the crew and still takes its part"
+        unchanged,
+        "cores: every hart is back in the crew, idling with the same interrupt sources, vector and timer"
     );
     Ok(n)
 }
