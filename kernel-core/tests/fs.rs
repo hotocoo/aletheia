@@ -9,6 +9,7 @@ extern crate alloc;
 use kernel_core::fs::{
     DirEntry, Dropped, FaultDevice, Filesystem, FsError, FsckSummary, Problem, Repair,
     BITMAP_BLOCK, DIR_BLOCK, ERASE_PER_COMMIT, FILE_DATA_START, MAX_FILES, MAX_FILE_BYTES,
+    MAX_NAME,
 };
 use kernel_core::storage::{BlockDevice, MemBlockDevice, BLOCK_SIZE};
 
@@ -974,4 +975,314 @@ fn a_full_transaction_of_erases_is_the_last() {
     ));
     // One transaction of the bound: n journal writes, flush, record, flush, n home, flush.
     assert_eq!(counting.used(), 2 * (ERASE_PER_COMMIT + 1) + 4);
+}
+
+// ---- ADR-312: the machine records and the header have a second copy ------------------------
+
+const USERS: &str = ".users";
+const OLD: &[u8] = b"ada:old-password";
+const NEW: &[u8] = b"ada:new-password";
+
+fn dir_block(dev: &MemBlockDevice) -> [u8; BLOCK_SIZE] {
+    let mut b = [0u8; BLOCK_SIZE];
+    dev.read_block(DIR_BLOCK, &mut b).unwrap();
+    b
+}
+
+/// The slot whose name field is `name`.
+fn slot_of(dev: &MemBlockDevice, name: &str) -> usize {
+    let dir = dir_block(dev);
+    let mut field = [0u8; MAX_NAME];
+    field[..name.len()].copy_from_slice(name.as_bytes());
+    (1..=MAX_FILES)
+        .find(|s| dir[s * SLOT_BYTES..][..MAX_NAME] == field)
+        .unwrap_or_else(|| panic!("no slot named {name}"))
+}
+
+fn start_of(dev: &MemBlockDevice, slot: usize) -> usize {
+    u64::from_le_bytes(
+        dir_block(dev)[slot * SLOT_BYTES + 40..][..8]
+            .try_into()
+            .unwrap(),
+    ) as usize
+}
+
+/// Damage behind the filesystem's back, with no commit record left to replay over it.
+fn rot(dev: &mut MemBlockDevice, block: usize, byte: usize, mask: u8) {
+    dev.write_block(0, &[0u8; BLOCK_SIZE]).unwrap();
+    flip(dev, block, byte, mask);
+}
+
+fn rot_data(dev: &mut MemBlockDevice, name: &str) {
+    let block = start_of(dev, slot_of(dev, name));
+    rot(dev, block, 0, 0x40);
+}
+
+fn wipe_slot(dev: &mut MemBlockDevice, name: &str) {
+    let slot = slot_of(dev, name);
+    damage_slot(dev, slot, 0, &[0u8; SLOT_BYTES]);
+}
+
+/// A machine whose account record holds `NEW`.
+fn with_accounts() -> (MemBlockDevice, Filesystem) {
+    let mut dev = fresh(64);
+    let mut fs = Filesystem::mount(&mut dev).unwrap();
+    fs.create(&mut dev, "notes", b"plain object").unwrap();
+    fs.create(&mut dev, USERS, OLD).unwrap();
+    fs.replace(&mut dev, USERS, NEW).unwrap();
+    (dev, fs)
+}
+
+fn users(dev: &mut MemBlockDevice) -> Result<Vec<u8>, FsError> {
+    Filesystem::mount(dev)?.read(dev, USERS)
+}
+
+#[test]
+fn a_record_copy_has_a_name_no_caller_can_give_and_is_not_listed() {
+    let (mut dev, mut fs) = with_accounts();
+    for copy in ["/users", "/owners"] {
+        assert_eq!(fs.create(&mut dev, copy, OLD), Err(FsError::BadName));
+        assert_eq!(fs.replace(&mut dev, copy, OLD), Err(FsError::BadName));
+        assert_eq!(fs.remove(&mut dev, copy), Err(FsError::BadName));
+        assert_eq!(fs.read(&dev, copy), Err(FsError::BadName));
+        assert_eq!(fs.stat(&dev, copy), Err(FsError::BadName));
+    }
+    let names: Vec<_> = fs.list(&dev).unwrap().into_iter().map(|e| e.name).collect();
+    assert_eq!(names, ["notes", USERS]);
+    let mut seen = 0;
+    fs.for_each(&dev, |_, _, _| seen += 1).unwrap();
+    assert_eq!(seen, 2);
+    let (sum, found) = problems(&fs, &dev);
+    assert_eq!((sum.objects, found), (2, Vec::new()));
+    // A healthy namespace is not written by a mount (no commit left to replay).
+    dev.write_block(0, &[0u8; BLOCK_SIZE]).unwrap();
+    let mut counting = FaultDevice::new(&mut dev, 0);
+    Filesystem::mount(&mut counting).unwrap();
+}
+
+/// Each damage to one side of the record: a mount restores the newest bytes, and again does nothing.
+#[test]
+fn a_damaged_record_is_restored_from_its_copy() {
+    type Damage = fn(&mut MemBlockDevice);
+    let cases: [(&str, Damage); 8] = [
+        ("data", |d| rot_data(d, USERS)),
+        ("slot wiped", |d| wipe_slot(d, USERS)),
+        ("used flag", |d| damage_slot(d, slot_of(d, USERS), 56, &[0])),
+        ("name", |d| damage_slot(d, slot_of(d, USERS), 0, b"/x")),
+        ("start", |d| {
+            damage_slot(d, slot_of(d, USERS), 40, &u64::MAX.to_le_bytes())
+        }),
+        ("length", |d| damage_slot(d, slot_of(d, USERS), 48, &[3])),
+        ("checksum", |d| {
+            damage_slot(d, slot_of(d, USERS), 60, &[0xAA])
+        }),
+        ("copy data", |d| rot_data(d, "/users")),
+    ];
+    for (what, damage) in cases {
+        let (mut dev, _) = with_accounts();
+        damage(&mut dev);
+        assert_eq!(users(&mut dev), Ok(NEW.to_vec()), "{what}");
+        // Both sides are whole again, and nothing else was touched.
+        rot_data(&mut dev, USERS);
+        assert_eq!(users(&mut dev), Ok(NEW.to_vec()), "{what}, twice");
+        let fs = Filesystem::mount(&mut dev).unwrap();
+        assert_eq!(fs.read(&dev, "notes").as_deref(), Ok(&b"plain object"[..]));
+    }
+}
+
+#[test]
+fn with_both_copies_bad_the_record_is_damaged_and_never_absent() {
+    type Damage = fn(&mut MemBlockDevice);
+    let cases: [(&str, Damage); 5] = [
+        ("both data", |d| {
+            rot_data(d, USERS);
+            rot_data(d, "/users");
+        }),
+        ("both slots wiped", |d| {
+            wipe_slot(d, USERS);
+            wipe_slot(d, "/users");
+        }),
+        ("slot wiped, copy data", |d| {
+            rot_data(d, "/users");
+            wipe_slot(d, USERS);
+        }),
+        ("data, copy slot wiped", |d| {
+            rot_data(d, USERS);
+            wipe_slot(d, "/users");
+        }),
+        ("the whole directory block", |d| {
+            d.write_block(0, &[0u8; BLOCK_SIZE]).unwrap();
+            d.write_block(DIR_BLOCK, &[0u8; BLOCK_SIZE]).unwrap();
+        }),
+    ];
+    for (what, damage) in cases {
+        let (mut dev, _) = with_accounts();
+        damage(&mut dev);
+        for _ in 0..2 {
+            assert_eq!(
+                users(&mut dev),
+                Err(FsError::Damaged(USERS.into())),
+                "{what}"
+            );
+        }
+        let fs = Filesystem::mount(&mut dev).unwrap();
+        let mut out = [0u8; 64];
+        assert_eq!(
+            fs.read_into(&dev, USERS, &mut out),
+            Err(FsError::Damaged(USERS.into())),
+            "{what}"
+        );
+    }
+    // A machine that never had accounts has none.
+    assert_eq!(users(&mut fresh(8)), Err(FsError::NotFound));
+    // Removing a record removes both copies: nothing brings it back.
+    let (mut dev, mut fs) = with_accounts();
+    fs.remove(&mut dev, USERS).unwrap();
+    assert_eq!(users(&mut dev), Err(FsError::NotFound));
+}
+
+/// What a kernel without this leaves after a password change: the record new, the copy old.
+fn stale_copy() -> MemBlockDevice {
+    let mut dev = fresh(64);
+    let mut fs = Filesystem::mount(&mut dev).unwrap();
+    fs.create(&mut dev, USERS, OLD).unwrap();
+    let slot = slot_of(&dev, "/users");
+    let entry = dir_block(&dev)[slot * SLOT_BYTES..][..SLOT_BYTES].to_vec();
+    let start = start_of(&dev, slot);
+    let mut data = [0u8; BLOCK_SIZE];
+    dev.read_block(start, &mut data).unwrap();
+    fs.replace(&mut dev, USERS, NEW).unwrap();
+    assert_eq!(
+        (slot_of(&dev, "/users"), start_of(&dev, slot)),
+        (slot, start)
+    );
+    damage_slot(&mut dev, slot, 0, &entry);
+    dev.write_block(start, &data).unwrap();
+    dev
+}
+
+#[test]
+fn an_older_copy_never_replaces_a_newer_record() {
+    // The record is intact: it wins, and the copy is brought up to date.
+    let mut dev = stale_copy();
+    assert_eq!(users(&mut dev), Ok(NEW.to_vec()));
+    wipe_slot(&mut dev, USERS);
+    assert_eq!(users(&mut dev), Ok(NEW.to_vec()));
+    // The record rotted before anything healed the copy: the old password does not come back,
+    // whether it is the bytes, the length or the start that went.
+    for (field, mask) in [(None, 0x40), (Some(48), 0x01), (Some(40), 0x20)] {
+        let mut dev = stale_copy();
+        match field {
+            None => rot_data(&mut dev, USERS),
+            Some(f) => {
+                let at = slot_of(&dev, USERS) * SLOT_BYTES + f;
+                rot(&mut dev, DIR_BLOCK, at, mask);
+            }
+        }
+        assert_eq!(
+            users(&mut dev),
+            Err(FsError::Damaged(USERS.into())),
+            "{field:?}"
+        );
+    }
+}
+
+/// The same rule holds for a demotion: a rotted record does not give the old role back.
+#[test]
+fn a_stale_copy_never_returns_a_role() {
+    let (mut dev, mut fs) = with_accounts();
+    fs.replace(&mut dev, USERS, b"eve:admin").unwrap();
+    let slot = slot_of(&dev, "/users");
+    let entry = dir_block(&dev)[slot * SLOT_BYTES..][..SLOT_BYTES].to_vec();
+    let start = start_of(&dev, slot);
+    let mut data = [0u8; BLOCK_SIZE];
+    dev.read_block(start, &mut data).unwrap();
+    fs.replace(&mut dev, USERS, b"eve:viewer").unwrap();
+    damage_slot(&mut dev, slot, 0, &entry);
+    dev.write_block(start, &data).unwrap();
+    rot_data(&mut dev, USERS);
+    assert_eq!(users(&mut dev), Err(FsError::Damaged(USERS.into())));
+}
+
+#[test]
+fn an_image_without_copies_mounts_and_gains_them() {
+    let (mut dev, _) = with_accounts();
+    // As an older kernel left it: no copy slot, no tail.
+    wipe_slot(&mut dev, "/users");
+    let mut map = map(&dev);
+    map[BLOCK_SIZE - 64..].fill(0);
+    dev.write_block(BITMAP_BLOCK, &map).unwrap();
+    assert_eq!(users(&mut dev), Ok(NEW.to_vec()));
+    rot_data(&mut dev, USERS);
+    assert_eq!(users(&mut dev), Ok(NEW.to_vec()));
+}
+
+#[test]
+fn a_record_write_and_a_restore_are_all_or_nothing_at_every_crash_point() {
+    let (mut dev, _) = with_accounts();
+    let snap = dev.snapshot();
+    let total = {
+        let mut fs = Filesystem::mount(&mut dev).unwrap();
+        let mut counting = FaultDevice::new(&mut dev, usize::MAX);
+        fs.replace(&mut counting, USERS, OLD).unwrap();
+        counting.used()
+    };
+    for allow in 0..=total + 1 {
+        dev.restore(&snap);
+        let mut fs = Filesystem::mount(&mut dev).unwrap();
+        let _ = fs.replace(&mut FaultDevice::new(&mut dev, allow), USERS, OLD);
+        let now = users(&mut dev).unwrap();
+        assert!(now == OLD || now == NEW, "allow={allow}");
+        // The copy is of the same generation.
+        wipe_slot(&mut dev, USERS);
+        assert_eq!(users(&mut dev), Ok(now), "copy, allow={allow}");
+    }
+    // The restore a mount makes, cut at every point, is made by a later mount.
+    for damage in [rot_data, wipe_slot] {
+        dev.restore(&snap);
+        damage(&mut dev, USERS);
+        let broken = dev.snapshot();
+        for allow in 0..=total + 1 {
+            dev.restore(&broken);
+            let _ = Filesystem::mount(&mut FaultDevice::new(&mut dev, allow));
+            assert_eq!(users(&mut dev), Ok(NEW.to_vec()), "allow={allow}");
+        }
+    }
+}
+
+#[test]
+fn a_damaged_header_is_restored_and_a_lost_one_is_never_taken_for_a_blank_disk() {
+    let tail_magic = BLOCK_SIZE - 64;
+    for (block, byte) in [(DIR_BLOCK, 0), (DIR_BLOCK, 8), (BITMAP_BLOCK, tail_magic)] {
+        let (mut dev, _) = with_accounts();
+        rot(&mut dev, block, byte, 0xFF);
+        let fs = Filesystem::mount(&mut dev).unwrap();
+        assert_eq!(problems(&fs, &dev).0.problems, 0);
+        // And the other one now carries it.
+        let other = if block == DIR_BLOCK {
+            (BITMAP_BLOCK, tail_magic)
+        } else {
+            (DIR_BLOCK, 0)
+        };
+        rot(&mut dev, other.0, other.1, 0xFF);
+        assert_eq!(users(&mut dev), Ok(NEW.to_vec()));
+    }
+    // Both copies bad: refused, and not as `NotFormatted`, which callers format.
+    let (mut dev, _) = with_accounts();
+    rot(&mut dev, DIR_BLOCK, 0, 0xFF);
+    rot(&mut dev, BITMAP_BLOCK, tail_magic, 0xFF);
+    let before = dev.snapshot();
+    assert_eq!(Filesystem::mount(&mut dev).err(), Some(FsError::Corrupt));
+    assert_eq!(dev.snapshot(), before);
+    // Both magics gone, only the entries say what this is.
+    let mut dir = dir_block(&dev);
+    dir[..SLOT_BYTES].fill(0);
+    dev.write_block(DIR_BLOCK, &dir).unwrap();
+    assert_eq!(Filesystem::mount(&mut dev).err(), Some(FsError::Corrupt));
+    // A blank disk is still a blank disk.
+    let mut blank = MemBlockDevice::new(FILE_DATA_START + 8);
+    assert_eq!(
+        Filesystem::mount(&mut blank).err(),
+        Some(FsError::NotFormatted)
+    );
 }

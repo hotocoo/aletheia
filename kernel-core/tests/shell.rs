@@ -2350,7 +2350,8 @@ fn fsck_drop_keeps_authority() {
     fs.create(&mut dev, ".users", b"x\n").unwrap();
     fs.create(&mut dev, ".owners", b"plan:bob\n").unwrap();
     fs.create(&mut dev, "plan", b"ship it\n").unwrap();
-    for slot in [1, 3] {
+    // Each record takes two slots, itself and its copy (ADR-312): `plan` is in slot 5.
+    for slot in [1, 5] {
         damage_start(&mut dev, slot);
     }
     // Run past the session's lock, as a logged-in admin and then as the operator `eve`.
@@ -2359,8 +2360,8 @@ fn fsck_drop_keeps_authority() {
     for (line, role, user) in [
         ("fsck", Role::Admin, "ada"),
         ("fsck-drop 1", Role::Admin, "ada"),
-        ("fsck-drop 2", Role::Operator, "eve"),
         ("fsck-drop 3", Role::Operator, "eve"),
+        ("fsck-drop 5", Role::Operator, "eve"),
     ] {
         shell::execute_as(
             line,
@@ -2382,7 +2383,7 @@ fn fsck_drop_keeps_authority() {
         out.contains("slot 1 holds .users, a machine record"),
         "{out}"
     );
-    assert!(out.contains("slot 2 holds .owners"), "{out}");
+    assert!(out.contains("slot 3 holds .owners"), "{out}");
     assert!(out.contains("plan belongs to bob"), "{out}");
     for name in [".users", ".owners", "plan"] {
         assert!(fs.stat(&dev, name).is_ok(), "{name}");
@@ -3048,4 +3049,55 @@ fn a_read_error_never_hands_one_operators_object_to_another() {
             }
         }
     }
+}
+
+/// ADR-312: one bad copy of the account record is restored at mount; with both bad the console
+/// stays locked, opens to no password and takes no new account.
+#[test]
+fn a_damaged_account_record_never_opens_the_console() {
+    let host = AccountHost {
+        clock_secs: std::cell::Cell::new(10),
+    };
+    let mut dev = device();
+    Filesystem::format(&mut dev).unwrap();
+    let mut fs = Filesystem::mount(&mut dev).unwrap();
+    let mut s1 = Session::new();
+    feed_as(&host, &mut s1, "passwd ada\rpw\rpw\r", &mut fs, &mut dev);
+
+    let script = "passwd eve\rx\rx\rls\rlogin ada\rpw\rwhoami\r";
+    for both in [false, true] {
+        for name in [".users", "/users"] {
+            if name == ".users" || both {
+                rot_record(&mut dev, name);
+            }
+        }
+        let mut fs = Filesystem::mount(&mut dev).unwrap();
+        let mut session = Session::new();
+        let log = feed_as(&host, &mut session, script, &mut fs, &mut dev);
+        assert_eq!(session.locked(), both, "{log}");
+        assert_eq!(log.contains("welcome, ada"), !both, "{log}");
+        assert!(!log.contains("passwd: eve set"), "{log}");
+    }
+}
+
+/// Flip a byte of the named record's data, with no commit record left to replay over it.
+fn rot_record(dev: &mut MemBlockDevice, name: &str) {
+    use kernel_core::storage::BLOCK_SIZE;
+    dev.write_block(0, &[0u8; BLOCK_SIZE]).unwrap();
+    let mut dir = [0u8; BLOCK_SIZE];
+    dev.read_block(kernel_core::fs::DIR_BLOCK, &mut dir)
+        .unwrap();
+    let slot = dir
+        .chunks(DIR_SLOT_BYTES)
+        .position(|s| s.starts_with(name.as_bytes()) && s[name.len()] == 0)
+        .unwrap();
+    let start = u64::from_le_bytes(
+        dir[slot * DIR_SLOT_BYTES + E_START..][..8]
+            .try_into()
+            .unwrap(),
+    ) as usize;
+    let mut data = [0u8; BLOCK_SIZE];
+    dev.read_block(start, &mut data).unwrap();
+    data[0] ^= 0x40;
+    dev.write_block(start, &data).unwrap();
 }

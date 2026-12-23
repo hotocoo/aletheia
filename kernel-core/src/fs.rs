@@ -35,6 +35,12 @@
 //! same transaction, the storage-layer twin of erase-on-free (ADR-033). A block returned to the free
 //! map carries no bytes of the object that used to live there.
 //!
+//! ## Two copies of what must not be lost (REQ-FS-008, ADR-312)
+//!
+//! `.users` and `.owners` each have a second copy under a name no caller can give, written in the
+//! same transaction, and the header has one at the end of the bitmap block. [`Filesystem::mount`]
+//! restores from the good one. A record with no good copy is refused as damaged, never absent.
+//!
 //! ## Not claimed (explicit scope, ADR-035)
 //!
 //! One flat namespace (no directories), one bitmap block (so at most [`MAX_DATA_BLOCKS`] data blocks),
@@ -95,10 +101,46 @@ pub const MAX_FILES: usize = BLOCK_SIZE / SLOT - 1;
 pub const MAX_FILE_BLOCKS: usize = MAX_ENTRIES - 2;
 /// Largest object this namespace accepts (refused above, never truncated).
 pub const MAX_FILE_BYTES: usize = MAX_FILE_BLOCKS * BLOCK_SIZE;
+/// The machine's records and the name of each one's second copy (ADR-312). `/` is refused in every
+/// name a caller gives, on this kernel and every older one, so no command and no program can
+/// create, write, read or remove a copy.
+const RECORDS: [(&str, &str); 2] = [
+    (crate::login::RECORD, "/users"),
+    (crate::login::OWNERS, "/owners"),
+];
+/// Bytes at the end of the bitmap block that are not map bits: the header's second copy and which
+/// records were ever written, kept in another block than the directory (ADR-312).
+const TAIL: usize = 64;
+const T_MAGIC: usize = BLOCK_SIZE - TAIL;
+const T_VERSION: usize = T_MAGIC + 8;
+const T_RECORDS: usize = T_MAGIC + 16;
+
+/// Whether `name` is the second copy of a machine record.
+pub fn is_copy(name: &str) -> bool {
+    RECORDS.iter().any(|&(_, c)| c == name)
+}
+
+fn record_index(name: &str) -> Option<usize> {
+    RECORDS.iter().position(|&(n, _)| n == name)
+}
+
+/// Whether the bitmap block's tail may be written. No kernel ever put a map bit there on a device
+/// of at most [`MAX_DATA_BLOCKS`]; on a larger one it must be unused or already this format's.
+fn tail_is_ours<D: BlockDevice>(dev: &D, bitmap: &[u8; BLOCK_SIZE]) -> bool {
+    dev.num_blocks() <= FILE_DATA_START + MAX_DATA_BLOCKS
+        || le64(bitmap, T_MAGIC) == FS_MAGIC
+        || bitmap[T_MAGIC..].iter().all(|&b| b == 0)
+}
+
+fn put_tail(bitmap: &mut [u8; BLOCK_SIZE]) {
+    put64(bitmap, T_MAGIC, FS_MAGIC);
+    put64(bitmap, T_VERSION, FS_VERSION);
+}
+
 /// Blocks `repair` erases in one transaction: the journal's bound minus the block map (ADR-308).
 pub const ERASE_PER_COMMIT: usize = MAX_ENTRIES - 1;
 /// Data blocks one bitmap block can track.
-pub const MAX_DATA_BLOCKS: usize = BLOCK_SIZE * 8;
+pub const MAX_DATA_BLOCKS: usize = (BLOCK_SIZE - TAIL) * 8;
 
 /// Why a namespace operation failed. Every failure is a refusal with a reason — never a partial write.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -358,28 +400,267 @@ impl Filesystem {
         let mut dir = [0u8; BLOCK_SIZE];
         put64(&mut dir, 0, FS_MAGIC);
         put64(&mut dir, 8, FS_VERSION);
-        let bitmap = [0u8; BLOCK_SIZE];
+        let mut bitmap = [0u8; BLOCK_SIZE];
+        put_tail(&mut bitmap);
         let mut journal = Journal::new();
         journal.commit(dev, &[(DIR_BLOCK, dir), (BITMAP_BLOCK, bitmap)])?;
         Ok(())
     }
 
     /// Recover the device (replaying a committed transaction if one is pending), then verify the
-    /// directory header. Refuses an unformatted or unknown-version device instead of interpreting it.
+    /// directory header. A header or a machine record with one good copy is restored from it
+    /// (ADR-312). Refuses a device that carries no namespace (`NotFormatted`, which a caller may
+    /// format) and, apart from it, one whose header is lost or unknown (`Corrupt`, which no caller
+    /// may format).
     pub fn mount<D: BlockDevice>(dev: &mut D) -> Result<Self, FsError> {
         if Self::data_capacity(dev) == 0 {
             return Err(FsError::DeviceTooSmall);
         }
         let mut journal = Journal::new();
         journal.recover(dev)?;
-        let dir = journal.read(dev, DIR_BLOCK)?;
-        if le64(&dir, 0) != FS_MAGIC || le64(&dir, 8) != FS_VERSION {
-            return Err(FsError::NotFormatted);
-        }
-        Ok(Filesystem {
+        let mut fs = Filesystem {
             journal,
             staging: Vec::new(),
+        };
+        fs.heal_header(dev)?;
+        for i in 0..RECORDS.len() {
+            match fs.heal_record(dev, i) {
+                // A commit that failed part-way leaves home blocks for the next mount to replay.
+                Err(FsError::Storage(e)) if e != StorageError::Unauthorized => return Err(e.into()),
+                // No room or no authority to write: the record stays as it is, and reads judge it.
+                _ => {}
+            }
+        }
+        Ok(fs)
+    }
+
+    fn heal_header<D: BlockDevice>(&mut self, dev: &mut D) -> Result<(), FsError> {
+        let mut dir = self.dir(dev)?;
+        let mut bitmap = self.bitmap(dev)?;
+        let first = le64(&dir, 0) == FS_MAGIC && le64(&dir, 8) == FS_VERSION;
+        let second = le64(&bitmap, T_MAGIC) == FS_MAGIC && le64(&bitmap, T_VERSION) == FS_VERSION;
+        if first {
+            if !second && tail_is_ours(dev, &bitmap) {
+                put_tail(&mut bitmap);
+                // An older image gains its copy; a device that may not be written stays as it is.
+                match self.journal.commit(dev, &[(BITMAP_BLOCK, bitmap)]) {
+                    Err(e) if e != StorageError::Unauthorized => return Err(e.into()),
+                    _ => {}
+                }
+            }
+        } else if second {
+            put64(&mut dir, 0, FS_MAGIC);
+            put64(&mut dir, 8, FS_VERSION);
+            self.journal.commit(dev, &[(DIR_BLOCK, dir)])?;
+        } else if le64(&dir, 0) == FS_MAGIC
+            || le64(&bitmap, T_MAGIC) == FS_MAGIC
+            || Self::holds_an_entry(dev, &dir)
+        {
+            return Err(FsError::Corrupt);
+        } else {
+            return Err(FsError::NotFormatted);
+        }
+        Ok(())
+    }
+
+    /// Whether any slot looks like a live entry this format wrote: what tells a namespace with a
+    /// lost header from a blank or foreign device.
+    fn holds_an_entry<D: BlockDevice>(dev: &D, dir: &[u8; BLOCK_SIZE]) -> bool {
+        (1..=MAX_FILES).any(|slot| {
+            let flags = le64(dir, slot * SLOT + E_FLAGS);
+            let name = Self::field(dir, slot);
+            (flags == F_USED || flags & (F_USED | F_SUM) == F_USED | F_SUM)
+                && Self::well_named(&name)
+                && Self::slot_extent(dir, slot).is_some_and(|(s, l)| extent_ok(dev, s, l))
         })
+    }
+
+    /// A name field as a writer leaves it: a valid name or a record copy's, NUL-padded.
+    fn well_named(name: &ObjectName) -> bool {
+        let end = name.0.iter().position(|&b| b == 0).unwrap_or(MAX_NAME);
+        core::str::from_utf8(&name.0[..end]).is_ok_and(|n| valid_name(n) || is_copy(n))
+            && name.0[end..].iter().all(|&b| b == 0)
+    }
+
+    /// The checksum of `slot`'s bytes started over `seed`'s name field, `None` when its extent is
+    /// off the data area or cannot be read. Allocates nothing.
+    fn sum_under<D: BlockDevice>(
+        &self,
+        dev: &D,
+        dir: &[u8; BLOCK_SIZE],
+        slot: usize,
+        seed: usize,
+    ) -> Option<u64> {
+        let (start, len) = Self::slot_extent(dir, slot)?;
+        if !extent_ok(dev, start, len) {
+            return None;
+        }
+        self.walk(dev, start, len, sum_start(dir, seed), |_, _| {})
+            .ok()
+    }
+
+    /// Whether a live slot's bytes are what its entry says (or it records no checksum).
+    fn intact<D: BlockDevice>(&self, dev: &D, dir: &[u8; BLOCK_SIZE], slot: usize) -> bool {
+        self.sum_under(dev, dir, slot, slot)
+            .is_some_and(|s| sum_matches(dir, slot, s) != Some(false))
+    }
+
+    /// Make record `i` and its copy agree, from whichever is good (ADR-312). The record wins when
+    /// it is intact. Otherwise the copy is taken only if nothing left of the record says it is
+    /// another generation; failing that nothing is written, and reads refuse the record.
+    fn heal_record<D: BlockDevice>(&mut self, dev: &mut D, i: usize) -> Result<(), FsError> {
+        let (name, copy) = RECORDS[i];
+        let dir = self.dir(dev)?;
+        let (p, c) = (Self::find_slot(&dir, name), Self::find_slot(&dir, copy));
+        let c = c.filter(|&c| self.intact(dev, &dir, c));
+        let len = |s: usize| Self::slot_extent(&dir, s).map(|(_, l)| l);
+        let from = match p {
+            Some(p) if self.intact(dev, &dir, p) => {
+                let witnessed = le64(&self.bitmap(dev)?, T_RECORDS) & (1 << i) != 0;
+                let same = c.is_some_and(|c| {
+                    len(c) == len(p)
+                        && self.sum_under(dev, &dir, c, p) == self.sum_under(dev, &dir, p, p)
+                });
+                if same && witnessed {
+                    return Ok(());
+                }
+                p
+            }
+            _ => {
+                let Some(c) = c else {
+                    return Ok(());
+                };
+                if let Some(p) = p {
+                    // The record's entry is still there: the copy must be what its checksum
+                    // covers, or byte for byte what its blocks hold. An older copy is neither.
+                    let under = self.sum_under(dev, &dir, c, p);
+                    let agrees = under.is_some_and(|s| sum_matches(&dir, p, s) == Some(true))
+                        || (len(p) == len(c) && under == self.sum_under(dev, &dir, p, p));
+                    if !agrees {
+                        return Ok(());
+                    }
+                }
+                c
+            }
+        };
+        let (start, len) = Self::slot_extent(&dir, from).ok_or(FsError::Corrupt)?;
+        let mut data = vec![0u8; len];
+        self.walk(dev, start, len, 0, |off, b| {
+            data[off..off + b.len()].copy_from_slice(b)
+        })?;
+        self.put_record(dev, i, Some(&data))
+    }
+
+    /// Write record `i` and its copy (`None`: remove both), in ONE transaction. An old extent is
+    /// erased and freed only when its bytes match its entry: a damaged entry's word frees nothing,
+    /// and `repair` takes what is left.
+    fn put_record<D: BlockDevice>(
+        &mut self,
+        dev: &mut D,
+        i: usize,
+        data: Option<&[u8]>,
+    ) -> Result<(), FsError> {
+        let names = [RECORDS[i].0, RECORDS[i].1];
+        let body = data.unwrap_or_default();
+        let nblocks = body.len().div_ceil(BLOCK_SIZE);
+        if 2 * nblocks + 2 > MAX_ENTRIES {
+            return Err(FsError::TooLarge);
+        }
+        let mut dir = self.dir(dev)?;
+        let mut bitmap = self.bitmap(dev)?;
+        // The slot each name has now, live or left by damage.
+        let old = names.map(|n| {
+            Self::find_slot(&dir, n)
+                .or_else(|| (1..=MAX_FILES).find(|&s| Self::field(&dir, s) == ObjectName::from(n)))
+        });
+        let mut released = [None; 2];
+        for (k, slot) in old.iter().enumerate() {
+            let Some(slot) = *slot else { continue };
+            if Self::slot_used(&dir, slot) && self.intact(dev, &dir, slot) {
+                released[k] = Self::slot_extent(&dir, slot);
+            }
+        }
+        self.staging.clear();
+        for (k, extent) in released.iter().enumerate() {
+            let (Some((start, len)), Some(slot)) = (*extent, old[k]) else {
+                continue;
+            };
+            for block in start..start + len.div_ceil(BLOCK_SIZE) {
+                let b = block - FILE_DATA_START;
+                if !Self::claimed_elsewhere(&dir, slot, b) {
+                    self.staging.push((block, [0u8; BLOCK_SIZE]));
+                    Self::set_bit(&mut bitmap, b, false);
+                }
+            }
+        }
+        for slot in old.into_iter().flatten() {
+            dir[slot * SLOT..(slot + 1) * SLOT].fill(0);
+        }
+        if data.is_some() {
+            Self::mark_claimed(dev, &dir, 0, &mut bitmap);
+            for (k, name) in names.iter().enumerate() {
+                // The other name's old slot is left for it.
+                let slot = old[k]
+                    .or_else(|| {
+                        (1..=MAX_FILES)
+                            .find(|&s| !Self::slot_used(&dir, s) && old[1 - k] != Some(s))
+                    })
+                    .ok_or(FsError::NoSpace)?;
+                let cap = Self::data_capacity(dev);
+                let first = Self::find_extent(&bitmap, cap, nblocks).ok_or(FsError::NoSpace)?;
+                for n in 0..nblocks {
+                    let block = FILE_DATA_START + first + n;
+                    let mut blk = [0u8; BLOCK_SIZE];
+                    let off = n * BLOCK_SIZE;
+                    let end = core::cmp::min(off + BLOCK_SIZE, body.len());
+                    blk[..end - off].copy_from_slice(&body[off..end]);
+                    // A released block reused here is written once, with the new bytes.
+                    self.staging.retain(|&(b, _)| b != block);
+                    self.staging.push((block, blk));
+                    Self::set_bit(&mut bitmap, first + n, true);
+                }
+                put_entry(&mut dir, slot, name, FILE_DATA_START + first, body);
+            }
+        }
+        if tail_is_ours(dev, &bitmap) {
+            put_tail(&mut bitmap);
+            let was = le64(&bitmap, T_RECORDS);
+            let now = if data.is_some() {
+                was | (1 << i)
+            } else {
+                was & !(1 << i)
+            };
+            put64(&mut bitmap, T_RECORDS, now);
+        }
+        self.staging.push((BITMAP_BLOCK, bitmap));
+        self.staging.push((DIR_BLOCK, dir));
+        if self.staging.len() > MAX_ENTRIES {
+            return Err(FsError::TooLarge);
+        }
+        self.journal.commit(dev, &self.staging)?;
+        Ok(())
+    }
+
+    /// What a lookup of a name with no live entry answers. A machine record that was written and
+    /// is now gone, with its copy unusable, is damaged and not absent: absent would mean the
+    /// machine has no accounts (ADR-312).
+    fn missing<D: BlockDevice>(&self, dev: &D, dir: &[u8; BLOCK_SIZE], name: &str) -> FsError {
+        let Some(i) = record_index(name) else {
+            return FsError::NotFound;
+        };
+        let (name, copy) = RECORDS[i];
+        let left = (1..=MAX_FILES).any(|s| {
+            let f = Self::field(dir, s);
+            f == ObjectName::from(name) || f == ObjectName::from(copy)
+        });
+        let witnessed = self.bitmap(dev).map_or(true, |b| {
+            le64(&b, T_MAGIC) == FS_MAGIC && le64(&b, T_RECORDS) & (1 << i) != 0
+        });
+        if left || witnessed {
+            FsError::Damaged(name.into())
+        } else {
+            FsError::NotFound
+        }
     }
 
     fn dir<D: BlockDevice>(&self, dev: &D) -> Result<[u8; BLOCK_SIZE], FsError> {
@@ -424,6 +705,9 @@ impl Filesystem {
             let Ok(name) = core::str::from_utf8(&raw[..end]) else {
                 continue;
             };
+            if is_copy(name) {
+                continue;
+            }
             f(
                 name,
                 le64(&dir, off + E_START) as usize,
@@ -438,7 +722,7 @@ impl Filesystem {
         let dir = self.dir(dev)?;
         let mut out = Vec::new();
         for slot in 1..=MAX_FILES {
-            if let Some(e) = Self::decode(&dir, slot) {
+            if let Some(e) = Self::decode(&dir, slot).filter(|e| !is_copy(&e.name)) {
                 out.push(e);
             }
         }
@@ -593,6 +877,9 @@ impl Filesystem {
         if Self::find_slot(&dir, name).is_some() {
             return Err(FsError::Exists);
         }
+        if let Some(i) = record_index(name) {
+            return self.put_record(dev, i, Some(data));
+        }
         let slot = Self::free_slot(&dir).ok_or(FsError::NoSpace)?;
         let mut bitmap = self.bitmap(dev)?;
         let cap = Self::data_capacity(dev);
@@ -641,6 +928,9 @@ impl Filesystem {
     ) -> Result<(), FsError> {
         if !valid_name(name) {
             return Err(FsError::BadName);
+        }
+        if let Some(i) = record_index(name) {
+            return self.put_record(dev, i, Some(data));
         }
         let mut dir = self.dir(dev)?;
         let slot = match Self::find_slot(&dir, name) {
@@ -707,7 +997,7 @@ impl Filesystem {
             return Err(FsError::BadName);
         }
         let dir = self.dir(dev)?;
-        let slot = Self::find_slot(&dir, name).ok_or(FsError::NotFound)?;
+        let slot = Self::find_slot(&dir, name).ok_or_else(|| self.missing(dev, &dir, name))?;
         let (start, len) = Self::slot_extent(&dir, slot).ok_or(FsError::Corrupt)?;
         if !extent_ok(dev, start, len) {
             return Err(FsError::Corrupt);
@@ -749,7 +1039,7 @@ impl Filesystem {
             return Err(FsError::BadName);
         }
         let dir = self.dir(dev)?;
-        let slot = Self::find_slot(&dir, name).ok_or(FsError::NotFound)?;
+        let slot = Self::find_slot(&dir, name).ok_or_else(|| self.missing(dev, &dir, name))?;
         let (start, len) = Self::slot_extent(&dir, slot).ok_or(FsError::Corrupt)?;
         if !extent_ok(dev, start, len) {
             return Err(FsError::Corrupt);
@@ -936,12 +1226,12 @@ impl Filesystem {
                 }
                 continue;
             };
-            objects += 1;
             let name = field(slot);
             let end = name.0.iter().position(|&b| b == 0).unwrap_or(MAX_NAME);
-            let named = core::str::from_utf8(&name.0[..end]).is_ok_and(valid_name)
-                && name.0[end..].iter().all(|&b| b == 0);
-            if !named {
+            if !core::str::from_utf8(&name.0[..end]).is_ok_and(is_copy) {
+                objects += 1;
+            }
+            if !Self::well_named(&name) {
                 found(Problem::Name { slot });
                 damaged |= 1 << slot;
             }
@@ -1049,6 +1339,9 @@ impl Filesystem {
         }
         let mut dir = self.dir(dev)?;
         let slot = Self::find_slot(&dir, name).ok_or(FsError::NotFound)?;
+        if let Some(i) = record_index(name) {
+            return self.put_record(dev, i, None);
+        }
         let (e_start, e_len) = Self::slot_extent(&dir, slot).ok_or(FsError::Corrupt)?;
         let nblocks = e_len.div_ceil(BLOCK_SIZE);
         if !extent_ok(dev, e_start, e_len) {

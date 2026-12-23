@@ -364,13 +364,20 @@ fn getc() -> Option<u8> {
 fn mount_or_format<D: BlockDevice>(dev: &mut D) -> Option<Filesystem> {
     let mut fs = match Filesystem::mount(dev) {
         Ok(fs) => fs,
-        // A disk that did not answer is not a blank one: never format it (ADR-319).
-        Err(fs::FsError::Storage(_)) => return None,
-        Err(_) => {
+        Err(kernel_core::fs::FsError::NotFormatted) => {
             kprintln!("[console] no namespace on this device — formatting a fresh one");
             Filesystem::format(dev).ok()?;
             kernel_core::persist::note_formatted();
             Filesystem::mount(dev).ok()?
+        }
+        // Damaged, or the device would not read: formatting would open a machine that has
+        // accounts to anyone (ADR-312).
+        Err(e) => {
+            kprintln!(
+                "[console] the namespace cannot be mounted ({:?}); not formatting it",
+                e
+            );
+            return None;
         }
     };
     // A namespace this boot created starts with `hello` (ADR-201); an older one is left alone.

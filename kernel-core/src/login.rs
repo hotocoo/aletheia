@@ -76,7 +76,7 @@ pub const OWNERS: &str = ".owners";
 /// Whether `name` is one of the machine's private records, which no console command reads,
 /// lists or changes except through the commands that own them.
 pub fn is_private(name: &str) -> bool {
-    name == RECORD || name == OWNERS
+    name == RECORD || name == OWNERS || crate::fs::is_copy(name)
 }
 
 /// The account that owns `name` in an ownership record, if any.

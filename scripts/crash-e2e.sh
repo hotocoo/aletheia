@@ -223,6 +223,79 @@ for rnd in range(rounds + 1):
 print(f"    {kills} crashes, {version} versions issued, {checked} object checks ({present} found present), every object whole and legal after every crash ({time.time() - t0:.0f} s)")
 if present == 0:
     fail("no object was ever found present - the check proved nothing")
+
+# The machine's records and the header keep a second copy (ADR-312), on the disk the rounds left.
+BLOCK, SLOT, DIR = 4096, 64, 65
+PASSWORD = b"Sesame-42"
+images = [a.split("file=", 1)[1].split(",")[0] for a in argv if "file=" in a and ",id=blk" in a]
+def persistent():
+    # Which image the machine took as its persistent one differs by bus: the one holding the record.
+    for path in images:
+        with open(path, "rb") as f:
+            f.seek(DIR * BLOCK)
+            if b".users\0" in f.read(BLOCK):
+                return path
+    fail("records: no image holds the account record")
+def rot(names, header=False):
+    with open(disk, "r+b") as f:
+        f.write(bytes(BLOCK))  # no commit record left to replay over the damage
+        f.seek(DIR * BLOCK); d = bytearray(f.read(BLOCK))
+        for name in names:
+            at = next(i for i in range(SLOT, BLOCK, SLOT) if d[i:i + 40].rstrip(b"\0") == name)
+            data = int.from_bytes(d[at + 40:at + 48], "little") * BLOCK
+            f.seek(data); byte = f.read(1)[0]; f.seek(data); f.write(bytes([byte ^ 0x40]))
+        if header:
+            f.seek(DIR * BLOCK); f.write(bytes([d[0] ^ 0xff]))
+def say(p, buf, line, want, limit=90):
+    mark = len(buf)
+    p.stdin.write(line + b"\r"); p.stdin.flush()
+    end = time.time() + limit
+    while buf.find(want, mark) < 0:
+        if p.poll() is not None or time.time() > end:
+            fail(f"records: no {want!r} after {line!r}", buf)
+        pump(p, buf, 0.05)
+def session(steps):
+    p, buf = boot()
+    if not wait_prompt(p, buf, 0, 400):
+        fail("records: the machine never reached its prompt", buf)
+    time.sleep(1)
+    while pump(p, buf, 0.2): pass
+    for line, want in steps:
+        say(p, buf, line, want)
+    p.send_signal(signal.SIGKILL); p.wait()
+    return bytes(buf)
+session([(b"passwd ada", b"password"), (PASSWORD, b"confirm"), (PASSWORD, b"passwd: ada set")])
+disk = persistent()
+rot([b".users"], header=True)
+log = session([(b"login ada", b"password"), (PASSWORD, b"welcome, ada (admin)"),
+               # The damaged record's old block frees nothing until the repair takes and erases it.
+               (b"fsck", b"marked used, owned by no object"), (b"fsck-repair", b"fsck: repaired"),
+               (b"fsck", b"fsck: clean")])
+if b"this console is locked" not in log:
+    fail("records: the restored machine did not start locked", log)
+rot([b".users", b"/users"])
+log = session([(b"login ada", b"password"), (PASSWORD, b"do not match"),
+               (b"ls", b"this console is locked")])
+if b"welcome" in log:
+    fail("records: a machine with both copies damaged was opened", log)
+# Both header copies lost: the machine must not take its disk for a blank one and format it.
+rot([], header=True)
+with open(disk, "r+b") as f:
+    at = (DIR + 1) * BLOCK + BLOCK - 64
+    f.seek(at); byte = f.read(1)[0]; f.seek(at); f.write(bytes([byte ^ 0xff]))
+p, buf = boot()
+end = time.time() + 400
+while b"Fs(Corrupt)" not in buf:
+    if time.time() > end or (not pump(p, buf, 0.05) and p.poll() is not None):
+        fail("records: no refusal to mount a disk with both header copies lost", buf)
+p.send_signal(signal.SIGKILL); p.wait()
+with open(disk, "rb") as f:
+    f.seek(DIR * BLOCK); d = f.read(BLOCK)
+if b"formatting a fresh one" in buf or b".users\0" not in d:
+    fail("records: a damaged disk was formatted", buf)
+print("    records: a damaged account record and header were restored from their copies; "
+      "with both copies damaged the console stayed locked; "
+      "with the header lost nothing was formatted")
 PY
   local rc=$?; [ "$rc" -eq 0 ] || return "$rc"
   wedge "$label" "$@"
@@ -236,7 +309,7 @@ mmio_leg() {
   dd if=/dev/zero of="$s" bs=1048576 count=1 2>/dev/null
   dd if=/dev/zero of="$d" bs=1048576 count=1 2>/dev/null
   rounds "$label" "$@" -kernel "$ROOT/$dir/target/$triple/debug/$bin" \
-    -global virtio-mmio.force-legacy=false \
+    -global virtio-mmio.force-legacy=false -device virtio-rng-device \
     -drive "if=none,format=raw,file=$s,id=blk0" -device virtio-blk-device,drive=blk0 \
     -drive "if=none,format=raw,file=$d,id=blk1" -device virtio-blk-device,drive=blk1
 }
@@ -268,6 +341,7 @@ x86_leg() {
     -drive "if=none,id=boot,format=raw,file=$img" -device ide-hd,drive=boot,bus=ide.0,bootindex=0 \
     -drive "if=none,format=raw,file=$w/s.img,id=blk0" -device virtio-blk-pci,drive=blk0 \
     -drive "if=none,format=raw,file=$w/p.img,id=blk1" -device virtio-blk-pci,drive=blk1 \
+    -device virtio-rng-pci,disable-legacy=on \
     -device isa-debug-exit,iobase=0xf4,iosize=0x04 -no-reboot
   local rc=$?; rm -rf "$w"; return $rc
 }
