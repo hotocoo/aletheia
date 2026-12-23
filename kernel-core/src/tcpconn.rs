@@ -30,6 +30,12 @@
 //! in a table of [`HELD_RANGES`] ranges; it is delivered when the gap before it fills. A byte once
 //! accepted or held is never written again: a later, different copy of the same sequence numbers
 //! is how data is injected into a stream, so the first copy wins.
+//!
+//! ## Loss and congestion on the sending side (REQ-NET-015, ADR-317)
+//!
+//! RFC 5681 in integers: the third duplicate acknowledgement resends the oldest segment without
+//! waiting for the timer, and a congestion window (slow start, then congestion avoidance) bounds
+//! what is in flight after a loss. No partial-acknowledgement recovery (RFC 6582).
 
 use crate::tcp::{
     build_segment, seq_leq, seq_lt, Segment, TcpView, ACK, FIN, PSH, RST, SYN, TCP_HDR_MIN,
@@ -38,12 +44,20 @@ use crate::udpv4::IPV4_HDR_MIN;
 
 /// Bytes staged for transmission but not yet acknowledged. A connection refuses to stage more
 /// rather than growing, because growing is how a peer that stops acknowledging exhausts a heap.
-pub const SEND_CAP: usize = 1024;
+/// Four full segments: a lost one can be followed by three, whose duplicate acknowledgements are
+/// what [`DUP_ACK_THRESHOLD`] counts.
+pub const SEND_CAP: usize = 4 * MSS;
 /// Bytes received and not yet read by the application above.
 pub const RECV_CAP: usize = 2048;
 /// The largest payload this stack puts in one segment. Conservative on purpose: 536 is the IPv4
 /// default MSS every host must accept without knowing the path.
 pub const MSS: usize = 536;
+/// Duplicate acknowledgements that mean a segment was lost rather than late (RFC 5681 3.2).
+const DUP_ACK_THRESHOLD: u8 = 3;
+/// The congestion window a connection starts with, for this MSS (RFC 5681 section 3.1).
+const INITIAL_CWND: usize = 4 * MSS;
+/// The slow-start threshold never falls below this (RFC 5681 equation 4).
+const SSTHRESH_FLOOR: usize = 2 * MSS;
 /// The smallest buffer `poll_transmit` can ever need.
 pub const TX_BUF_MIN: usize = IPV4_HDR_MIN + TCP_HDR_MIN + MSS;
 /// The first octet from which an IPv4 address is no single host's: 224.0.0.0 and above are
@@ -164,6 +178,13 @@ pub struct Connection {
     snd_wnd: u32,
     /// Next sequence number expected from the peer.
     rcv_nxt: u32,
+    /// Congestion window and slow-start threshold, in bytes (RFC 5681).
+    cwnd: usize,
+    ssthresh: usize,
+    /// Duplicate acknowledgements in a row; at the threshold and above, recovering.
+    dup_acks: u8,
+    /// The oldest segment is to be resent now, without waiting for the timer.
+    resend_due: bool,
 
     /// Staged bytes. `send[..send_len]` starts at `snd_una`; `in_flight` of them have been sent.
     send: [u8; SEND_CAP],
@@ -215,6 +236,8 @@ pub struct Connection {
     pub bytes_out: u64,
     /// Segments that arrived ahead of a gap and were kept.
     pub segments_held: u64,
+    /// Retransmissions sent on duplicate acknowledgements (also counted in `retransmits`).
+    pub fast_retransmits: u64,
 }
 
 impl Connection {
@@ -231,6 +254,10 @@ impl Connection {
             snd_nxt: 0,
             snd_wnd: 0,
             rcv_nxt: 0,
+            cwnd: INITIAL_CWND,
+            ssthresh: usize::MAX,
+            dup_acks: 0,
+            resend_due: false,
             send: [0; SEND_CAP],
             send_len: 0,
             in_flight: 0,
@@ -258,6 +285,7 @@ impl Connection {
             bytes_in: 0,
             bytes_out: 0,
             segments_held: 0,
+            fast_retransmits: 0,
         }
     }
 
@@ -439,6 +467,10 @@ impl Connection {
         self.last_tx = now;
         self.held_len = 0;
         self.dup_acks_owed = 0;
+        self.cwnd = INITIAL_CWND;
+        self.ssthresh = usize::MAX;
+        self.dup_acks = 0;
+        self.resend_due = false;
         Ok(())
     }
 
@@ -612,7 +644,22 @@ impl Connection {
 
     /// Every state after the handshake: acknowledgement first, then data, then the peer's FIN.
     fn on_open_segment(&mut self, seg: &TcpView<'_>, now: u64) -> TcpEvent {
-        self.snd_wnd = seg.window as u32;
+        // RFC 5681's duplicate: nothing but the same acknowledgement and window again, while data
+        // is unacknowledged.
+        let duplicate = seg.has(ACK)
+            && !seg.has(SYN)
+            && !seg.has(FIN)
+            && seg.payload.is_empty()
+            && self.in_flight > 0
+            && seg.ack == self.snd_una
+            && u32::from(seg.window) == self.snd_wnd;
+        // A segment overtaken on the way carries an old window.
+        if !(seg.has(ACK) && seq_lt(seg.ack, self.snd_una)) {
+            self.snd_wnd = seg.window as u32;
+        }
+        if duplicate {
+            self.on_duplicate_ack();
+        }
         if seg.has(ACK) {
             if let Err(r) = self.apply_ack(seg.ack, now) {
                 self.refusals += 1;
@@ -785,6 +832,7 @@ impl Connection {
         self.snd_una = ack;
         self.retries = 0;
         self.last_tx = now;
+        self.open_cwnd(advanced);
         // Our FIN occupies one byte of the sequence space, and it is the LAST one, so an
         // acknowledgement that covers it is what moves the closing states forward.
         if self
@@ -803,6 +851,40 @@ impl Connection {
         self.send_len -= drop;
         self.in_flight = self.in_flight.saturating_sub(drop);
         Ok(())
+    }
+
+    /// Half of what was in flight, the threshold a loss sets (RFC 5681 equation 4).
+    fn half_flight(&self) -> usize {
+        (self.in_flight / 2).max(SSTHRESH_FLOOR)
+    }
+
+    /// Fast retransmit on the third duplicate; each one after it says a segment has left the
+    /// path, so the window grows by one to let another in (RFC 5681 section 3.2).
+    fn on_duplicate_ack(&mut self) {
+        self.dup_acks = self.dup_acks.saturating_add(1);
+        if self.dup_acks == DUP_ACK_THRESHOLD {
+            self.ssthresh = self.half_flight();
+            self.cwnd = self.ssthresh + usize::from(DUP_ACK_THRESHOLD) * MSS;
+            self.resend_due = true;
+        } else if self.dup_acks > DUP_ACK_THRESHOLD {
+            self.cwnd = (self.cwnd + MSS).min(SEND_CAP);
+        }
+    }
+
+    /// New data was acknowledged: leave recovery, or grow the window, by what was acknowledged
+    /// in slow start and by about one segment per round trip after it.
+    fn open_cwnd(&mut self, acked: usize) {
+        if self.dup_acks >= DUP_ACK_THRESHOLD {
+            self.cwnd = self.ssthresh;
+        } else if self.cwnd < self.ssthresh {
+            self.cwnd += acked.min(MSS);
+        } else {
+            self.cwnd += (MSS * MSS / self.cwnd).max(1);
+        }
+        // Nothing beyond the send buffer can be in flight.
+        self.cwnd = self.cwnd.min(SEND_CAP);
+        self.dup_acks = 0;
+        self.resend_due = false;
     }
 
     /// The sequence number our FIN will occupy: one past the last staged byte.
@@ -882,7 +964,7 @@ impl Connection {
             self.refusals += 1;
             return None;
         }
-        let window = self.snd_wnd.min(SEND_CAP as u32) as usize;
+        let window = (self.snd_wnd as usize).min(SEND_CAP).min(self.cwnd);
         let unsent = self.send_len - self.in_flight;
 
         // A duplicate acknowledgement carries no data, or the peer does not count it.
@@ -892,8 +974,8 @@ impl Connection {
             return self.emit_ack(buf);
         }
 
-        // 1. New data, bounded by the peer's window and one MSS.
-        if unsent > 0 && self.in_flight < window {
+        // 1. New data, bounded by the peer's window, the congestion window and one MSS.
+        if !self.resend_due && unsent > 0 && self.in_flight < window {
             let room = (window - self.in_flight).min(MSS).min(unsent);
             if room > 0 {
                 let start = self.in_flight;
@@ -922,13 +1004,28 @@ impl Connection {
             }
         }
 
-        // 2. A retransmission of the oldest unacknowledged bytes.
-        if self.in_flight > 0 && expired {
+        // 2. A retransmission of the oldest unacknowledged bytes: the timer expired, or the
+        //    peer's duplicate acknowledgements say they are lost.
+        if self.in_flight > 0 && (expired || self.resend_due) {
             let room = self.in_flight.min(MSS);
             let mut payload = [0u8; MSS];
             payload[..room].copy_from_slice(&self.send[..room]);
-            self.back_off();
-            self.retries += 1;
+            if expired {
+                // The threshold is set by the first timeout of this data only; the window
+                // closes to one segment on each (RFC 5681 section 3.1).
+                if self.retries <= 1 {
+                    self.ssthresh = self.half_flight();
+                }
+                self.cwnd = MSS;
+                self.dup_acks = 0;
+                self.back_off();
+                self.retries += 1;
+            } else {
+                // Not a timeout: nothing backs off, and the echo is ambiguous (Karn).
+                self.timing = None;
+                self.fast_retransmits += 1;
+            }
+            self.resend_due = false;
             self.retransmits += 1;
             self.last_tx = now;
             self.ack_due = false;

@@ -3,7 +3,7 @@
 
 use kernel_core::tcp::{build_segment, parse_tcp, Segment, ACK, FIN, PSH, RST, SYN};
 use kernel_core::tcpconn::{
-    Connection, TcpEvent, TcpRefusal, TcpState, HELD_RANGES, RECV_CAP, TX_BUF_MIN,
+    Connection, TcpEvent, TcpRefusal, TcpState, HELD_RANGES, MSS, RECV_CAP, TX_BUF_MIN,
 };
 use kernel_core::udpv4::parse_ipv4;
 use std::collections::HashMap;
@@ -105,7 +105,7 @@ impl End {
 }
 
 /// Run one seed to both FINs; returns segments held and retransmissions.
-fn run(seed: u64) -> (u64, u64) {
+fn run(seed: u64) -> (u64, u64, u64, u64) {
     let mut rng = Rng(seed * 0x9E37_79B9 + 1);
     let stream = |rng: &mut Rng| (0..STREAM).map(|_| rng.below(256) as u8).collect();
     let mut a = End {
@@ -133,6 +133,8 @@ fn run(seed: u64) -> (u64, u64) {
             return (
                 a.conn.segments_held + b.conn.segments_held,
                 a.conn.retransmits + b.conn.retransmits,
+                now,
+                a.conn.fast_retransmits + b.conn.fast_retransmits,
             );
         }
     }
@@ -147,14 +149,17 @@ fn run(seed: u64) -> (u64, u64) {
 
 #[test]
 fn two_connections_over_a_hostile_wire_deliver_exact_streams() {
-    let (mut held, mut retransmits) = (0, 0);
+    let (mut held, mut retransmits, mut ticks, mut fast) = (0, 0, 0, 0);
     for seed in 1..=SEEDS {
-        let (h, r) = run(seed);
+        let (h, r, t, f) = run(seed);
+        fast += f;
+        ticks += t;
         held += h;
         retransmits += r;
     }
-    eprintln!("[tcp] {SEEDS} seeds: {held} segments held, {retransmits} retransmissions");
+    eprintln!("[tcp] {SEEDS} seeds: {held} segments held, {retransmits} retransmissions, {ticks} ticks, {fast} fast retransmits");
     assert!(held > 0, "the wire never exercised reassembly");
+    assert!(fast > 0, "no loss was recovered before its timer");
 }
 
 /// An established connection, and the peer's next sequence number.
@@ -325,4 +330,83 @@ fn an_acknowledged_fin_is_not_repeated_and_a_half_close_stays_open() {
         assert_eq!(c.poll_transmit(now, &mut wire), None);
     }
     assert_eq!(c.state(), TcpState::FinWait2);
+}
+
+/// A sender with `segments` full segments offered; returns it and what it put on the wire.
+fn sending(segments: usize) -> (Connection, u32, Vec<u32>) {
+    let (mut c, n) = open(0x5000);
+    c.send(&vec![1; segments * MSS]).unwrap();
+    let first = sent(&mut c, 3);
+    (c, n, first)
+}
+
+/// The sequence numbers, from our first byte, of the data segments it sends at `now`.
+fn sent(c: &mut Connection, now: u64) -> Vec<u32> {
+    let mut wire = [0u8; TX_BUF_MIN];
+    let mut out = Vec::new();
+    while let Some(n) = c.poll_transmit(now, &mut wire) {
+        let ip = parse_ipv4(&wire[..n]).unwrap();
+        let v = parse_tcp(&ip).unwrap();
+        if !v.payload.is_empty() {
+            out.push(v.seq - 0x1001);
+        }
+    }
+    out
+}
+
+fn ack(c: &mut Connection, n: u32, acked: u32, window: u16) {
+    let mut wire = [0u8; TX_BUF_MIN];
+    let seg = Segment {
+        seq: n,
+        ack: 0x1001 + acked,
+        flags: ACK,
+        window,
+        payload: b"",
+    };
+    let len = build_segment(&mut wire, 1, B, A, BPORT, APORT, &seg)
+        .unwrap()
+        .len();
+    let ip = parse_ipv4(&wire[..len]).unwrap();
+    c.on_segment(&parse_tcp(&ip).unwrap(), 4);
+}
+
+const M: u32 = MSS as u32;
+
+#[test]
+fn the_third_duplicate_ack_resends_the_lost_segment_without_the_timer() {
+    let (mut c, n, first) = sending(4);
+    assert_eq!(first, [0, M, 2 * M, 3 * M]);
+    ack(&mut c, n, 0, 4096);
+    ack(&mut c, n, 0, 4096);
+    assert!(sent(&mut c, 5).is_empty(), "two may be reordering");
+    // A changed window is not a duplicate.
+    ack(&mut c, n, 0, 4000);
+    assert!(sent(&mut c, 5).is_empty());
+    ack(&mut c, n, 0, 4000);
+    assert_eq!(sent(&mut c, 5), [0]);
+    assert_eq!((c.fast_retransmits, c.rto()), (1, RTO));
+    ack(&mut c, n, 0, 4000);
+    assert!(sent(&mut c, 5).is_empty(), "once");
+}
+
+#[test]
+fn a_timeout_closes_the_window_to_one_segment_and_acks_reopen_it() {
+    let (mut c, n, _) = sending(4);
+    assert_eq!(sent(&mut c, 3 + RTO), [0]);
+    // Everything arrived but the first; the window is one segment, then grows by one per ack.
+    ack(&mut c, n, 4 * M, 4096);
+    c.send(&[2; 4 * MSS]).unwrap();
+    assert_eq!(sent(&mut c, 5 + RTO), [4 * M, 5 * M]);
+    ack(&mut c, n, 6 * M, 4096);
+    assert_eq!(sent(&mut c, 6 + RTO).len(), 2);
+}
+
+#[test]
+fn an_overtaken_acknowledgement_does_not_close_the_window() {
+    let (mut c, n, _) = sending(1);
+    ack(&mut c, n, M, 4096);
+    // The acknowledgement before it arrives late, saying zero.
+    ack(&mut c, n, 0, 0);
+    c.send(b"more").unwrap();
+    assert_eq!(sent(&mut c, 5), [M]);
 }

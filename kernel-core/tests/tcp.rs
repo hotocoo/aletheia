@@ -342,7 +342,8 @@ fn over_a_path(c: &mut Connection, payload: &[u8], delay: u64, ticks: u64) -> (V
 fn a_path_slower_than_the_initial_timeout_is_learned_and_stops_costing_retransmits() {
     // A 26-tick round trip against a 10-tick initial timeout: a fixed timeout would send every
     // segment at least three times.
-    let payload: Vec<u8> = (0..20_000u32).map(|i| (i % 253) as u8).collect();
+    // One round trip is timed per window: enough windows for the variance to settle.
+    let payload: Vec<u8> = (0..40_000u32).map(|i| (i % 253) as u8).collect();
     let mut c = Connection::new(CLIENT, CPORT, SERVER, SPORT, RTO);
     let (got, retransmits) = over_a_path(&mut c, &payload, 13, 40_000);
     eprintln!(
