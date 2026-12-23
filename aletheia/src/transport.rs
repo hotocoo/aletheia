@@ -315,11 +315,8 @@ mod tests {
     fn endpoint_round_trips_on_this_host() {
         // Restricted runners may not permit socket creation in `/tmp`. The endpoint contract only
         // needs a writable parent, and the test process's working directory is that portable seam.
-        let path = std::env::current_dir()
-            .expect("current directory")
-            .join(format!(".aletheia-transport-{}.ep", std::process::id()))
-            .to_string_lossy()
-            .into_owned();
+        // Named relative to it: a socket path has about 100 bytes, which a deep checkout exceeds.
+        let path = format!(".aletheia-transport-{}.ep", std::process::id());
         let listener = match bind(&path) {
             Ok(listener) => listener,
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {

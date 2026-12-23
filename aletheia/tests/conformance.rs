@@ -274,11 +274,9 @@ fn capability_scope_confined_over_the_api() {
 
 #[test]
 fn same_contract_holds_over_the_endpoint_transport() {
-    let sock = std::env::current_dir()
-        .expect("current directory")
-        .join(format!(".aletheia-{}.sock", aletheia::domain::new_id()))
-        .to_string_lossy()
-        .into_owned();
+    // Relative to the working directory: a socket path has about 100 bytes, which a deep checkout
+    // exceeds.
+    let sock = format!(".aletheia-{}.sock", aletheia::domain::new_id());
 
     // Managed runners can deny local socket creation even inside a writable directory. This is
     // an environment limitation, not a service-contract failure; developer/CI hosts execute the
