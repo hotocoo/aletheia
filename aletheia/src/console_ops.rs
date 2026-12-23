@@ -142,6 +142,8 @@ fn risk_of(name: &str) -> Risk {
         | "ls" | "find" | "stat" | "cat" | "head" | "wc" | "grep" | "hexdump" | "sync"
         | "history" | "echo" | "clear" | "input" | "fsck" | "date" | "display" | "power"
         | "boot" | "caps" | "net" => Risk::Safe,
+        // `usbdisk` only reads a plugged-in disk, and shows it as hex (ADR-307).
+        "usbdisk" => Risk::Safe,
         // `net renew` speaks to the network (ADR-321), but `net` declares no argument, so a plan can
         // only render the bare, read-only verb (pinned by `a_plan_cannot_renew_the_lease`).
         // `tasks` starts two kernel-built user-mode stubs in their own address spaces: nothing on
@@ -370,6 +372,7 @@ mod tests {
                     | "faults"
                     | "mlstat"
                     | "lsblk"
+                    | "usbdisk"
                     | "df"
                     | "ls"
                     | "find"

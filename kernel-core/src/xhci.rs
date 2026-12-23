@@ -8,6 +8,7 @@
 //! Controller Interface specification, revision 1.2 (section named per constant); USB requests and
 //! descriptors follow USB 2.0 chapter 9 and the HID 1.11 boot protocol (appendix B). One hub tier
 //! is driven (USB 2.0 chapter 11, ADR-298). A HID boot mouse is held beside the keyboard (ADR-306).
+//! So is one USB storage stick, over bulk endpoints (ADR-307, [`usbstor`]).
 //! The VM gates
 //! drive QEMU's `qemu-xhci` with a `usb-kbd` attached.
 //!
@@ -35,6 +36,10 @@ use crate::vinput::{
 };
 use crate::virtioblk::VirtioHal;
 use alloc::collections::VecDeque;
+
+mod usbstor;
+use usbstor::Stick;
+pub use usbstor::*;
 
 /// PCI class code of an xHCI controller: serial bus (0Ch), USB (03h), xHCI programming interface
 /// (30h).
@@ -430,13 +435,15 @@ impl Hub {
     }
 }
 
-/// Frame and slot banks: the device being enumerated, the hub, the keyboard and the mouse. A
+/// Frame and slot banks: the device being enumerated, the hub, the keyboard, the mouse and the
+/// stick. A
 /// device that is kept swaps its bank out of [`DEV`], which leaves a free one to enumerate in.
 const DEV: usize = 0;
 const HUB: usize = 1;
 const KBD: usize = 2;
 const MOUSE: usize = 3;
-const BANKS: usize = 4;
+const STICK: usize = 4;
+const BANKS: usize = 5;
 
 /// A live xHCI controller.
 pub struct Xhci<H: VirtioHal, R: NvmeRegs> {
@@ -462,6 +469,8 @@ pub struct Xhci<H: VirtioHal, R: NvmeRegs> {
     /// allocated at bring-up so a later attach needs no new frame and no wider IOMMU grant.
     /// One such set per bank.
     frames: [[usize; 5]; BANKS],
+    /// The stick's two frames beside its bank: the bulk-OUT ring and one block of data.
+    bulk: [usize; 2],
     /// The device slot that is enabled, or 0.
     /// One per bank.
     slot: [u8; BANKS],
@@ -547,6 +556,7 @@ impl<H: VirtioHal, R: NvmeRegs> Xhci<H, R> {
             port_events: 0,
             rescan: false,
             frames: [[0; 5]; BANKS],
+            bulk: [0; 2],
             slot: [0; BANKS],
             hub: None,
             passed: None,
@@ -593,7 +603,11 @@ impl<H: VirtioHal, R: NvmeRegs> Xhci<H, R> {
                 x.frames[bank][i] = frame::<H>(&mut x.dma, owner)?;
             }
         }
-        let banks = x.frames.into_iter().flatten();
+        x.bulk = [
+            frame::<H>(&mut x.dma, "xhci.bulk")?,
+            frame::<H>(&mut x.dma, "xhci.block")?,
+        ];
+        let banks = x.frames.into_iter().flatten().chain(x.bulk);
         for a in [x.dcbaa, x.cmd.base, x.evt].into_iter().chain(banks) {
             x.check_addr(a)?;
         }
@@ -792,7 +806,8 @@ impl<H: VirtioHal, R: NvmeRegs> Xhci<H, R> {
     pub fn release(&mut self) -> Result<(), XhciError> {
         self.release_bank(DEV)?;
         self.release_bank(KBD)?;
-        self.release_bank(MOUSE)
+        self.release_bank(MOUSE)?;
+        self.release_bank(STICK)
     }
 
     /// Forget the held hub and disable its slot. Nothing may be kept behind it.
@@ -1247,6 +1262,7 @@ impl<H: VirtioHal, R: NvmeRegs> Xhci<H, R> {
         port: u8,
     ) -> Result<Option<Keyboard>, (BindStage, XhciError)> {
         self.open_port(port, false, &mut false, KEYBOARD_ONLY)
+            .map(Found::hid)
     }
 
     /// [`Self::try_port`], telling the caller whether the device said it is a hub. `let_go`: a
@@ -1257,7 +1273,7 @@ impl<H: VirtioHal, R: NvmeRegs> Xhci<H, R> {
         let_go: bool,
         is_hub: &mut bool,
         want: Want,
-    ) -> Result<Option<Keyboard>, (BindStage, XhciError)> {
+    ) -> Result<Found, (BindStage, XhciError)> {
         let mut dev = self.address(port).map_err(|e| (BindStage::Address, e))?;
         let class = self
             .device_class(&mut dev)
@@ -1275,22 +1291,34 @@ impl<H: VirtioHal, R: NvmeRegs> Xhci<H, R> {
                     .map_err(|e| (BindStage::Describe, e))?;
             }
             self.setup_hub(dev)?;
-            return Ok(None);
+            return Ok(Found::Hub);
         }
-        self.hid_on(dev, want).map(Some)
+        self.function_on(dev, want)
     }
 
-    unsafe fn hid_on(
+    /// Configure what the addressed device is, of what is wanted: a boot keyboard, a boot mouse
+    /// or a storage stick, in that order.
+    unsafe fn function_on(
         &mut self,
         mut dev: UsbDevice,
         want: Want,
-    ) -> Result<Keyboard, (BindStage, XhciError)> {
-        let (desc, mouse) = self
-            .configuration(&mut dev)
-            .and_then(|cfg| parse_hid(cfg, want))
-            .map_err(|e| (BindStage::Describe, e))?;
-        self.configure_hid(dev, desc, mouse)
-            .map_err(|e| (BindStage::Configure, e))
+    ) -> Result<Found, (BindStage, XhciError)> {
+        let describe = |e| (BindStage::Describe, e);
+        let configure = |e| (BindStage::Configure, e);
+        let cfg = self.configuration(&mut dev).map_err(describe)?;
+        match parse_hid(cfg, want) {
+            Err(XhciError::NotKeyboard) if want.stick => {
+                let desc = parse_mass_storage(cfg).map_err(describe)?;
+                let stick = self.setup_stick(dev, desc).map_err(configure)?;
+                Ok(Found::Stick(stick))
+            }
+            hid => {
+                let (desc, mouse) = hid.map_err(describe)?;
+                self.configure_hid(dev, desc, mouse)
+                    .map(Found::Hid)
+                    .map_err(configure)
+            }
+        }
     }
 
     /// One class request to the hub or to one of its ports, with no data.
@@ -1470,7 +1498,7 @@ impl<H: VirtioHal, R: NvmeRegs> Xhci<H, R> {
         &mut self,
         port: u8,
         want: Want,
-    ) -> Result<Keyboard, (BindStage, XhciError)> {
+    ) -> Result<Found, (BindStage, XhciError)> {
         let address = |e| (BindStage::Address, e);
         let mut hub = self.hub.take().ok_or(address(XhciError::Port))?;
         let reset = self.reset_hub_port(&mut hub.dev, port);
@@ -1491,7 +1519,7 @@ impl<H: VirtioHal, R: NvmeRegs> Xhci<H, R> {
         if class == CLASS_HUB {
             return Err((BindStage::Describe, XhciError::HubTier));
         }
-        self.hid_on(dev, want)
+        self.function_on(dev, want)
     }
 
     /// Reset a hub port and return the speed of what came out of it enabled.
@@ -1534,7 +1562,7 @@ impl<H: VirtioHal, R: NvmeRegs> Xhci<H, R> {
         pause::<H>(DEBOUNCE_NS);
         for port in (1..=ports).filter(|p| connected & 1 << p != 0) {
             match self.try_hub_port(port, KEYBOARD_ONLY) {
-                Ok(kb) => return Ok(Some(kb)),
+                Ok(found) => return Ok(found.hid()),
                 Err((stage, e)) => {
                     self.release_bank(DEV)
                         .map_err(|e| (BindStage::Address, e))?;
@@ -1594,8 +1622,8 @@ impl<H: VirtioHal, R: NvmeRegs> Xhci<H, R> {
             }
             let mut is_hub = false;
             let found = match self.open_port(port, true, &mut is_hub, KEYBOARD_ONLY) {
-                Ok(None) => self.bind_behind_hub(),
-                found => found,
+                Ok(Found::Hub) => self.bind_behind_hub(),
+                found => found.map(Found::hid),
             };
             match found {
                 Ok(Some(kb)) => return Ok(Some(kb)),
@@ -1617,8 +1645,8 @@ impl<H: VirtioHal, R: NvmeRegs> Xhci<H, R> {
         if let (None, Some(port)) = (&self.hub, spare) {
             match self.open_port(port, true, &mut false, KEYBOARD_ONLY) {
                 // The hub was swapped for a keyboard meanwhile.
-                Ok(Some(kb)) => return Ok(Some(kb)),
-                Ok(None) => {}
+                Ok(Found::Hid(kb)) => return Ok(Some(kb)),
+                Ok(_) => {}
                 Err(_) => self
                     .release_bank(DEV)
                     .map_err(|e| (BindStage::Address, e))?,
@@ -1706,12 +1734,31 @@ pub fn parse_boot_mouse(cfg: &[u8]) -> Result<BootKeyboardDesc, XhciError> {
 struct Want {
     keyboard: bool,
     mouse: bool,
+    stick: bool,
+}
+
+/// What [`Xhci::function_on`] bound.
+enum Found {
+    Hid(Keyboard),
+    Hub,
+    Stick(Stick),
+}
+
+impl Found {
+    /// The keyboard of a search for one.
+    fn hid(self) -> Option<Keyboard> {
+        match self {
+            Found::Hid(kb) => Some(kb),
+            _ => None,
+        }
+    }
 }
 
 /// The boot search and [`Xhci::try_port`] look for a keyboard; a mouse is taken at run time.
 const KEYBOARD_ONLY: Want = Want {
     keyboard: true,
     mouse: false,
+    stick: false,
 };
 
 /// The wanted boot interface of a configuration, a keyboard first, and whether it is the mouse.
@@ -2020,6 +2067,20 @@ pub enum UsbNotice {
     HubDetached {
         port: u8,
     },
+    StickAttached {
+        port: u8,
+        hub_port: u8,
+    },
+    StickDetached {
+        port: u8,
+        hub_port: u8,
+    },
+    /// The storage device on `port` was let go: it is not a disk that can be used.
+    StickRefused {
+        port: u8,
+        hub_port: u8,
+        error: StickError,
+    },
     /// The device on `port` was released at `stage`; the next change on the port tries again.
     GaveUp {
         port: u8,
@@ -2062,6 +2123,29 @@ impl core::fmt::Display for UsbNotice {
                 write!(f, "hub attached on port {port} ({ports} ports)")
             }
             Self::HubDetached { port } => write!(f, "hub detached from port {port}"),
+            Self::StickAttached { port, hub_port: 0 } => {
+                write!(f, "USB disk attached on port {port}")
+            }
+            Self::StickAttached { port, hub_port } => {
+                write!(f, "USB disk attached on port {port}, hub port {hub_port}")
+            }
+            Self::StickDetached { port, hub_port: 0 } => {
+                write!(f, "USB disk detached from port {port}")
+            }
+            Self::StickDetached { port, hub_port } => {
+                write!(f, "USB disk detached from port {port}, hub port {hub_port}")
+            }
+            Self::StickRefused {
+                port,
+                hub_port,
+                error,
+            } => {
+                write!(f, "port {port}")?;
+                if hub_port != 0 {
+                    write!(f, ", hub port {hub_port}")?;
+                }
+                write!(f, ": disk not bound, {} ({error:?})", error.name())
+            }
             Self::GaveUp {
                 port,
                 hub_port,
@@ -2088,6 +2172,7 @@ pub struct KeyboardInput<H: VirtioHal, R: NvmeRegs> {
     x: Xhci<H, R>,
     kb: Option<Keyboard>,
     mouse: Option<Keyboard>,
+    stick: Option<Stick>,
     reports: BootKeyboard,
     buttons: BootMouse,
     events: VecDeque<RawEvent>,
@@ -2127,6 +2212,7 @@ impl<H: VirtioHal, R: NvmeRegs> KeyboardInput<H, R> {
             x,
             kb,
             mouse: None,
+            stick: None,
             reports: BootKeyboard::new(),
             buttons: BootMouse::new(),
             events: VecDeque::with_capacity(EVENT_QUEUE),
@@ -2206,6 +2292,9 @@ impl<H: VirtioHal, R: NvmeRegs> KeyboardInput<H, R> {
                         Err(e) => return self.fail(e),
                     }
                 }
+                // The stick has nothing queued between operations; whatever it says is dropped.
+                (TRB_TRANSFER_EVENT, _)
+                    if self.stick.as_ref().is_some_and(|s| s.dev.slot == ev.slot()) => {}
                 // A late failure for a device already released.
                 (TRB_TRANSFER_EVENT, _) if !matches!(ev.code(), CC_SUCCESS | CC_SHORT_PACKET) => {}
                 _ => return self.fail(XhciError::Unexpected),
@@ -2235,13 +2324,18 @@ impl<H: VirtioHal, R: NvmeRegs> KeyboardInput<H, R> {
                         self.detach(mouse);
                     }
                 }
+                if gone && self.stick.as_ref().is_some_and(|s| s.dev.port == port) {
+                    self.detach_stick();
+                }
                 if gone && self.hub_root() == Some(port) {
                     self.drop_hub();
                 }
             }
         }
         self.hub_ports();
-        if (self.kb.is_some() && self.mouse.is_some()) || self.failed.is_some() {
+        if (self.kb.is_some() && self.mouse.is_some() && self.stick.is_some())
+            || self.failed.is_some()
+        {
             return;
         }
         let now = H::now_ns();
@@ -2284,6 +2378,10 @@ impl<H: VirtioHal, R: NvmeRegs> KeyboardInput<H, R> {
         [false, true]
             .into_iter()
             .any(|m| self.hid(m).is_some_and(|k| k.at() == (port, hub_port)))
+            || self
+                .stick
+                .as_ref()
+                .is_some_and(|s| s.at() == (port, hub_port))
     }
 
     /// Mark every connected port to be looked at again, but the one a device just left. What is
@@ -2338,6 +2436,13 @@ impl<H: VirtioHal, R: NvmeRegs> KeyboardInput<H, R> {
                         self.detach(mouse);
                     }
                 }
+                let gone = self.stick.as_ref().is_some_and(|s| {
+                    let (bit, hub_port) = (1u16 << s.dev.hub_port, s.dev.hub_port);
+                    hub_port != 0 && (changed & bit != 0 || enabled & bit == 0)
+                });
+                if gone {
+                    self.detach_stick();
+                }
             }
             Err(e @ XhciError::Unexpected) => self.fail(e),
             // The hub's doing: let it go and keep the controller.
@@ -2350,25 +2455,42 @@ impl<H: VirtioHal, R: NvmeRegs> KeyboardInput<H, R> {
         let want = Want {
             keyboard: self.kb.is_none(),
             mouse: self.mouse.is_none(),
+            stick: self.stick.is_none(),
         };
         // SAFETY: the controller is running: it is halted only by `fail`, and then nothing polls.
         let found = unsafe {
             if hub_port == 0 {
                 self.x.open_port(port, false, &mut false, want)
             } else {
-                self.x.try_hub_port(hub_port, want).map(Some)
+                self.x.try_hub_port(hub_port, want)
             }
         };
         match found {
-            Ok(Some(hid)) if hid.mouse => {
+            Ok(Found::Hid(hid)) if hid.mouse => {
                 self.mouse = Some(hid);
                 self.note(UsbNotice::MouseAttached { port, hub_port });
             }
-            Ok(Some(kb)) => {
+            Ok(Found::Hid(kb)) => {
                 self.kb = Some(kb);
                 self.note(UsbNotice::Attached { port, hub_port });
             }
-            Ok(None) => {
+            Ok(Found::Stick(mut stick)) => match self.x.probe_stick(&mut stick) {
+                Ok(()) => {
+                    self.stick = Some(stick);
+                    self.note(UsbNotice::StickAttached { port, hub_port });
+                }
+                Err(error) => {
+                    if let Err(e) = self.x.release_bank(STICK) {
+                        return self.fail(e);
+                    }
+                    self.note(UsbNotice::StickRefused {
+                        port,
+                        hub_port,
+                        error,
+                    });
+                }
+            },
+            Ok(Found::Hub) => {
                 let ports = self.x.hub.as_ref().map_or(0, |h| h.ports);
                 self.note(UsbNotice::HubAttached { port, ports });
             }
@@ -2420,6 +2542,14 @@ impl<H: VirtioHal, R: NvmeRegs> KeyboardInput<H, R> {
         self.revisit(port, hub_port);
     }
 
+    /// The stick left its port: let it go and look at the other ports, where a second one may
+    /// have been waiting.
+    fn detach_stick(&mut self) {
+        if let Some((port, hub_port)) = self.drop_stick() {
+            self.revisit(port, hub_port);
+        }
+    }
+
     /// The hub itself answered wrongly: drop it, and do not try it again until its port changes.
     fn fail_hub(&mut self) {
         let root = self.hub_root();
@@ -2438,6 +2568,9 @@ impl<H: VirtioHal, R: NvmeRegs> KeyboardInput<H, R> {
             if self.hid(mouse).is_some_and(|k| k.dev.hub_port != 0) {
                 self.detach(mouse);
             }
+        }
+        if self.stick.as_ref().is_some_and(|s| s.dev.hub_port != 0) {
+            self.detach_stick();
         }
         if self.failed.is_some() {
             return;
@@ -2491,6 +2624,7 @@ impl<H: VirtioHal, R: NvmeRegs> KeyboardInput<H, R> {
         self.release_buttons();
         self.kb = None;
         self.mouse = None;
+        self.stick = None;
         self.failed = Some(e);
         self.note(UsbNotice::Halted { error: e });
         self.x.halt();

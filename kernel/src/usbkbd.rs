@@ -53,6 +53,16 @@ pub fn getc() -> Option<u8> {
     byte
 }
 
+/// The console's `usbdisk` (ADR-307).
+pub fn disk(
+    block: Option<u64>,
+    out: &mut [u8],
+) -> Result<kernel_core::xhci::StickFacts, &'static str> {
+    // SAFETY: only the console's foreground calls this, never while it is inside `getc`.
+    let input = unsafe { (*core::ptr::addr_of_mut!(KEPT)).as_mut() }.ok_or("no USB disk")?;
+    input.usb_disk(block, out)
+}
+
 /// The kept controller's live DMA grants, for its own SMMU window (ADR-270), or `None` without a
 /// kept keyboard.
 pub fn dma_grants() -> Option<alloc::vec::Vec<kernel_core::dma::Grant>> {

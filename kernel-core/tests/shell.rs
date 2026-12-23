@@ -3157,3 +3157,60 @@ fn a_paste_types_printable_bytes_only_and_is_refused_where_secrets_are() {
     let log = feed_as(&host, &mut s, "login ada\rpw\r", &mut fs, &mut dev);
     assert!(log.contains("welcome, ada"), "{log}");
 }
+
+struct StickHost(bool);
+
+impl ShellHost for StickHost {
+    fn arch(&self) -> &str {
+        "test"
+    }
+    fn uptime_ns(&self) -> u64 {
+        0
+    }
+    fn free_frames(&self) -> usize {
+        0
+    }
+    fn total_frames(&self) -> usize {
+        0
+    }
+    fn privilege(&self) -> u64 {
+        0
+    }
+    fn authorize(&self, _: ShellAction) -> bool {
+        self.0
+    }
+    fn usb_disk(
+        &self,
+        block: Option<u64>,
+        out: &mut [u8],
+    ) -> Result<kernel_core::xhci::StickFacts, &'static str> {
+        if block.is_some() {
+            out.fill(0x1b);
+        }
+        Ok(kernel_core::xhci::StickFacts {
+            block_bytes: 512,
+            blocks: 8,
+            ..Default::default()
+        })
+    }
+}
+
+/// `usbdisk` shows a stranger's bytes as hex only, and refuses a bad argument (ADR-307).
+#[test]
+fn usbdisk_reports_and_shows_hex_only() {
+    let log = run_on(
+        &StickHost(true),
+        "usbdisk\rusbdisk 0\rusbdisk x\rusbdisk 1 2\r",
+    );
+    assert!(
+        log.contains("8 blocks of 512 bytes = 4 KiB; not mounted"),
+        "{log}"
+    );
+    assert!(log.contains("block 0 +30: 1b 1b"), "{log}");
+    assert!(!log.contains('\u{1b}'), "{log}");
+    assert_eq!(log.matches("usage: usbdisk [BLOCK]").count(), 2, "{log}");
+    assert!(run("usbdisk\r").contains("usbdisk: no USB disk"));
+    let refused = run_on(&StickHost(false), "usbdisk 0\r");
+    assert!(refused.contains("permission denied"), "{refused}");
+    assert!(!refused.contains("block 0"), "{refused}");
+}

@@ -23,6 +23,10 @@
 # The desktop leg also holds a USB mouse (ADR-306): it moves the cursor and clicks focus away and
 # back, at a root port and again behind a hub.
 #
+# The first leg of each machine also boots with a USB disk (ADR-307): `usbdisk` reports its size
+# and reads the bytes the script put on it, the disk is pulled and put back, the keyboard types all
+# the while, and the image is byte for byte what it was: nothing was written to it.
+#
 # In every leg the serial line is a FILE with no writer. A keystroke that reaches the
 # console can only have come through the xHCI controller, its interrupt-IN endpoint, the boot
 # report decoder and the console's USB poll.
@@ -37,6 +41,8 @@ X86="$ROOT/kernel-x86_64"
 BUILD="$X86/build"
 LOG="$BUILD/usbkbd-e2e.log"
 QMP="${TMPDIR:-/tmp}/aletheia-usbkbd-e2e-$$.qmp"
+# The USB disk: 1 MiB, a marker at the start of its second 4096-byte block (ADR-307).
+STICK="$BUILD/usbkbd-stick.img"
 A64="$ROOT/kernel"
 A64LOG="$A64/target/usbkbd-e2e.log"
 
@@ -63,6 +69,21 @@ fi
 
 hr; echo "==> building the UEFI image WITH the interactive console"; hr
 mkdir -p "$BUILD"
+make_stick() {
+  dd if=/dev/zero of="$STICK" bs=1048576 count=1 2>/dev/null
+  printf 'ALETHEIA' | dd of="$STICK" bs=4096 seek=1 conv=notrunc 2>/dev/null
+  cp "$STICK" "$STICK.orig"
+  stick_args=(-blockdev "driver=file,filename=$STICK,node-name=stickimg"
+              -device usb-storage,bus=xhci.0,port=4,id=stick0,drive=stickimg)
+}
+stick_untouched() {
+  if cmp -s "$STICK" "$STICK.orig"; then
+    echo "  [pass] usbdisk: the disk's image is unchanged"
+  else
+    echo "  [FAIL] usbdisk: the disk's image was written"
+    return 1
+  fi
+}
 ( cd "$X86" && cargo build --release --features interactive ) \
   || { echo "FAIL: build"; echo "USBKBD-E2E: FAIL"; exit 1; }
 IMG="$BUILD/aletheia-usbkbd.img"
@@ -322,6 +343,30 @@ def mouse_moves_and_clicks(where):
     check(at == inside and back == focus,
           'mouse (%s): a click on the terminal takes focus back (%r, %r)' % (where, at, back))
 
+def stick_leg():
+    said = 'QEMU QEMU HARDDISK, 2048 blocks of 512 bytes = 1024 KiB; not mounted'
+    def asks(line, want, name):
+        mark = len(log_text())
+        typed(line)
+        enter()
+        check(wait_new(mark, want), name)
+    check(wait_new(0, 'USB disk attached on port'), 'usbdisk: the disk is found beside the keyboard')
+    for again in (False, True):
+        asks('usbdisk', said, 'usbdisk: the disk reports its size')
+        asks('usbdisk 1', 'block 1 +00: 41 4c 45 54 48 45 49 41 00',
+             'usbdisk: its second block holds what was put there')
+        asks('usbdisk 256', 'past the end of the USB disk', 'usbdisk: a block past the end is refused')
+        if again:
+            break
+        mark = len(log_text())
+        qmp('device_del', id='stick0')
+        check(wait_new(mark, 'USB disk detached from port'), 'usbdisk: a pulled disk is let go')
+        asks('usbdisk 1', 'usbdisk: no USB disk', 'usbdisk: and is not read after')
+        echoes('Gone', 'usbdisk: the keyboard types without the disk')
+        mark = len(log_text())
+        qmp('device_add', driver='usb-storage', bus='xhci.0', id='stick0', port='4', drive='stickimg')
+        check(wait_new(mark, 'USB disk attached on port'), 'usbdisk: a disk plugged in later is found')
+
 def mouse_leg():
     check(wait_new(0, 'mouse attached on port'), 'mouse: found beside the keyboard')
     mouse_moves_and_clicks('root port')
@@ -404,6 +449,7 @@ elif not empty:
     check('hello' in after and '[D' not in after,
           'usb: an arrow key edits the line, and a later command reads back what an earlier one wrote')
     interrupts('usb: Ctrl-C ends a blocking run')
+    stick_leg()
 
     unplug()
 
@@ -438,6 +484,8 @@ x86_leg() {  # kept | empty | desktop | hub
   local gui=()
   [ "$1" = desktop ] && gui=(-device virtio-gpu-pci -device virtio-keyboard-pci -device virtio-tablet-pci)
   [ "$1" = desktop ] && kbd+=(-device usb-mouse,bus=xhci.0,port=2,id=usbmouse0)
+  local stick_args=()
+  [ "$1" = kept ] && make_stick
   hr; echo "==> x86-64 ($1): booting; the operator types on a USB keyboard behind qemu-xhci"; hr
   rm -f "$LOG" "$QMP"
   cp "$OVMF_VARS_PATH" "$VARS"
@@ -447,6 +495,7 @@ x86_leg() {  # kept | empty | desktop | hub
     -drive if=none,id=boot,format=raw,file="$IMG" -device ide-hd,drive=boot,bus=ide.0,bootindex=0 \
     -vga none -device VGA,id=vga0 \
     ${gui[@]+"${gui[@]}"} -device qemu-xhci,id=xhci ${kbd[@]+"${kbd[@]}"} \
+    ${stick_args[@]+"${stick_args[@]}"} \
     -serial "file:$LOG" \
     -qmp "unix:$QMP,server,nowait" &
   QEMU_PID=$!
@@ -454,6 +503,7 @@ x86_leg() {  # kept | empty | desktop | hub
   local r=$?
   kill -9 "$QEMU_PID" 2>/dev/null
   wait "$QEMU_PID" 2>/dev/null
+  if [ "$1" = kept ]; then stick_untouched || r=1; fi
   return "$r"
 }
 QEMU_PID=""
@@ -490,6 +540,8 @@ if command -v qemu-system-aarch64 >/dev/null 2>&1; then
         kbd+=(-device usb-mouse,bus=xhci.0,port=2,id=usbmouse0)
         gui=(-device virtio-gpu-device,id=gpu0 -device virtio-keyboard-device -device virtio-tablet-device)
       fi
+      stick_args=()
+      [ "$mode" = kept ] && make_stick
       hr; echo "==> aarch64 ($mode)"; hr
       rm -f "$A64LOG" "$QMP"
       for d in scratch persist pci; do dd if=/dev/zero of="$A64/target/usbkbd-$d.img" bs=1048576 count=1 2>/dev/null; done
@@ -503,6 +555,7 @@ if command -v qemu-system-aarch64 >/dev/null 2>&1; then
         -drive "if=none,format=raw,file=$A64/target/usbkbd-pci.img,id=pciblk0" \
         -device virtio-blk-pci,disable-legacy=on,iommu_platform=on,drive=pciblk0 \
         ${gui[@]+"${gui[@]}"} -device qemu-xhci,id=xhci ${kbd[@]+"${kbd[@]}"} \
+        ${stick_args[@]+"${stick_args[@]}"} \
         -fw_cfg name=opt/org.aletheia/dtb,file="$DTBT" \
         -serial "file:$A64LOG" \
         -qmp "unix:$QMP,server,nowait" &
@@ -510,6 +563,7 @@ if command -v qemu-system-aarch64 >/dev/null 2>&1; then
       "$PY" "$BUILD/usbkbd-drive.py" "$QMP" "$A64LOG" "$route" "$mode" || a_rc=1
       kill -9 "$QEMU_PID" 2>/dev/null
       wait "$QEMU_PID" 2>/dev/null
+      if [ "$mode" = kept ]; then stick_untouched || a_rc=1; fi
     done
   fi
 else

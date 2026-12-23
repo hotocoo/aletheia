@@ -44,6 +44,14 @@ impl Host {
 }
 
 impl ShellHost for Host {
+    #[cfg(feature = "interactive")]
+    fn usb_disk(
+        &self,
+        block: Option<u64>,
+        out: &mut [u8],
+    ) -> Result<kernel_core::xhci::StickFacts, &'static str> {
+        crate::usbkbd::disk(block, out)
+    }
     fn net_lease(&self, force: bool) -> Option<kernel_core::virtionet::LeaseEvent> {
         crate::netstatic::keep_lease(force)
     }

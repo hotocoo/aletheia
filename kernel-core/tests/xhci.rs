@@ -3,6 +3,7 @@
 //! enough to run the driver unchanged, and can be told to break it in named ways.
 
 use kernel_core::nvme::NvmeRegs;
+use kernel_core::storage::{BlockDevice, StorageError, BLOCK_SIZE};
 use kernel_core::vinput::{BTN_LEFT, BTN_RIGHT, EV_KEY, EV_REL, EV_SYN, REL_X, REL_Y};
 use kernel_core::virtioblk::VirtioHal;
 use kernel_core::xhci::{
@@ -12,7 +13,10 @@ use kernel_core::xhci::{
     TRB_EVALUATE_CTX, TRB_LINK, TRB_NORMAL, TRB_PORT_STATUS_CHANGE, TRB_SETUP, TRB_STATUS,
     TRB_TRANSFER_EVENT,
 };
-use kernel_core::xhci::{KeyboardInput, UsbNotice};
+use kernel_core::xhci::{
+    parse_mass_storage, KeyboardInput, StickBlocks, StickError, UsbNotice, IO_BUDGET_NS,
+    PROBE_BUDGET_NS, TRB_RESET_ENDPOINT, TRB_SET_TR_DEQUEUE, TRB_STOP_ENDPOINT,
+};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
@@ -103,6 +107,10 @@ struct Faults {
     not_boot: bool,
     /// The keyboard sends this report while the next hub request is being answered.
     press_during_hub_request: Option<[u8; 8]>,
+    /// The device on this root port (index) is a USB disk.
+    stick_port: Option<usize>,
+    /// The device on this hub port is a USB disk.
+    stick_child: Option<u32>,
 }
 
 #[derive(Default)]
@@ -180,6 +188,7 @@ struct Sim {
     /// Slot Context dwords 0..3 as given to each Address Device and Configure Endpoint.
     addressed: Vec<[u32; 3]>,
     configured: Vec<[u32; 3]>,
+    stick: Disk,
 }
 
 const HUB_PORTS: usize = 4;
@@ -200,6 +209,9 @@ struct Dev {
     pending: Option<(u64, u64, u32)>,
     setup: Option<(u64, [u8; 8])>,
     data: Option<(u64, u64, u32)>,
+    /// A disk's bulk-OUT ring (its bulk-IN ring is `intr`).
+    out: Ring,
+    out_dci: u8,
 }
 
 fn slot_context(ictx: usize, csz: usize) -> [u32; 3] {
@@ -493,6 +505,30 @@ impl Sim {
                     let ictx = param as usize;
                     self.mps0 = (rd32(ictx + 2 * csz + 4) >> 16) as u16;
                 }
+                TRB_RESET_ENDPOINT | TRB_STOP_ENDPOINT | TRB_SET_TR_DEQUEUE => {
+                    code = self.endpoint_command(n, kind, (control >> 16) as u8 & 0x1F, param);
+                }
+                TRB_CONFIGURE_EP if self.is_stick(n) => {
+                    let ictx = param as usize;
+                    let octx = rd64(self.dcbaa as usize + 8 * n) as usize;
+                    for dci in 2..32usize {
+                        if rd32(ictx + 4) & 1 << dci == 0 {
+                            continue;
+                        }
+                        let ep = ictx + (dci + 1) * csz;
+                        let dq = rd64(ep + 8);
+                        let ring = Ring {
+                            deq: dq & !0xF,
+                            ccs: dq & 1 != 0,
+                        };
+                        match (rd32(ep + 4) >> 3) & 7 {
+                            6 => (self.dev[n].intr, self.dev[n].intr_dci) = (ring, dci as u8),
+                            2 => (self.dev[n].out, self.dev[n].out_dci) = (ring, dci as u8),
+                            _ => code = 5,
+                        }
+                        wr32(octx + dci * csz, 1);
+                    }
+                }
                 TRB_CONFIGURE_EP => {
                     let ictx = param as usize;
                     let add = rd32(ictx + 4);
@@ -589,6 +625,7 @@ impl Sim {
                                     0
                                 }))
                             }
+                            2 if self.is_stick(n) => Some(stick_config()),
                             2 => Some(self.config_desc(hub, self.is_mouse(n))),
                             _ => None,
                         },
@@ -598,6 +635,20 @@ impl Sim {
                         }
                         (0x21, 0x0B) if !self.f.stall_set_protocol => {
                             self.protocol = Some(value);
+                            Some(vec![])
+                        }
+                        (0x02, 1) => {
+                            self.stick.halted[(req[4] >> 7) as usize] = false;
+                            Some(vec![])
+                        }
+                        (0x21, 0xFF) if self.stick.lie != Some(Lie::Dead) => {
+                            // Data still queued arrives now: a driver that left it queued sees it.
+                            if let Some((d, ptr, _, len)) = self.stick.pending.take() {
+                                self.xfer_event(n, ptr, len, CC_SHORT_PACKET, d);
+                            }
+                            self.stick.phases.clear();
+                            self.stick.expect_out = None;
+                            self.stick.resets += 1;
                             Some(vec![])
                         }
                         _ if hub => self.hub_request(self.dev[n].root, req),
@@ -646,6 +697,299 @@ impl Sim {
             self.xfer_event(n, at, len - 8, CC_SUCCESS, dci);
         }
     }
+}
+
+/// Named ways the simulated disk misbehaves. All but the probe ones strike READ(10) only.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Lie {
+    Signature,
+    Tag,
+    Residue,
+    PhaseStatus,
+    ShortCsw,
+    ShortData,
+    /// The command fails with this sense key.
+    Fails(u8),
+    StallData,
+    StallStatusOnce,
+    StallCommand,
+    /// The data never comes.
+    Hang,
+    /// The data arrives while the endpoint is being stopped.
+    Late,
+    /// The data never comes and the class reset is not answered either.
+    Dead,
+    UnplugOnRead,
+    // Told at probe.
+    NotDisk,
+    BlockBytes(u32),
+    LastLba(u32),
+    NeverReady,
+    ShortInquiry,
+    Mute,
+}
+
+enum Phase {
+    Data(Vec<u8>),
+    Status(Vec<u8>),
+    Stall,
+    Hang,
+}
+
+/// A disk of 512-byte blocks behind the Bulk-Only Transport.
+struct Disk {
+    bytes: Vec<u8>,
+    lie: Option<Lie>,
+    phases: VecDeque<Phase>,
+    /// A WRITE's place and tag while its data is awaited.
+    expect_out: Option<(usize, u32)>,
+    /// A bulk TRB taken and not answered: (dci, address, buffer, length).
+    pending: Option<(u8, u64, u64, u32)>,
+    /// The device's own halt, OUT then IN.
+    halted: [bool; 2],
+    sense: u8,
+    /// The unit attention every disk reports after a reset.
+    attention: bool,
+    resets: u32,
+    opcodes: Vec<u8>,
+}
+
+impl Default for Disk {
+    fn default() -> Self {
+        Disk {
+            bytes: (0..DISK_BYTES).map(|i| (i / 512 + i % 251) as u8).collect(),
+            lie: None,
+            phases: VecDeque::new(),
+            expect_out: None,
+            pending: None,
+            halted: [false; 2],
+            sense: 0,
+            attention: true,
+            resets: 0,
+            opcodes: vec![],
+        }
+    }
+}
+
+const DISK_BYTES: usize = 64 * 512;
+
+fn stick_config() -> Vec<u8> {
+    vec![
+        9, 2, 32, 0, 1, 1, 0, 0x80, 50, // configuration
+        9, 4, 0, 0, 2, 8, 6, 0x50, 0, // SCSI, Bulk-Only
+        7, 5, 0x81, 2, 0, 2, 0, // bulk IN, 512
+        7, 5, 0x02, 2, 0, 2, 0, // bulk OUT, 512
+    ]
+}
+
+impl Sim {
+    fn is_stick(&self, n: usize) -> bool {
+        let d = &self.dev[n];
+        d.used
+            && ((d.route == 0 && self.f.stick_port == Some(d.root))
+                || (d.route != 0 && self.f.stick_child == Some(d.route)))
+    }
+
+    fn ep_state(&self, n: usize, dci: u8) -> usize {
+        rd64(self.dcbaa as usize + 8 * n) as usize + dci as usize * self.csz()
+    }
+
+    fn endpoint_command(&mut self, n: usize, kind: u32, dci: u8, param: u64) -> u8 {
+        let at = self.ep_state(n, dci);
+        let state = rd32(at) & 7;
+        match kind {
+            TRB_RESET_ENDPOINT if state == 2 => wr32(at, 3),
+            TRB_STOP_ENDPOINT if state == 1 => {
+                if let Some((d, ptr, _, len)) = self.stick.pending.filter(|p| p.0 == dci) {
+                    self.stick.pending = None;
+                    if self.stick.lie == Some(Lie::Late) {
+                        self.xfer_event(n, ptr, len - 16, CC_SHORT_PACKET, d);
+                    } else {
+                        self.xfer_event(n, ptr, len, 26, d);
+                    }
+                }
+                wr32(at, 3);
+            }
+            TRB_SET_TR_DEQUEUE if state == 3 => {
+                let ring = Ring {
+                    deq: param & !0xF,
+                    ccs: param & 1 != 0,
+                };
+                if dci == self.dev[n].intr_dci {
+                    self.dev[n].intr = ring;
+                } else {
+                    self.dev[n].out = ring;
+                }
+            }
+            _ => return 19,
+        }
+        1
+    }
+
+    fn stick_doorbell(&mut self, n: usize, dci: u8) {
+        let at = self.ep_state(n, dci);
+        match rd32(at) & 7 {
+            2 => return,
+            3 => wr32(at, 1),
+            _ => {}
+        }
+        let is_in = dci == self.dev[n].intr_dci;
+        if self.stick.pending.is_some()
+            || self.f.stick_port.is_some_and(|p| self.portsc[p] & 1 == 0)
+        {
+            return;
+        }
+        let ring = if is_in {
+            &mut self.dev[n].intr
+        } else {
+            &mut self.dev[n].out
+        };
+        let Some((ptr, buf, status, _)) = ring.next() else {
+            return;
+        };
+        let len = status & 0x1FFFF;
+        if self.stick.halted[is_in as usize] {
+            return self.stall(n, dci, ptr, len, is_in);
+        }
+        if !is_in {
+            let data: Vec<u8> = (0..len as usize)
+                .map(|i| unsafe { ((buf as usize + i) as *const u8).read_volatile() })
+                .collect();
+            if let Some((start, tag)) = self.stick.expect_out.take() {
+                self.stick.bytes[start..start + data.len()].copy_from_slice(&data);
+                self.stick.phases.push_back(Phase::Status(csw(tag, 0, 0)));
+            } else if self.stick.lie == Some(Lie::StallCommand) {
+                self.stick.lie = None;
+                return self.stall(n, dci, ptr, len, is_in);
+            } else {
+                assert_eq!(data.len(), 31, "a command wrapper");
+                self.stick_command(&data);
+            }
+            return self.xfer_event(n, ptr, 0, CC_SUCCESS, dci);
+        }
+        match self.stick.phases.pop_front() {
+            Some(Phase::Data(d) | Phase::Status(d)) => {
+                let m = d.len().min(len as usize);
+                for (i, b) in d[..m].iter().enumerate() {
+                    unsafe { ((buf as usize + i) as *mut u8).write_volatile(*b) };
+                }
+                let code = if m < len as usize {
+                    CC_SHORT_PACKET
+                } else {
+                    CC_SUCCESS
+                };
+                self.xfer_event(n, ptr, len - m as u32, code, dci);
+            }
+            Some(Phase::Stall) => self.stall(n, dci, ptr, len, is_in),
+            Some(Phase::Hang) | None => self.stick.pending = Some((dci, ptr, buf, len)),
+        }
+    }
+
+    fn stall(&mut self, n: usize, dci: u8, ptr: u64, len: u32, is_in: bool) {
+        self.stick.halted[is_in as usize] = true;
+        wr32(self.ep_state(n, dci), 2);
+        self.xfer_event(n, ptr, len, CC_STALL, dci);
+    }
+
+    fn stick_command(&mut self, cbw: &[u8]) {
+        let word = |i: usize| u32::from_le_bytes(cbw[i..i + 4].try_into().unwrap());
+        assert_eq!(word(0), 0x4342_5355);
+        let (tag, len, cdb) = (word(4), word(8), &cbw[15..]);
+        let lie = self.stick.lie;
+        self.stick.opcodes.push(cdb[0]);
+        if lie == Some(Lie::Mute) {
+            return;
+        }
+        let lba = u32::from_be_bytes(cdb[2..6].try_into().unwrap()) as usize;
+        let (data, status) = match cdb[0] {
+            0x12 => {
+                let mut d = vec![0u8; 36];
+                d[0] = if lie == Some(Lie::NotDisk) { 5 } else { 0 };
+                d[8..16].copy_from_slice(b"QEMU\x1b[2J");
+                d[16..32].copy_from_slice(b"HARDDISK        ");
+                if lie == Some(Lie::ShortInquiry) {
+                    d.truncate(20);
+                }
+                (d, 0)
+            }
+            0x00 => {
+                let attention = std::mem::take(&mut self.stick.attention);
+                let bad = attention || lie == Some(Lie::NeverReady);
+                self.stick.sense = if bad { 6 } else { 0 };
+                (vec![], bad as u8)
+            }
+            0x03 => {
+                let mut d = vec![0u8; 18];
+                (d[0], d[2]) = (0x70, self.stick.sense);
+                (d, 0)
+            }
+            0x25 => {
+                let last = match lie {
+                    Some(Lie::LastLba(l)) => l,
+                    _ => (DISK_BYTES / 512 - 1) as u32,
+                };
+                let bytes = match lie {
+                    Some(Lie::BlockBytes(b)) => b,
+                    _ => 512,
+                };
+                ([last.to_be_bytes(), bytes.to_be_bytes()].concat(), 0)
+            }
+            0x28 => return self.stick_read(tag, len, lba * 512),
+            0x2A => {
+                assert_eq!(len, 4096);
+                self.stick.expect_out = Some((lba * 512, tag));
+                return;
+            }
+            0x35 => (vec![], 0),
+            other => panic!("unexpected SCSI command {other:#x}"),
+        };
+        let residue = len - data.len() as u32;
+        if len > 0 {
+            self.stick.phases.push_back(Phase::Data(data));
+        }
+        self.stick
+            .phases
+            .push_back(Phase::Status(csw(tag, residue, status)));
+    }
+
+    fn stick_read(&mut self, tag: u32, len: u32, start: usize) {
+        let data = self.stick.bytes[start..start + len as usize].to_vec();
+        let mut status = csw(tag, 0, 0);
+        let mut data = Phase::Data(data);
+        match self.stick.lie {
+            Some(Lie::Signature) => status[0] ^= 1,
+            Some(Lie::Tag) => status[4] ^= 1,
+            Some(Lie::Residue) => status = csw(tag, len + 1, 0),
+            Some(Lie::PhaseStatus) => status[12] = 2,
+            Some(Lie::ShortCsw) => status.truncate(12),
+            Some(Lie::ShortData) => data = Phase::Data(vec![0; 100]),
+            Some(Lie::Fails(key)) => {
+                self.stick.sense = key;
+                (data, status) = (Phase::Data(vec![]), csw(tag, len, 1));
+            }
+            Some(Lie::StallData) => (data, status) = (Phase::Stall, csw(tag, len, 0)),
+            Some(Lie::Hang | Lie::Late | Lie::Dead) => data = Phase::Hang,
+            Some(Lie::UnplugOnRead) => {
+                let p = self.f.stick_port.unwrap();
+                return self.unplug(p);
+            }
+            _ => {}
+        }
+        self.stick.phases.push_back(data);
+        if self.stick.lie == Some(Lie::StallStatusOnce) {
+            self.stick.lie = None;
+            self.stick.phases.push_back(Phase::Stall);
+        }
+        self.stick.phases.push_back(Phase::Status(status));
+    }
+}
+
+fn csw(tag: u32, residue: u32, status: u8) -> Vec<u8> {
+    let mut c = 0x5342_5355u32.to_le_bytes().to_vec();
+    c.extend(tag.to_le_bytes());
+    c.extend(residue.to_le_bytes());
+    c.push(status);
+    c
 }
 
 #[derive(Clone)]
@@ -739,6 +1083,8 @@ impl NvmeRegs for SimRegs {
                 let n = (x - DB) / 4;
                 if v == 1 {
                     s.control(n);
+                } else if s.is_stick(n) {
+                    s.stick_doorbell(n, v as u8);
                 } else if v as u8 == s.dev[n].intr_dci {
                     if s.is_mouse(n) {
                         s.deliver_mouse();
@@ -898,8 +1244,8 @@ fn scratchpad_pages_are_provided_and_registered() {
         ..Default::default()
     });
     // dcbaa, 3 scratchpads, command ring, event ring, then five frames for each of the four banks
-    // (being enumerated, hub, keyboard, mouse).
-    assert_eq!(x.dma_regions(), 26);
+    // (being enumerated, hub, keyboard, mouse, stick), and the stick's bulk-OUT ring and block.
+    assert_eq!(x.dma_regions(), 33);
     assert!(x.dma_gate_refuses_unregistered());
 }
 
@@ -1736,4 +2082,300 @@ fn a_keyboard_and_a_mouse_behind_the_hub_go_with_it() {
     settle(&mut input);
     assert!(!input.is_bound() && !input.has_mouse());
     assert_eq!(regs.0.borrow().slots, 0);
+}
+
+// --- A USB disk (REQ-DRV-035, ADR-307) ----------------------------------------------------------
+
+const STICK: UsbNotice = UsbNotice::StickAttached {
+    port: 3,
+    hub_port: 0,
+};
+const STICK_GONE: UsbNotice = UsbNotice::StickDetached {
+    port: 3,
+    hub_port: 0,
+};
+
+/// A keyboard on root port 1, a mouse on root port 5 and a disk on root port 3.
+fn with_stick(lie: Option<Lie>) -> (Input, SimRegs, Vec<UsbNotice>) {
+    let (mut x, regs) = up(Faults {
+        mouse_port: Some(4),
+        stick_port: Some(2),
+        ..Default::default()
+    });
+    regs.0.borrow_mut().stick.lie = lie;
+    regs.0.borrow_mut().plug(4);
+    regs.0.borrow_mut().plug(2);
+    let kb = unsafe { x.bind_keyboard() }.expect("bound");
+    assert!(kb.is_some(), "the disk does not stop the boot search");
+    let mut input = KeyboardInput::new(x, kb);
+    let notices = settle(&mut input).1;
+    (input, regs, notices)
+}
+
+fn now() -> u64 {
+    CLOCK.with(|c| c.load(Ordering::Relaxed))
+}
+
+/// The keyboard still types, the mouse still moves and the controller is up.
+fn others_work(input: &mut Input, regs: &SimRegs) {
+    regs.press(B);
+    assert_eq!(settle(input).0, b"b");
+    regs.press([0; 8]);
+    settle(input);
+    regs.mouse(&[0, 1, 0]);
+    assert_eq!(pointer(input).len(), 2);
+    assert_eq!(input.failed(), None);
+}
+
+fn read(input: &mut Input, block: u64) -> Result<Vec<u8>, StickError> {
+    let mut b = vec![0; BLOCK_SIZE];
+    input.stick_read(block, &mut b).map(|_| b)
+}
+
+#[test]
+fn a_disk_reports_its_size_and_reads_and_writes_as_a_block_device() {
+    let (mut input, regs, notices) = with_stick(None);
+    assert!(notices.contains(&STICK), "{notices:?}");
+    let f = input.stick().expect("held");
+    assert_eq!((f.block_bytes, f.blocks), (512, 64));
+    assert_eq!(
+        (f.vendor(), f.product()),
+        ("QEMU?[2J", "HARDDISK"),
+        "a control byte is never passed on"
+    );
+    assert_eq!(
+        regs.0.borrow().stick.opcodes,
+        [0x12, 0x00, 0x03, 0x00, 0x25],
+        "nothing is read or written until asked"
+    );
+    let disk = regs.0.borrow().stick.bytes.clone();
+    let frames = || FRAMES.with(|c| c.load(Ordering::Relaxed));
+    let before = (frames(), input.dma_regions());
+    {
+        let mut dev = StickBlocks::new(&mut input);
+        assert_eq!(dev.num_blocks(), 8);
+        let mut b = [0u8; BLOCK_SIZE];
+        // Enough to lap the bulk rings through their link TRBs.
+        for i in 0..400 {
+            dev.read_block(i % 8, &mut b).expect("read");
+            assert_eq!(b[..], disk[i % 8 * BLOCK_SIZE..][..BLOCK_SIZE]);
+        }
+        assert_eq!(dev.read_block(8, &mut b), Err(StorageError::OutOfRange));
+        assert_eq!(
+            dev.read_block(0, &mut b[..512]),
+            Err(StorageError::BadBlockSize)
+        );
+        let w = [0x5A; BLOCK_SIZE];
+        dev.write_block(7, &w).expect("written");
+        dev.flush().expect("flushed");
+        dev.read_block(7, &mut b).expect("read back");
+        assert_eq!(b, w);
+    }
+    assert_eq!((frames(), input.dma_regions()), before);
+    assert_eq!(regs.0.borrow().stick.bytes[..512], disk[..512]);
+    let mut head = [0; 64];
+    let f = input.usb_disk(Some(1), &mut head).expect("usbdisk 1");
+    assert_eq!((f.blocks, &head[..]), (64, &disk[BLOCK_SIZE..][..64]));
+    others_work(&mut input, &regs);
+}
+
+#[test]
+fn a_disk_that_lies_stalls_or_hangs_fails_that_read_and_nothing_else() {
+    let (mut input, regs, _) = with_stick(None);
+    for (lie, want) in [
+        (Lie::Signature, StickError::Status),
+        (Lie::Tag, StickError::Status),
+        (Lie::Residue, StickError::Status),
+        (Lie::PhaseStatus, StickError::Status),
+        (Lie::ShortCsw, StickError::Status),
+        (Lie::ShortData, StickError::Short),
+        (Lie::Fails(3), StickError::Failed(3)),
+        (Lie::StallData, StickError::Short),
+        (
+            Lie::StallCommand,
+            StickError::Usb(XhciError::Transfer(CC_STALL)),
+        ),
+        (Lie::Hang, StickError::Usb(XhciError::Timeout)),
+        (Lie::Late, StickError::Usb(XhciError::Timeout)),
+    ] {
+        regs.0.borrow_mut().stick.lie = Some(lie);
+        let started = now();
+        assert_eq!(read(&mut input, 1), Err(want), "{lie:?}");
+        assert!(now() - started < IO_BUDGET_NS + 1_000_000_000, "{lie:?}");
+        regs.0.borrow_mut().stick.lie = None;
+        others_work(&mut input, &regs);
+        let want = regs.0.borrow().stick.bytes[BLOCK_SIZE..2 * BLOCK_SIZE].to_vec();
+        assert_eq!(read(&mut input, 1), Ok(want), "after {lie:?}");
+    }
+    // A stalled status is asked for once more, and the read stands.
+    regs.0.borrow_mut().stick.lie = Some(Lie::StallStatusOnce);
+    assert!(read(&mut input, 1).is_ok());
+    others_work(&mut input, &regs);
+}
+
+#[test]
+fn a_disk_that_cannot_be_recovered_is_let_go() {
+    for (lie, want) in [
+        (Lie::Dead, StickError::Usb(XhciError::Timeout)),
+        (Lie::UnplugOnRead, StickError::Usb(XhciError::Port)),
+    ] {
+        let (mut input, regs, _) = with_stick(None);
+        regs.0.borrow_mut().stick.lie = Some(lie);
+        assert_eq!(read(&mut input, 0), Err(want), "{lie:?}");
+        assert_eq!(input.stick(), None);
+        assert_eq!(read(&mut input, 0), Err(StickError::Absent));
+        regs.0.borrow_mut().stick = Disk::default();
+        assert!(settle(&mut input).1.contains(&STICK_GONE), "{lie:?}");
+        assert_eq!(regs.0.borrow().slots, 2, "keyboard and mouse only");
+        others_work(&mut input, &regs);
+        regs.0.borrow_mut().plug(2);
+        assert!(settle(&mut input).1.contains(&STICK), "{lie:?}");
+        assert!(read(&mut input, 0).is_ok());
+    }
+}
+
+#[test]
+fn a_disk_pulled_out_between_reads_is_let_go_and_cycles_leak_nothing() {
+    let (mut input, regs, _) = with_stick(None);
+    let frames = || FRAMES.with(|c| c.load(Ordering::Relaxed));
+    let before = (frames(), input.dma_regions());
+    for i in 0..50 {
+        regs.0.borrow_mut().unplug(2);
+        assert_eq!(settle(&mut input).1, [STICK_GONE], "cycle {i}");
+        assert_eq!(regs.0.borrow().slots, 2);
+        regs.0.borrow_mut().stick = Disk::default();
+        regs.0.borrow_mut().plug(2);
+        assert_eq!(settle(&mut input).1, [STICK], "cycle {i}");
+        assert!(read(&mut input, 0).is_ok());
+    }
+    assert_eq!((frames(), input.dma_regions()), before);
+    others_work(&mut input, &regs);
+}
+
+#[test]
+fn a_disk_that_is_no_usable_disk_is_refused_by_name() {
+    for (lie, want) in [
+        (Lie::NotDisk, StickError::NotDisk),
+        (Lie::BlockBytes(2048), StickError::BlockSize),
+        (Lie::BlockBytes(0), StickError::BlockSize),
+        (Lie::LastLba(u32::MAX), StickError::Capacity),
+        (Lie::LastLba(3), StickError::Capacity),
+        (Lie::NeverReady, StickError::NotReady),
+        (Lie::ShortInquiry, StickError::Short),
+        (Lie::Mute, StickError::Usb(XhciError::Timeout)),
+    ] {
+        let started = now();
+        let (mut input, regs, notices) = with_stick(Some(lie));
+        assert!(
+            notices.contains(&UsbNotice::StickRefused {
+                port: 3,
+                hub_port: 0,
+                error: want
+            }),
+            "{lie:?}: {notices:?}"
+        );
+        assert!(
+            now() - started < PROBE_BUDGET_NS + 10_000_000_000,
+            "{lie:?}"
+        );
+        assert_eq!(input.stick(), None);
+        assert_eq!(regs.0.borrow().slots, 2);
+        others_work(&mut input, &regs);
+    }
+}
+
+#[test]
+fn a_disk_behind_the_hub_is_read_and_goes_with_it() {
+    let (mut input, regs) = hubbed(Faults {
+        stick_child: Some(2),
+        ..hub(3)
+    });
+    regs.0.borrow_mut().plug_child(2, HIGH);
+    let notices = settle(&mut input).1;
+    assert!(
+        notices.contains(&UsbNotice::StickAttached {
+            port: 2,
+            hub_port: 2
+        }),
+        "{notices:?}"
+    );
+    assert!(read(&mut input, 0).is_ok());
+    // Pulled from its hub port, and put back.
+    regs.0.borrow_mut().unplug_child(2);
+    settle(&mut input);
+    assert_eq!(input.stick(), None);
+    regs.0.borrow_mut().stick = Disk::default();
+    regs.0.borrow_mut().plug_child(2, HIGH);
+    settle(&mut input);
+    assert!(input.stick().is_some());
+    // The hub goes bad: what is behind it goes too.
+    regs.0.borrow_mut().f.hub_stalls = true;
+    regs.0.borrow_mut().plug_child(3, FULL);
+    settle(&mut input);
+    assert_eq!(input.stick(), None);
+    assert_eq!(regs.0.borrow().slots, 0);
+}
+
+#[test]
+fn a_mouse_leaving_does_not_address_the_held_disk_again() {
+    let (mut input, regs, _) = with_stick(None);
+    let addressed = regs.0.borrow().addressed.len();
+    regs.0.borrow_mut().unplug(4);
+    let notices = settle(&mut input).1;
+    assert!(
+        !notices.contains(&STICK) && !notices.contains(&STICK_GONE),
+        "{notices:?}"
+    );
+    assert_eq!(
+        regs.0.borrow().addressed.len(),
+        addressed,
+        "its port was not reset under it"
+    );
+}
+
+#[test]
+fn a_mass_storage_descriptor_is_read_or_refused() {
+    let good = stick_config();
+    let d = parse_mass_storage(&good).expect("a disk");
+    assert_eq!((d.ep_in, d.ep_out), ((0x81, 512, 0), (0x02, 512, 0)));
+    // SuperSpeed companions give the burst.
+    let mut ss = good[..25].to_vec();
+    ss.extend([6, 0x30, 3, 0, 0, 0]);
+    ss.extend(&good[25..]);
+    ss.extend([6, 0x30, 200, 0, 0, 0]);
+    let d = parse_mass_storage(&ss).expect("a disk");
+    assert_eq!((d.ep_in.2, d.ep_out.2), (3, 15));
+    for (at, value, want) in [
+        (16, 0x62, XhciError::NotKeyboard), // UAS only
+        (25, 0, XhciError::Descriptor),
+        (28, 3, XhciError::NotKeyboard), // the OUT endpoint is not bulk
+        (20, 0x80, XhciError::Descriptor),
+    ] {
+        let mut c = good.clone();
+        c[at] = value;
+        assert_eq!(parse_mass_storage(&c), Err(want), "byte {at}");
+    }
+    assert_eq!(
+        parse_mass_storage(&good[..25]),
+        Err(XhciError::NotKeyboard),
+        "one endpoint is not enough"
+    );
+}
+
+/// A healthy disk is nothing to the boot suite: alone it is the empty-controller skip.
+#[test]
+fn the_boot_suite_passes_over_a_disk() {
+    for (no_device, want) in [(true, 0), (false, 7)] {
+        let regs = SimRegs::new(Faults {
+            no_device,
+            stick_port: Some(2),
+            ..Default::default()
+        });
+        regs.0.borrow_mut().plug(2);
+        let n = unsafe {
+            device_suite::<HostHal, _, _>(regs.clone(), MAP_LEN, &mut |_, ok, _: &str| assert!(ok))
+        };
+        assert_eq!(n, Ok(want));
+        assert_eq!(regs.0.borrow().stick.opcodes, [], "nothing is said to it");
+    }
 }

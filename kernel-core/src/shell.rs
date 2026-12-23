@@ -1005,6 +1005,15 @@ pub trait ShellHost {
     fn input_facts(&self) -> Option<InputFacts> {
         None
     }
+    /// The USB disk held, if any (ADR-307), and into `out` the first bytes of its
+    /// [`BLOCK_SIZE`] block `block` when one is asked for. Nothing is ever written to it.
+    fn usb_disk(
+        &self,
+        _block: Option<u64>,
+        _out: &mut [u8],
+    ) -> Result<crate::xhci::StickFacts, &'static str> {
+        Err("no USB disk")
+    }
     /// The console block device's interrupt-driven waits (ADR-260): (completion interrupts taken,
     /// sleeps waiting for one, sleeps the bounding timer ended instead). `None` when polled.
     fn blk_irq_stats(&self) -> Option<(u64, u64, u64)> {
@@ -1178,6 +1187,9 @@ pub const PASTE_SECRET: &str = "paste refused: a password is being typed";
 /// The most a peer's text the console prints for one `tcp` answer or one `listen` request.
 const NET_TEXT_CAP: usize = 512;
 
+/// Bytes of a USB disk's block `usbdisk BLOCK` shows.
+const USB_DISK_DUMP: usize = 64;
+
 pub const COMMANDS: &[(&str, &str)] = &[
     ("help", "list commands"),
     ("ver", "what this system is, and what it is not"),
@@ -1300,6 +1312,10 @@ pub const COMMANDS: &[(&str, &str)] = &[
         "how often the desktop redraws and polls its devices; HZ (30-1000) sets it and is kept",
     ),
     ("lsblk", "the console's block device geometry"),
+    (
+        "usbdisk [BLOCK]",
+        "a USB disk's size, or the first bytes of one of its blocks; never writes to it",
+    ),
     ("df", "filesystem space, in blocks"),
     ("ls", "every named object"),
     ("find PREFIX", "names beginning with PREFIX"),
@@ -4178,6 +4194,49 @@ pub fn execute_as<H: ShellHost, D: BlockDevice>(
                     bound
                 ),
                 None => out("completions: polled\n"),
+            }
+        }
+        "usbdisk" => {
+            if !authorize(host, role, ShellAction::Inspect, out) {
+                return Outcome::Continue;
+            }
+            let arg = rest.trim();
+            let block = arg.parse::<u64>().ok();
+            if !arg.is_empty() && block.is_none() {
+                out("usage: usbdisk [BLOCK]");
+                return Outcome::Continue;
+            }
+            let mut head = [0u8; USB_DISK_DUMP];
+            match host.usb_disk(block, &mut head) {
+                Err(why) => outf!(out, "usbdisk: {}", why),
+                Ok(f) => match block {
+                    None => outf!(
+                        out,
+                        "usbdisk: {} {}, {} blocks of {} bytes = {} KiB; not mounted",
+                        f.vendor(),
+                        f.product(),
+                        f.blocks,
+                        f.block_bytes,
+                        f.bytes() / 1024
+                    ),
+                    // Hex only: the bytes are a stranger's.
+                    Some(block) => {
+                        for (row, chunk) in head.chunks(16).enumerate() {
+                            let mut hex = crate::linebuf::LineBuf::<48>::new();
+                            for b in chunk {
+                                let _ =
+                                    core::fmt::Write::write_fmt(&mut hex, format_args!("{b:02x} "));
+                            }
+                            outf!(
+                                out,
+                                "usbdisk: block {} +{:02x}: {}",
+                                block,
+                                row * 16,
+                                hex.as_str()
+                            );
+                        }
+                    }
+                },
             }
         }
         "df" => {

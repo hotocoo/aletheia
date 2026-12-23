@@ -61,7 +61,6 @@ static ONLINE_MASK: AtomicUsize = AtomicUsize::new(0);
 /// The hartid (from a0) and `tp` observed by each secondary (per-hart identity proof).
 static SEEN_HARTID: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(u64::MAX) }; MAX_CPUS];
 static SEEN_TP: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(u64::MAX) }; MAX_CPUS];
-/// Secondaries that reached the final parking loop.
 
 /// Phase gate — the boot hart advances it; secondaries wait on it.
 static PHASE: AtomicU32 = AtomicU32::new(0);
