@@ -13,6 +13,10 @@
 #   cut.aletheia.test    TC set (truncated)                -> "cut its answer short"
 #   loop.aletheia.test   an answer whose name points at itself -> "names are malformed"
 #
+# And a PROGRAM handed a name (ADR-313): `run dial aletheia.test:PORT` is looked up and reaches a
+# TCP peer on this host at the address found; a name that does not exist, or a forged answer, starts
+# nothing.
+#
 # Then one real question through QEMU's own resolver (10.0.2.3, forwarding to this host's), which
 # SKIPs by name on a host that cannot resolve at all - never a silent pass.
 set -uo pipefail
@@ -92,9 +96,50 @@ if [ -z "$PEER_PORT" ]; then
   echo "DNS-E2E: FAIL (the stub never opened a port)"; cat "$PEER_LOG"; kill "$PEER_PID" 2>/dev/null; exit 1
 fi
 echo "==> the DNS stub answers on 127.0.0.1:$PEER_PORT (the guest asks 10.0.2.2:$PEER_PORT)"
+# The peer a program dials by name: it prints what each caller sent and answers it.
+TCP_LOG="$(mktemp)"
+TCP_PORT_FILE="$(mktemp)"
+TCP_PY="$(mktemp)"
+cat > "$TCP_PY" <<'PYSRC'
+import socket, sys, threading
+
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.bind(("127.0.0.1", 0))
+srv.listen(8)
+open(sys.argv[1], "w").write(str(srv.getsockname()[1]))
+srv.settimeout(900)
+
+def serve(conn):
+    conn.settimeout(30)
+    try:
+        data = conn.recv(1024)
+        print("peer received:", data, flush=True)
+        conn.sendall(b"peer-saw:" + data)
+    except Exception as exc:
+        print("peer error:", exc, flush=True)
+    conn.close()
+
+while True:
+    try:
+        conn, _ = srv.accept()
+    except socket.timeout:
+        break
+    threading.Thread(target=serve, args=(conn,), daemon=True).start()
+PYSRC
+python3 "$TCP_PY" "$TCP_PORT_FILE" > "$TCP_LOG" 2>&1 &
+TCP_PID=$!
+TCP_PORT=""
+for _ in $(seq 1 50); do
+  TCP_PORT="$(cat "$TCP_PORT_FILE" 2>/dev/null)"
+  [ -n "$TCP_PORT" ] && break
+  sleep 0.2
+done
+if [ -z "$TCP_PORT" ]; then
+  echo "DNS-E2E: FAIL (the TCP peer never opened a port)"; cat "$TCP_LOG"; kill "$PEER_PID" "$TCP_PID" 2>/dev/null; exit 1
+fi
 cleanup() {
-  kill "$PEER_PID" 2>/dev/null
-  rm -f "$PORT_FILE" "$PEER_PY"
+  kill "$PEER_PID" "$TCP_PID" 2>/dev/null
+  rm -f "$PORT_FILE" "$PEER_PY" "$TCP_PORT_FILE" "$TCP_PY" "$TCP_LOG"
 }
 trap cleanup EXIT
 
@@ -166,10 +211,22 @@ check_transcript() {
   grep -q "gateway 10\.0\.2\.2 (dhcp bound)" <<<"$log" || { echo "  FAIL [$label] net did not show a bound lease"; bad=1; }
   grep -q "  lease: [1-9][0-9]* s left" <<<"$log" || { echo "  FAIL [$label] net did not show the time left"; bad=1; }
   grep -q "stub query: aletheia.test" "$PEER_LOG" || { echo "  FAIL [$label] the stub never saw the query"; bad=1; }
+  # A program handed a name (ADR-313). The peer log is shared by the legs: one more per leg.
+  grep -q "run: aletheia.test is 10.0.2.2" <<<"$log" || { echo "  FAIL [$label] the typed name was not looked up"; bad=1; }
+  grep -q "peer-saw:hello-by-name" <<<"$log" || { echo "  FAIL [$label] the program did not reach the peer by name"; bad=1; }
+  [ "$(grep -c "peer received: b'hello-by-name" "$TCP_LOG")" -gt "$NAMED_SEEN" ] \
+    || { echo "  FAIL [$label] the peer never received the program's line"; bad=1; }
+  NAMED_SEEN="$(grep -c "peer received: b'hello-by-name" "$TCP_LOG")"
+  grep -q "run refused: nx.aletheia.test: the server says that name does not exist" <<<"$log" \
+    || { echo "  FAIL [$label] a name that does not exist was not refused"; bad=1; }
+  grep -q "run refused: spoof.aletheia.test: the answer is to someone else" <<<"$log" \
+    || { echo "  FAIL [$label] a forged answer was not refused"; bad=1; }
+  grep -q "peer received: b'must-not-run" "$TCP_LOG" && { echo "  FAIL [$label] a refused run reached the peer"; bad=1; }
   [ "$bad" -eq 0 ] || fail=1
   return $bad
 }
 
+NAMED_SEEN=0
 SESSION_CMDS=(
   "resolve aletheia.test 10.0.2.2 $PEER_PORT"
   "resolve www.aletheia.test 10.0.2.2 $PEER_PORT"
@@ -181,6 +238,10 @@ SESSION_CMDS=(
   "resolve $REAL_NAME"
   "net renew"
   "net"
+  "nameserver 10.0.2.2 $PEER_PORT"
+  "run dial aletheia.test:$TCP_PORT hello-by-name"
+  "run dial nx.aletheia.test:$TCP_PORT must-not-run"
+  "run dial spoof.aletheia.test:$TCP_PORT must-not-run"
   "halt"
 )
 

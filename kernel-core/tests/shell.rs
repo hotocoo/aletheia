@@ -764,6 +764,106 @@ fn trust_by_name_asks_the_nameserver_but_never_for_a_blocked_host() {
     );
 }
 
+/// ADR-313: a typed name is looked up before the program starts, once, and only for `run` by an
+/// operator who may write; a name that does not resolve starts nothing.
+#[test]
+fn a_typed_name_is_resolved_before_the_program_starts() {
+    struct Host {
+        asked: std::cell::RefCell<Vec<String>>,
+        writes: bool,
+    }
+    impl ShellHost for Host {
+        fn arch(&self) -> &str {
+            "name-host"
+        }
+        fn uptime_ns(&self) -> u64 {
+            1
+        }
+        fn free_frames(&self) -> usize {
+            1
+        }
+        fn total_frames(&self) -> usize {
+            1
+        }
+        fn privilege(&self) -> u64 {
+            1
+        }
+        fn authorize(&self, action: ShellAction) -> bool {
+            self.writes || action != ShellAction::Write
+        }
+        fn dns_resolve(
+            &self,
+            _server: [u8; 4],
+            _port: u16,
+            name: &[u8],
+        ) -> Result<kernel_core::dns::Resolved, &'static str> {
+            self.asked
+                .borrow_mut()
+                .push(String::from_utf8_lossy(name).into_owned());
+            if name == b"nowhere.test" {
+                return Err("the server says that name does not exist");
+            }
+            Ok(kernel_core::dns::Resolved {
+                addrs: [[10, 0, 2, 9], [0; 4], [0; 4], [0; 4]],
+                count: 1,
+                dropped: 0,
+                ttl: 60,
+                cnames: 0,
+            })
+        }
+    }
+    let mut dev = device();
+    Filesystem::format(&mut dev).unwrap();
+    let mut fs = Filesystem::mount(&mut dev).unwrap();
+    fs.create(&mut dev, "p", b"not a program").unwrap();
+    let mut say = |line: &str, writes: bool| {
+        let host = Host {
+            asked: Default::default(),
+            writes,
+        };
+        let mut log = String::new();
+        shell::execute(
+            line,
+            &host,
+            &mut fs,
+            &mut dev,
+            &[],
+            &mut kernel_core::browser::Navigator::new(),
+            &mut |s| log.push_str(s),
+        );
+        (host.asked.into_inner(), log)
+    };
+    let started = "cannot start a program";
+    let (asked, log) = say("run p hi good.test:80 other.test:81", true);
+    assert_eq!(asked, ["good.test"]);
+    assert!(log.contains("run: good.test is 10.0.2.9"), "{log}");
+    assert!(log.contains(started), "{log}");
+    let (asked, log) = say("run p nowhere.test:80", true);
+    assert_eq!(asked, ["nowhere.test"]);
+    assert!(
+        log.contains("run refused: nowhere.test: the server says"),
+        "{log}"
+    );
+    assert!(!log.contains(started), "{log}");
+    // A line that fits with the name is refused when the longer address no longer does.
+    let long = format!("run p a.b:1 {}", "x".repeat(250));
+    let (_, log) = say(&long, true);
+    assert!(log.contains("run refused: with a.b's address"), "{log}");
+    assert!(!log.contains(started), "{log}");
+    // Nothing is asked: an address or a port first, a mistyped address, a word with no dot or no
+    // port, a `start`.
+    for line in [
+        "run p 10.0.2.2:80 good.test:80",
+        "run p :80 good.test:80",
+        "run p 10.0.2.999:80",
+        "run p notes:1 good.test good.test:0",
+        "start p good.test:80",
+    ] {
+        assert_eq!(say(line, true).0, Vec::<String>::new(), "{line}");
+    }
+    assert!(say("run p good.test:80", false).0.is_empty());
+}
+
 /// ADR-180: a line that ends in a lone ESC (or an unfinished `ESC [`) still ends at its Enter, and
 /// the next line runs. The live console fuzz found the first case eating the CR.
 #[test]

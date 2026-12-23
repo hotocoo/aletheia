@@ -2357,6 +2357,67 @@ fn reach(word: &str) -> Option<crate::progsock::Reach> {
     Some(Reach::Dial(Destination { ip, port }))
 }
 
+/// A word `NAME:PORT` (ADR-313): a hostname with a dot whose last label has a letter, so that
+/// neither a mistyped address nor `key:1` is ever asked about.
+fn named_destination(word: &str) -> Option<(&str, u16)> {
+    let (name, port) = word.split_once(':')?;
+    let port = port.parse::<u16>().ok().filter(|&p| p != 0)?;
+    let (_, last) = name.rsplit_once('.')?;
+    (last.bytes().any(|b| b.is_ascii_alphabetic()) && crate::dns::name_is_askable(name.as_bytes()))
+        .then_some((name, port))
+}
+
+/// The line a run is handed (ADR-313): when the first word that grants the network names a host,
+/// that word with the host's first address in the name's place, written into `line`; otherwise
+/// `args` itself. `None`, having said why, when the run must not start.
+fn resolve_typed<'a, const N: usize>(
+    host: &dyn ShellHost,
+    (server, server_port): ([u8; 4], u16),
+    args: &'a str,
+    line: &'a mut crate::linebuf::LineBuf<N>,
+    out: &mut dyn FnMut(&str),
+) -> Option<&'a str> {
+    let first = args
+        .split_whitespace()
+        .find(|w| reach(w).is_some() || named_destination(w).is_some());
+    let Some((word, (name, port))) = first.and_then(|w| Some((w, named_destination(w)?))) else {
+        return Some(args);
+    };
+    let found = host.dns_resolve(server, server_port, name.as_bytes());
+    let [a, b, c, d] = match found.as_ref().map(|f| f.addresses().first()) {
+        Ok(Some(&ip)) => ip,
+        Ok(None) => {
+            outf!(out, "run refused: {}: no address", name);
+            return None;
+        }
+        Err(why) => {
+            outf!(out, "run refused: {}: {}", name, why);
+            return None;
+        }
+    };
+    // `word` is a slice of `args`.
+    let at = word.as_ptr() as usize - args.as_ptr() as usize;
+    let _ = core::fmt::Write::write_fmt(
+        line,
+        format_args!(
+            "{}{a}.{b}.{c}.{d}:{port}{}",
+            &args[..at],
+            &args[at + word.len()..]
+        ),
+    );
+    if line.truncated() {
+        outf!(
+            out,
+            "run refused: with {}'s address the line is over {} bytes",
+            name,
+            N
+        );
+        return None;
+    }
+    outf!(out, "run: {} is {a}.{b}.{c}.{d}", name);
+    Some(line.as_str())
+}
+
 /// The namespace as the background jobs see it between two lines of the console (ADR-300): they
 /// read what a foreground program reads, and write only through what `start` handed them, only
 /// while the operator who started them is the one at this console.
@@ -3093,6 +3154,18 @@ pub fn execute_as<H: ShellHost, D: BlockDevice>(
                 match fs.read(dev, name) {
                     Ok(bytes) => {
                         let may_write = authorize(host, role, ShellAction::Write, &mut |_| {});
+                        // A typed name is looked up before the program starts (ADR-313), and only
+                        // for an operator who could have typed the `resolve` themselves.
+                        let mut looked_up =
+                            crate::linebuf::LineBuf::<{ crate::elf::MAX_ARGS }>::new();
+                        let args = if may_write {
+                            match resolve_typed(host, nav.nameserver, args, &mut looked_up, out) {
+                                Some(line) => line,
+                                None => return Outcome::Continue,
+                            }
+                        } else {
+                            args
+                        };
                         let named = if may_write { args } else { "" };
                         let mut services = RunServices::new(fs, dev, role, user, named)
                             .with_net(host.program_net());
