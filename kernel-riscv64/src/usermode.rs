@@ -1958,14 +1958,19 @@ pub fn cores_selftest() -> Result<u32, (u32, &'static str)> {
         "cores: programs run on several harts give back every frame and heap byte"
     );
     crate::trap::init();
-    // The same sources and vector as before the first round, and no timer left to end a `wfi`
-    // (one the firmware left pending before the first round is not the kernel's).
-    let unchanged = idle.zip(idle_states()).is_some_and(|(before, after)| {
-        before
-            .iter()
-            .zip(&after)
-            .all(|(b, a)| (b.0, b.1) == (a.0, a.1) && a.2 == 0)
+    // The same sources and vector as before the first round, and no timer pending then or now,
+    // whether or not a hart took a program: which harts do is chance.
+    let now = idle_states();
+    let unchanged = idle.zip(now).is_some_and(|(before, after)| {
+        before == after && after.iter().all(|&(_, _, timer)| timer == 0)
     });
+    if !unchanged {
+        kprintln!(
+            "  [usersmp] (sie, stvec, timer) by hart, before {:x?}",
+            idle
+        );
+        kprintln!("  [usersmp] (sie, stvec, timer) by hart, after  {:x?}", now);
+    }
     check!(
         unchanged,
         "cores: every hart is back in the crew, idling with the same interrupt sources, vector and timer"

@@ -62,7 +62,6 @@ static ONLINE_MASK: AtomicUsize = AtomicUsize::new(0);
 static SEEN_HARTID: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(u64::MAX) }; MAX_CPUS];
 static SEEN_TP: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(u64::MAX) }; MAX_CPUS];
 /// Secondaries that reached the final parking loop.
-static PARKED: AtomicUsize = AtomicUsize::new(0);
 
 /// Phase gate — the boot hart advances it; secondaries wait on it.
 static PHASE: AtomicU32 = AtomicU32::new(0);
@@ -224,6 +223,9 @@ fn crew_sleep(ready: &dyn Fn() -> bool) {
 fn crew_enlist() {
     // SAFETY: sets one enable bit in this hart's own `sie`.
     unsafe { asm!("csrs sie, {v}", v = in(reg) SIP_SSIP, options(nomem, nostack)) };
+    // The firmware starts a hart with its timer pending. Withdrawn here, so that a hart idles the
+    // same whether or not it ever takes a program (ADR-315).
+    sbi::set_timer(u64::MAX);
 }
 
 /// A core took a part of a product and never finished it: the answer cannot be completed, and the
@@ -385,7 +387,6 @@ pub extern "C" fn ksecondary(hartid: u64) -> ! {
     SEEN_MAP_B[hart].store(reread_val, Ordering::SeqCst);
     DONE_SHOOTDOWN.fetch_add(1, Ordering::SeqCst);
 
-    PARKED.fetch_add(1, Ordering::SeqCst);
     crew_enlist();
     CREW.serve(|| true);
     loop {
@@ -722,8 +723,8 @@ pub fn selftest() -> Result<u32, (u32, &'static str)> {
     // 22 — the machine is still coherent: every secondary parked, nothing regressed.
     PHASE.store(7, Ordering::SeqCst);
     check!(
-        wait_until(deadline_after(5), || PARKED.load(Ordering::SeqCst)
-            == secondaries)
+        // In the crew, not only past the suite: what runs next counts on every hart (ADR-315).
+        wait_until(deadline_after(5), || CREW.processors() == secondaries + 1)
             && ONLINE_MASK.load(Ordering::SeqCst) == started_mask
             && SHARED_COUNTER.load(Ordering::SeqCst) == (secondaries + 1) * COUNTER_ROUNDS,
         "smp: all secondaries parked; online mask + counters stable"
