@@ -29,7 +29,7 @@ hr() { printf '=================================================================
 step() { hr; echo "==> $1"; hr; }
 
 step "[1] formatting — cargo fmt --check"
-for c in "${CRATES[@]}"; do
+for c in "${CRATES[@]}" userland; do
   [ -f "$c/Cargo.toml" ] || continue
   if cargo fmt --manifest-path "$c/Cargo.toml" --all -- --check >/dev/null 2>&1; then
     echo "  PASS fmt: $c"

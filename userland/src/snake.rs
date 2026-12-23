@@ -63,7 +63,11 @@ pub unsafe extern "C" fn _start(args: *const u8, len: usize) -> ! {
         for i in 0..100_000u64 {
             x = core::hint::black_box(x ^ i);
         }
-        sys::exit(if sys::clock_ns() > first && x != u64::MAX { 1 } else { 0 });
+        sys::exit(if sys::clock_ns() > first && x != u64::MAX {
+            1
+        } else {
+            0
+        });
     }
     // SAFETY: single-threaded program; nothing else touches these globals.
     let (frame, body) = unsafe {
@@ -117,8 +121,7 @@ pub unsafe extern "C" fn _start(args: *const u8, len: usize) -> ! {
         let next = (nx as u8, ny as u8);
         let ate = next == food;
         let tail_moves = if ate { 0 } else { 1 };
-        let hit_self =
-            (0..len - tail_moves).any(|i| body[(head + MAX_LEN - i) % MAX_LEN] == next);
+        let hit_self = (0..len - tail_moves).any(|i| body[(head + MAX_LEN - i) % MAX_LEN] == next);
         if hit_wall || hit_self {
             // Show the crash for a moment, then end with the score.
             sys::sleep_ns(4 * STEP_NS);
@@ -131,7 +134,10 @@ pub unsafe extern "C" fn _start(args: *const u8, len: usize) -> ! {
             score += 1;
             // New food on a free cell inside the wall.
             loop {
-                let f = ((1 + rng.next(COLS - 2)) as u8, (1 + rng.next(ROWS - 2)) as u8);
+                let f = (
+                    (1 + rng.next(COLS - 2)) as u8,
+                    (1 + rng.next(ROWS - 2)) as u8,
+                );
                 if !(0..len).any(|i| body[(head + MAX_LEN - i) % MAX_LEN] == f) {
                     food = f;
                     break;

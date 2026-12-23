@@ -101,7 +101,12 @@ pub unsafe extern "C" fn _start(args: *const u8, len: usize) -> ! {
                 sys::Input::Key(b'q') => sys::exit(clicked.map_or(113, |x| 1000 + x as u64)),
                 sys::Input::Key(b'a') => push = push.wrapping_sub(8),
                 sys::Input::Key(b'd') => push = push.wrapping_add(8),
-                sys::Input::Pointer { x, click: true, held: true, .. } => {
+                sys::Input::Pointer {
+                    x,
+                    click: true,
+                    held: true,
+                    ..
+                } => {
                     clicked = Some(x);
                     // Park the bar under the click: the bar sits at 4 + (tick + push) % (W - 12).
                     let at = x.saturating_sub(4) % (W - 12);
