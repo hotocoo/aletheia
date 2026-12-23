@@ -273,7 +273,6 @@ def press(*ks):
     chord(True,list(ks)); chord(False,list(reversed(ks)))
 def typed(text):
     for c in text: press('ret' if c=='\n' else c)
-# `start`, not `run`: a blocking run's slice budget would end an editor in seconds.
 n0=len(txt()); serial('start edit memo','running in the background')
 time.sleep(3)
 typed('helo'); press('left'); typed('l'); press('end'); typed('\nwrld'); press('home'); press('right'); typed('o')
@@ -296,6 +295,21 @@ assert wait_from(n0,'aletheia>',30)
 got=txt()[n0:].replace('\r','')
 print(f'cat memo: {got!r}')
 assert '\nhyellos\nworlds\n' in got, 'the saved object is not what was typed'
+# A blocking run a person is using outlives the budgets (ADR-328): the editor sits idle past the
+# 60 s sleep budget, on the guest's own clock, then still has its text and saves it.
+def guest_secs():
+    n=len(txt()); s.sendall(b'uptime\r'); assert wait_from(n,'aletheia>',30)
+    return int(re.search(r'\((\d+) ns since boot',txt()[n:]).group(1))//10**9
+before=guest_secs()
+n0=len(txt()); serial('run edit memo2','a blocking run is on')
+time.sleep(3); typed('ab'); time.sleep(100)
+typed('c'); press('ctrl','s'); time.sleep(1); press('ctrl','q')
+assert wait_from(n0,'edit exited with status 3',60), 'run edit did not survive the idle: '+txt()[n0:][-300:]
+idled=guest_secs()-before
+assert idled>80, f'only {idled} guest seconds passed: not past the old budget'
+n0=len(txt()); s.sendall(b'cat memo2\r'); assert wait_from(n0,'aletheia>',30)
+assert '\nabc\n' in txt()[n0:].replace('\r',''), 'the blocking editor lost text: '+txt()[n0:][-300:]
+print(f'run edit kept its text over {idled} guest seconds: PASS')
 print('DESKTOP LIVE E2E: PASS')
 PY
   kill -9 "$pid" 2>/dev/null || true; trap - RETURN EXIT; rm -f "$qmp" "$ser"

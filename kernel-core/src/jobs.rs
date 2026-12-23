@@ -71,6 +71,14 @@ impl Nap {
     pub fn over_run_budget(&self) -> bool {
         self.slept_ns > RUN_SLEEP_BUDGET_NS
     }
+
+    /// Whether a blocking run gives this program up (ADR-328); `out_of_turns` is the target's
+    /// verdict on its slice and return budgets. A program that has slept waits on someone, so
+    /// where an operator was told Ctrl-C ends the run (`attended`) it is theirs to end. One that
+    /// never sleeps is a runaway, and every program of an unattended run stays bounded.
+    pub fn abandoned(&self, attended: bool, out_of_turns: bool) -> bool {
+        !(attended && self.slept_ns > 0) && (out_of_turns || self.over_run_budget())
+    }
 }
 
 /// The next program of a blocking run (ADR-287): every sleeper that is due goes back to `policy`
@@ -386,6 +394,20 @@ impl<S, F: Fn(&S) -> u64> ReclaimOps for TakeOps<'_, S, F> {
 mod tests {
     use super::*;
     use alloc::vec::Vec;
+
+    #[test]
+    fn only_a_program_that_waits_in_an_attended_run_outlives_its_budgets() {
+        let spinner = Nap::default();
+        assert!(spinner.abandoned(true, true) && spinner.abandoned(false, true));
+        assert!(!spinner.abandoned(true, false) && !spinner.abandoned(false, false));
+        let mut waiter = Nap::default();
+        waiter.sleep(0, 1);
+        assert!(!waiter.abandoned(true, true), "slices or returns spent");
+        assert!(waiter.abandoned(false, true), "no operator: bounded");
+        waiter.sleep(0, RUN_SLEEP_BUDGET_NS);
+        assert!(!waiter.abandoned(true, false), "sleep budget spent");
+        assert!(waiter.abandoned(false, false));
+    }
 
     #[test]
     fn jobs_take_turns_in_place_order_and_a_taken_one_leaves() {

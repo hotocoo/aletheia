@@ -1959,7 +1959,7 @@ fn run_slice(
         high
     };
     resident::observe_schedule();
-    slot.run.slices += 1;
+    slot.run.slices = slot.run.slices.saturating_add(1);
     // SAFETY: single-threaded; the slice is over.
     let (preempted, status, exited) = unsafe {
         *addr_of_mut!(CURRENT_TASK) = high;
@@ -1967,7 +1967,7 @@ fn run_slice(
         (s.preempted, s.last_magic, s.exited)
     };
     if preempted {
-        slot.run.preempted += 1;
+        slot.run.preempted = slot.run.preempted.saturating_add(1);
     }
     if supervisor().terminated() != dead_before {
         // The supervisor terminated it for a fault: the slice was its last (ADR-202).
@@ -2188,7 +2188,7 @@ fn run_programs(
     // meanwhile (ADR-287).
     // The operator's Ctrl-C ends the whole run (ADR-293).
     let mut stopped = false;
-    crate::conirq::watch_interrupt(true);
+    let attended = crate::conirq::watch_interrupt(true);
     while let Some(id) = kernel_core::jobs::next_awake(
         &mut policy,
         &mut slots,
@@ -2200,13 +2200,12 @@ fn run_programs(
             stopped
         },
     ) {
-        dispatched += 1;
+        dispatched = dispatched.saturating_add(1);
         let slot = &mut slots[id.0 as usize];
         slot.run.ended_at = dispatched;
         let ended = run_slice(slot, root_main, services);
-        let spent = slot.run.preempted >= budget
-            || slot.run.slices >= PROGRAM_DISPATCHES
-            || slot.nap.over_run_budget();
+        let turns = slot.run.preempted >= budget || slot.run.slices >= PROGRAM_DISPATCHES;
+        let spent = slot.nap.abandoned(attended, turns);
         // Ended, or its budget spent (abandoned): the others keep their turns either way.
         if let Some(outcome) = ended.or(spent.then_some(Outcome::Evicted)) {
             // Nothing is waited for on a program that is over.

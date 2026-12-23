@@ -1,8 +1,8 @@
 //! `edit NAME` (ADR-320): a text editor in its own desktop window. Type, move with the arrows,
 //! Home, End, Page Up and Page Down, or click; Ctrl+S saves and Ctrl+Q quits (twice when there are
-//! unsaved changes). The object is replaced whole (ADR-286) and only when saved. Use
-//! `start edit NAME`: a `run` is bounded (64 timer slices, ADR-201; 60 s asleep, ADR-287) and ends
-//! the editor with its unsaved text.
+//! unsaved changes). The object is replaced whole (ADR-286) and only when saved. It sleeps while
+//! nothing is typed, so at a live console neither `run` budget ends it (ADR-328); a `run` no
+//! operator can Ctrl-C is still bounded.
 #![no_std]
 #![no_main]
 

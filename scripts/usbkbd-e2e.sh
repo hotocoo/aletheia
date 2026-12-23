@@ -270,8 +270,6 @@ def interrupts(name):
     press('ctrl', 'c')
     ended = on and wait_new(mark, 'interrupted by the operator')
     check(ended, name)
-    if not ended:
-        wait_new(mark, 'draw exited')  # the sleep budget ends it, so later steps still run
 def mouse_select():
     # QEMU gives pointer events to one handler: name the USB mouse, or the tablet takes the buttons.
     mice = cmd({'execute': 'query-mice'})['return']

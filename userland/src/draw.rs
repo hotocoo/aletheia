@@ -6,7 +6,7 @@
 //! count; given `poll` it asks for input once and exits 7 if refused (no window), else 8.
 //! Given `colour` it draws the same scene in colour (ADR-218): red, green and blue bands with a
 //! white frame and bar. Given `nap` it opens no window and only sleeps, so a blocking
-//! run of it stays on until the operator ends it (ADR-303) or the run's sleep budget does.
+//! run of it stays on until the operator ends it (ADR-303); the sleep budget only where none can.
 //! Otherwise it animates until the operator quits it, kills it or closes its
 //! window.
 #![no_std]

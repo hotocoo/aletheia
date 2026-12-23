@@ -425,7 +425,8 @@ press(['ctrl', 'c'])
 ended = on and wait_for('interrupted by the operator', timeout=30)
 check(ended, 'keyboard: Ctrl-C on the virtio keyboard ends a blocking run from the terminal window')
 if not ended:
-    wait_for('draw exited', timeout=90)  # let the run's sleep budget end it, so later steps run
+    ser.sendall(b'\x03')  # end it over serial (ADR-328: no budget would), so later steps run
+    wait_for('interrupted by the operator', timeout=30)
 chunk, facts6 = run_input()
 term_line = TERM_RE.search(chunk)
 win = WIN_RE.search(chunk)

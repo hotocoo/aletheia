@@ -376,12 +376,13 @@ pub fn dropped() -> u64 {
 ///
 /// SAFETY for all three: the caller is the console's thread with interrupts masked, so the handler
 /// cannot reach the ring meanwhile.
-pub fn watch_interrupt(on: bool) {
+pub fn watch_interrupt(on: bool) -> bool {
     // SAFETY: as above.
     unsafe { (*core::ptr::addr_of_mut!(RING)).watch(on) };
     // Only the live console is told: a boot suite's runs have no operator.
     // SAFETY: written once before interrupts are first enabled.
-    if on && unsafe { ARMED } {
+    let told = on && unsafe { ARMED };
+    if told {
         crate::kprintln!("{}", kernel_core::jobs::RUNNING_NOTICE);
         // The terminal window is told too (ADR-303).
         #[cfg(feature = "interactive")]
@@ -390,6 +391,8 @@ pub fn watch_interrupt(on: bool) {
             crate::desktop::term_write(b"\n");
         }
     }
+    // Whether an operator was told (ADR-328).
+    told
 }
 
 /// Whether the operator typed Ctrl-C since the run began. The device is read here, since its
