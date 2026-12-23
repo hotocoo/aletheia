@@ -46,6 +46,8 @@ worse: a logged-out console is role `Admin` with no user, which ownership does n
   turns; `start_hands_a_job_the_objects_on_its_line` runs the console's `start` and idle loop.
 * Boot suites on the three processors: two new invariants. Of two `probe write` jobs the one handed
   `note` replaces it and the other does not; on a locked console the write is refused.
+* `scripts/console-e2e.sh`: an operator runs `start sort jobsorted` and the console reports the
+  write and the job's end, on the three machines.
 
 ## What this is not
 
@@ -54,6 +56,6 @@ worse: a logged-out console is role `Admin` with no user, which ownership does n
 * **Not revocable by itself.** There is no command that takes a job's names away; `kill` does.
 * **Logout does not end a job.** It keeps running and reading, as before.
 * **A name in a sentence counts**, as for `run` (ADR-286).
-* **No live console step.** No seeded program writes in the background, so the console gates do not
-  drive this; the boot suites and the host tests do.
+* **Write authority is judged at `start`.** Ownership is judged at each write; the operator's own
+  `write` authority is not asked again, only that the operator and role are the same.
 * **A write in the background delays typing** for the length of one journal transaction.

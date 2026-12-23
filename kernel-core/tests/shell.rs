@@ -2080,6 +2080,41 @@ impl ShellHost for WritingHost {
         self.wrote.set(Some(services.write_object("note", b"new")));
         None
     }
+    fn start_program(
+        &self,
+        _: &str,
+        _: &kernel_core::elf::Placement,
+        _: &[u8],
+    ) -> Result<u32, &'static str> {
+        Ok(1)
+    }
+    fn hand_job_writes(&self, _: u32, _: kernel_core::progout::JobWrites) {
+        self.wrote.set(Some(true));
+    }
+}
+
+/// ADR-300: `start` hands a job writing only on a console that may write itself.
+#[test]
+fn a_start_hands_out_writing_only_where_the_console_may_write() {
+    use kernel_core::elf::{build, hello_code, Machine};
+    let hello = build(PROGRAM_TARGET, hello_code(Machine::Aarch64));
+    for may_write in [true, false] {
+        let host = WritingHost {
+            may_write,
+            wrote: Default::default(),
+        };
+        let mut dev = device();
+        Filesystem::format(&mut dev).unwrap();
+        let mut fs = Filesystem::mount(&mut dev).unwrap();
+        fs.create(&mut dev, "hello", &hello).unwrap();
+        let mut log = String::new();
+        let mut session = Session::new();
+        for b in "start hello note\r".bytes() {
+            session.feed(b, &host, &mut fs, &mut dev, &mut |s| log.push_str(s));
+        }
+        assert!(log.contains("start: hello is job 1"), "{log}");
+        assert_eq!(host.wrote.get().is_some(), may_write, "{log}");
+    }
 }
 
 /// ADR-286: only `run`, naming the object, on a console that may write itself, lets it through.
