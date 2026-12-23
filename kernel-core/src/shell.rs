@@ -2225,9 +2225,10 @@ pub struct RunServices<'a, D: BlockDevice> {
     dev: &'a mut D,
     owners: Owners<'a>,
     named: &'a str,
-    /// Where this run may connect (ADR-301), and the slot it connects with.
+    /// Where this run may connect (ADR-301) or what it may serve (ADR-309), and the slot it
+    /// does it with.
     net: Option<(
-        crate::progsock::Destination,
+        crate::progsock::Reach,
         &'a mut (dyn crate::progsock::Port + 'static),
     )>,
     /// Objects written so far.
@@ -2254,10 +2255,10 @@ impl<'a, D: BlockDevice> RunServices<'a, D> {
         }
     }
 
-    /// Hand the run the destination its operator typed, the first `ADDR:PORT` word of the command
-    /// line, over `port` (ADR-301). Without both, every network call is refused.
+    /// Hand the run what its operator typed, the first `ADDR:PORT` or `:PORT` word of the command
+    /// line, over `port` (ADR-301, ADR-309). Without both, every network call is refused.
     pub fn with_net(mut self, port: Option<&'a mut (dyn crate::progsock::Port + 'static)>) -> Self {
-        self.net = destination(self.named).zip(port);
+        self.net = self.named.split_whitespace().find_map(reach).zip(port);
         self
     }
 
@@ -2287,6 +2288,8 @@ impl<D: BlockDevice> crate::progout::ProgramServices for RunServices<'_, D> {
     fn write_object(&mut self, name: &str, bytes: &[u8]) -> bool {
         if self.wrote >= MAX_RUN_WRITES
             || crate::login::is_private(name)
+            // A word that grants the network is not also a write grant.
+            || reach(name).is_some()
             || !self.named.split_whitespace().any(|n| n == name)
             || !self.owners.may_change(self.fs, self.dev, name, &mut |_| {})
         {
@@ -2305,7 +2308,25 @@ impl<D: BlockDevice> crate::progout::ProgramServices for RunServices<'_, D> {
 
     fn net_connect(&mut self, to: crate::progsock::Destination) -> u64 {
         match self.net.as_mut() {
-            Some((granted, port)) if *granted == to => port.connect(to),
+            Some((crate::progsock::Reach::Dial(granted), port)) if *granted == to => {
+                port.connect(to)
+            }
+            _ => u64::MAX,
+        }
+    }
+
+    fn net_listen(&mut self, asked: u16) -> u64 {
+        match self.net.as_mut() {
+            Some((crate::progsock::Reach::Listen(granted), port)) if *granted == asked => {
+                port.listen(asked)
+            }
+            _ => u64::MAX,
+        }
+    }
+
+    fn net_accept(&mut self) -> u64 {
+        match self.net.as_mut() {
+            Some((crate::progsock::Reach::Listen(_), port)) => port.accept(),
             _ => u64::MAX,
         }
     }
@@ -2323,14 +2344,17 @@ impl<D: BlockDevice> crate::progout::ProgramServices for RunServices<'_, D> {
     }
 }
 
-/// The first `ADDR:PORT` word of a command line, port not 0 (ADR-301).
-fn destination(line: &str) -> Option<crate::progsock::Destination> {
-    line.split_whitespace().find_map(|word| {
-        let (addr, port) = word.split_once(':')?;
-        let ip = parse_ipv4_address(addr)?;
-        let port = port.parse::<u16>().ok().filter(|&p| p != 0)?;
-        Some(crate::progsock::Destination { ip, port })
-    })
+/// What one word of a command line grants, port not 0: `ADDR:PORT` a destination (ADR-301),
+/// `:PORT` a port to serve (ADR-309).
+fn reach(word: &str) -> Option<crate::progsock::Reach> {
+    use crate::progsock::{Destination, Reach};
+    let (addr, port) = word.split_once(':')?;
+    let port = port.parse::<u16>().ok().filter(|&p| p != 0)?;
+    if addr.is_empty() {
+        return Some(Reach::Listen(port));
+    }
+    let ip = parse_ipv4_address(addr)?;
+    Some(Reach::Dial(Destination { ip, port }))
 }
 
 /// The namespace as the background jobs see it between two lines of the console (ADR-300): they

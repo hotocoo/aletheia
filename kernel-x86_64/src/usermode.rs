@@ -41,8 +41,9 @@ use kernel_core::frameown::Owner;
 use kernel_core::sched::{RoundRobin, TaskId, TaskState};
 use kernel_core::syscall::{
     pack_process_info, Syscall, SYS_BRK, SYS_CLOCK, SYS_EMIT, SYS_EXIT, SYS_FS_LIST, SYS_FS_READ,
-    SYS_FS_WRITE, SYS_NET_CONNECT, SYS_NET_RECV, SYS_NET_SEND, SYS_POLL_INPUT, SYS_PRESENT,
-    SYS_PROCESS_INFO, SYS_RECV, SYS_REGCHECK, SYS_SEND, SYS_SLEEP, SYS_WRITE_CONSOLE, SYS_YIELD,
+    SYS_FS_WRITE, SYS_NET_ACCEPT, SYS_NET_CONNECT, SYS_NET_LISTEN, SYS_NET_RECV, SYS_NET_SEND,
+    SYS_POLL_INPUT, SYS_PRESENT, SYS_PROCESS_INFO, SYS_RECV, SYS_REGCHECK, SYS_SEND, SYS_SLEEP,
+    SYS_WRITE_CONSOLE, SYS_YIELD,
 };
 // REQ-IPC-008: the shared grant-table is the arch-independent authority/lifecycle layer over a
 // shared-memory region; THIS target's PML4 `vm.rs` performs the real page mapping into each space.
@@ -669,7 +670,7 @@ pub extern "sysv64" fn x86_syscall(num: u64, arg: u64, arg2: u64, arg3: u64, arg
     }
     match num {
         SYS_FS_READ | SYS_FS_WRITE | SYS_FS_LIST | SYS_NET_CONNECT | SYS_NET_SEND
-        | SYS_NET_RECV => {
+        | SYS_NET_RECV | SYS_NET_LISTEN | SYS_NET_ACCEPT => {
             // Admitted here, served by the run loop once the program is off the CPU (ADR-207):
             // rdi, rsi, rdx, r10 = name, name length, buffer, buffer length.
             // SAFETY: single-threaded (IF=0 on the kernel side); the grant and the pending slot
@@ -2007,6 +2008,8 @@ pub const USERLAND_EDIT: &[u8] = include_bytes!("../../userland/bin/x86_64/edit.
 /// `dial` (ADR-301): one TCP conversation with the address its operator typed.
 #[cfg_attr(not(feature = "interactive"), allow(dead_code))]
 pub const USERLAND_DIAL: &[u8] = include_bytes!("../../userland/bin/x86_64/dial.elf");
+/// The seeded server (ADR-309).
+pub const USERLAND_ECHOD: &[u8] = include_bytes!("../../userland/bin/x86_64/echod.elf");
 /// `tally` (ADR-292): counts the objects of the namespace and their bytes.
 pub const USERLAND_TALLY: &[u8] = include_bytes!("../../userland/bin/x86_64/tally.elf");
 /// `probe`, from `userland/` (ADR-207): the boot suite's probe of `SYS_FS_READ`; never seeded.

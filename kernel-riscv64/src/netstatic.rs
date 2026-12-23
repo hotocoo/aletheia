@@ -194,7 +194,34 @@ pub fn fetch(
 /// The one connection a console-started program may hold (ADR-301); its buffers are here.
 static mut SOCKET: kernel_core::progsock::Socket<
     NetLink<'static, crate::virtio::RiscvVirtio, kernel_core::virtioblk::MmioTransport>,
-> = kernel_core::progsock::Socket::new(dial, ActiveHal::timer_ticks);
+    Served,
+> = kernel_core::progsock::Socket::new(dial, bind, ActiveHal::timer_ticks);
+
+/// The device as a program's served port sees it (ADR-309).
+type Served = kernel_core::virtionet::NetListener<
+    'static,
+    crate::virtio::RiscvVirtio,
+    kernel_core::virtioblk::MmioTransport,
+>;
+
+/// What serves a program's port: the device and the network secret.
+fn bind(_port: u16) -> Option<kernel_core::progsock::Bound<Served>> {
+    recover_net();
+    // SAFETY: main thread only (the console's own thread), and the device outlives the machine.
+    let dev = unsafe { (*core::ptr::addr_of!(NET)).as_ref() }?;
+    let hz = ActiveHal::timer_freq_hz().max(1);
+    Some(kernel_core::progsock::Bound {
+        // SAFETY: the device was brought up by the boot and its queues are live.
+        link: unsafe { kernel_core::virtionet::NetListener::new(dev) },
+        cookie_key: secret().cookie_key(),
+        iss: |local, port, peer, peer_port| {
+            let hz = ActiveHal::timer_freq_hz().max(1);
+            let clock = netguard::iss_clock(ActiveHal::timer_ticks(), hz);
+            secret().iss(local, port, peer, peer_port, clock)
+        },
+        rto: (hz / tcpnet::LISTEN_RTO_PER_SECOND).max(1),
+    })
+}
 
 /// The slot, for a run of the console's.
 pub fn program_net() -> Option<&'static mut dyn kernel_core::progsock::Port> {

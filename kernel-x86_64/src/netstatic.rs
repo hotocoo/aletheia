@@ -306,8 +306,53 @@ pub fn fetch(
 }
 
 /// The one connection a console-started program may hold (ADR-301); its buffers are here.
-static mut SOCKET: kernel_core::progsock::Socket<NicLink> =
-    kernel_core::progsock::Socket::new(dial, ActiveHal::timer_ticks);
+static mut SOCKET: kernel_core::progsock::Socket<NicLink, Nic> =
+    kernel_core::progsock::Socket::new(dial, bind, ActiveHal::timer_ticks);
+
+/// What serves a program's port (ADR-309): the kept NIC and the network secret.
+fn bind(_port: u16) -> Option<kernel_core::progsock::Bound<Nic>> {
+    let hz = ActiveHal::timer_freq_hz().max(1);
+    Some(kernel_core::progsock::Bound {
+        link: Nic::kept().ok()?,
+        cookie_key: secret().cookie_key(),
+        iss: |local, port, peer, peer_port| {
+            let hz = ActiveHal::timer_freq_hz().max(1);
+            let clock = netguard::iss_clock(ActiveHal::timer_ticks(), hz);
+            secret().iss(local, port, peer, peer_port, clock)
+        },
+        rto: (hz / tcpnet::LISTEN_RTO_PER_SECOND).max(1),
+    })
+}
+
+impl kernel_core::tcpnet::ServerLink for Nic {
+    fn recv_from(
+        &self,
+        spins: u64,
+        protocol: u8,
+        out: &mut [u8],
+    ) -> Result<Option<(usize, [u8; 6])>, LinkError> {
+        match *self {
+            // SAFETY: the device was brought up by the boot and its queues are live.
+            Nic::Virtio(d) => unsafe { kernel_core::virtionet::NetListener::new(d) }
+                .recv_from(spins, protocol, out),
+            Nic::E1000(d) => d.recv_from(spins, protocol, out),
+        }
+    }
+
+    fn send_to(&self, station: [u8; 6], datagram: &[u8]) -> Result<(), LinkError> {
+        match *self {
+            // SAFETY: as above.
+            Nic::Virtio(d) => {
+                unsafe { kernel_core::virtionet::NetListener::new(d) }.send_to(station, datagram)
+            }
+            Nic::E1000(d) => d.send_to(station, datagram),
+        }
+    }
+
+    fn local_ip(&self) -> [u8; 4] {
+        self.ip()
+    }
+}
 
 /// The slot, for a run of the console's.
 pub fn program_net() -> Option<&'static mut dyn kernel_core::progsock::Port> {

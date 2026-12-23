@@ -1,13 +1,16 @@
-//! A console-started program's one outbound TCP connection (ADR-301).
+//! A console-started program's network: one outbound TCP connection (ADR-301), or one port it
+//! serves (ADR-309).
 //!
 //! No call waits for the network. Each one turns the wire once ([`Socket`]'s pump) and answers
 //! with what is there, or [`AGAIN`]; the run loop then puts the program to sleep for
 //! [`POLL_NAP_NS`], so the sleep budget (ADR-287) and Ctrl-C (ADR-293) bound the wait without a
-//! second wait loop. Where the connection may go is decided by the console, not here.
+//! second wait loop. Where the connection may go, or which port is served, is decided by the
+//! console, not here.
 
+use crate::netguard::SECRET_LEN;
 use crate::tcp::parse_tcp;
 use crate::tcpconn::{Connection, TcpState, TX_BUF_MIN};
-use crate::tcpnet::Ipv4Link;
+use crate::tcpnet::{Held, Ipv4Link, Listener, ServerLink};
 use crate::udpv4::parse_ipv4;
 
 /// What a network call answers when there is nothing yet: ask again. `u64::MAX` stays "refused".
@@ -21,6 +24,9 @@ pub const POLL_NAP_NS: u64 = 10_000_000;
 const SPINS: u64 = 1_000;
 /// Datagrams one call takes at most, so a flooding peer cannot keep the call from returning.
 const SEGMENTS_PER_CALL: usize = 8;
+/// A served peer the program has finished with has this many retransmission timeouts (3 s at the
+/// console's 200 ms) to end before it is reset.
+const SERVED_LINGER_RTOS: u64 = 15;
 /// Closing waits this many retransmission timeouts (0.4 s at the console's 200 ms) for the peer,
 /// then resets it.
 const CLOSE_RTOS: u64 = 2;
@@ -32,6 +38,54 @@ const CLOSE_TURNS: u32 = 4_096;
 pub struct Destination {
     pub ip: [u8; 4],
     pub port: u16,
+}
+
+/// What the operator's line grants a run (ADR-309): one destination to dial, or one port to
+/// serve, never both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reach {
+    Dial(Destination),
+    Listen(u16),
+}
+
+/// What a target hands over to serve one port.
+pub struct Bound<S> {
+    pub link: S,
+    /// The SYN cookies' key (ADR-295), `None` on a machine with no entropy.
+    pub cookie_key: Option<[u8; SECRET_LEN]>,
+    /// The initial sequence number for `(local address, port, peer, peer port)` (RFC 6528).
+    pub iss: fn([u8; 4], u16, [u8; 4], u16) -> u32,
+    /// The retransmission timeout the listener starts from, in the clock's ticks.
+    pub rto: u64,
+}
+
+struct Server<S> {
+    bound: Bound<S>,
+    listener: Listener,
+    /// The peer the program accepted and has not finished with.
+    held: Option<Held>,
+}
+
+impl<S: ServerLink> Server<S> {
+    fn turn(&mut self, now: fn() -> u64) {
+        let (port, local) = (self.listener.local_port(), self.bound.link.local_ip());
+        let number = self.bound.iss;
+        let linger = self.bound.rto.saturating_mul(SERVED_LINGER_RTOS);
+        // A frame the device refuses is a lost segment: retransmission covers it.
+        let _ = self.listener.turn(
+            &self.bound.link,
+            SPINS,
+            SEGMENTS_PER_CALL,
+            &mut |peer, peer_port| number(local, port, peer, peer_port),
+            &mut || now(),
+            linger,
+        );
+    }
+
+    fn conn(&mut self) -> Option<&mut Connection> {
+        let held = self.held?;
+        self.listener.held(held)
+    }
 }
 
 /// A link and a closed connection over it, as the target made them for one [`Destination`].
@@ -50,12 +104,19 @@ pub trait Port {
     fn send(&mut self, bytes: &[u8]) -> u64;
     /// Bytes copied out, 0 once the peer has closed, [`AGAIN`], or `u64::MAX`.
     fn recv(&mut self, out: &mut [u8]) -> u64;
-    /// End the connection and free the slot for the next run.
+    /// 0 once `port` is served, `u64::MAX` when it cannot be. One port a run.
+    fn listen(&mut self, port: u16) -> u64;
+    /// Finish with the peer held, then 0 when another is held for send and receive, [`AGAIN`]
+    /// while none has called, `u64::MAX` when no port is served.
+    fn accept(&mut self) -> u64;
+    /// End the connection, or reset the served port's peers, and free the slot for the next run.
     fn close(&mut self);
 }
 
 /// The one slot: its buffers are here, so no call allocates.
-pub struct Socket<L> {
+pub struct Socket<L, S> {
+    bind: fn(u16) -> Option<Bound<S>>,
+    server: Option<Server<S>>,
     dial: fn(Destination) -> Option<Dialled<L>>,
     now: fn() -> u64,
     up: Option<Dialled<L>>,
@@ -65,9 +126,15 @@ pub struct Socket<L> {
     rx: [u8; TX_BUF_MIN],
 }
 
-impl<L: Ipv4Link> Socket<L> {
-    pub const fn new(dial: fn(Destination) -> Option<Dialled<L>>, now: fn() -> u64) -> Self {
+impl<L: Ipv4Link, S: ServerLink> Socket<L, S> {
+    pub const fn new(
+        dial: fn(Destination) -> Option<Dialled<L>>,
+        bind: fn(u16) -> Option<Bound<S>>,
+        now: fn() -> u64,
+    ) -> Self {
         Socket {
+            bind,
+            server: None,
             dial,
             now,
             up: None,
@@ -118,7 +185,7 @@ impl<L: Ipv4Link> Socket<L> {
     }
 }
 
-impl<L: Ipv4Link> Port for Socket<L> {
+impl<L: Ipv4Link, S: ServerLink> Port for Socket<L, S> {
     fn connect(&mut self, to: Destination) -> u64 {
         if !self.spent {
             self.spent = true;
@@ -138,7 +205,57 @@ impl<L: Ipv4Link> Port for Socket<L> {
         }
     }
 
+    fn listen(&mut self, port: u16) -> u64 {
+        if let Some(server) = self.server.as_ref() {
+            return if server.listener.local_port() == port {
+                0
+            } else {
+                u64::MAX
+            };
+        }
+        let Some(bound) = (self.bind)(port) else {
+            return u64::MAX;
+        };
+        let mut listener = Listener::new(bound.link.local_ip(), port, bound.rto);
+        listener.set_cookie_key(bound.cookie_key);
+        self.server = Some(Server {
+            bound,
+            listener,
+            held: None,
+        });
+        0
+    }
+
+    fn accept(&mut self) -> u64 {
+        let now = self.now;
+        let Some(server) = self.server.as_mut() else {
+            return u64::MAX;
+        };
+        if let Some(held) = server.held.take() {
+            server.listener.finish(held, now());
+        }
+        server.turn(now);
+        server.held = server.listener.take();
+        if server.held.is_some() {
+            0
+        } else {
+            AGAIN
+        }
+    }
+
     fn send(&mut self, bytes: &[u8]) -> u64 {
+        if let Some(server) = self.server.as_mut() {
+            server.turn(self.now);
+            let Some(conn) = server.conn() else {
+                return u64::MAX;
+            };
+            if !matches!(conn.state(), TcpState::Established | TcpState::CloseWait) {
+                return u64::MAX;
+            }
+            let sent = conn.send(bytes);
+            server.turn(self.now);
+            return sent.map_or(AGAIN, |n| n as u64);
+        }
         self.pump();
         if !matches!(self.state(), TcpState::Established | TcpState::CloseWait) {
             return u64::MAX;
@@ -156,22 +273,38 @@ impl<L: Ipv4Link> Port for Socket<L> {
     }
 
     fn recv(&mut self, out: &mut [u8]) -> u64 {
+        if let Some(server) = self.server.as_mut() {
+            server.turn(self.now);
+            return server.conn().map_or(u64::MAX, |conn| read(conn, out));
+        }
         self.pump();
-        let Some(up) = self.up.as_mut() else {
-            return u64::MAX;
-        };
-        let n = up.conn.recv(out);
-        if n > 0 {
-            return n as u64;
-        }
-        match self.state() {
-            TcpState::CloseWait | TcpState::TimeWait => 0,
-            TcpState::SynSent | TcpState::Closed => u64::MAX,
-            _ => AGAIN,
-        }
+        self.up
+            .as_mut()
+            .map_or(u64::MAX, |up| read(&mut up.conn, out))
     }
 
     fn close(&mut self) {
+        let now = self.now;
+        if let Some(server) = self.server.as_mut() {
+            if let Some(held) = server.held {
+                // The last answer and its FIN get the same bounded wait a dialled one gets.
+                let deadline = now().saturating_add(server.bound.rto * CLOSE_RTOS);
+                server.listener.finish(held, now());
+                for _ in 0..CLOSE_TURNS {
+                    server.turn(now);
+                    let over = server
+                        .listener
+                        .held(held)
+                        .is_none_or(|c| matches!(c.state(), TcpState::Closed | TcpState::TimeWait));
+                    if over || now() >= deadline {
+                        break;
+                    }
+                }
+            }
+            // Every peer still holding a slot is told.
+            let _ = server.listener.shutdown(&server.bound.link);
+        }
+        self.server = None;
         if let Some(up) = self.up.as_mut() {
             let deadline = (self.now)().saturating_add(up.conn.rto_floor() * CLOSE_RTOS);
             // Staged bytes and a FIN go out; a connection still opening has nothing to flush.
@@ -197,9 +330,23 @@ impl<L: Ipv4Link> Port for Socket<L> {
     }
 }
 
+/// What a receive finds on `conn`: bytes, 0 once the peer has closed, [`AGAIN`], or `u64::MAX`.
+fn read(conn: &mut Connection, out: &mut [u8]) -> u64 {
+    let n = conn.recv(out);
+    if n > 0 {
+        return n as u64;
+    }
+    match conn.state() {
+        TcpState::CloseWait | TcpState::TimeWait => 0,
+        TcpState::SynSent | TcpState::Closed => u64::MAX,
+        _ => AGAIN,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tcpnet::dialer::{Dialer, Peer, ANSWER, LISTENER_ISS, LISTEN_PORT, QUESTION, RTO};
     use crate::tcpnet::LinkError;
     extern crate std;
     use std::cell::{Cell, RefCell};
@@ -263,6 +410,98 @@ mod tests {
         })
     }
 
+    fn bind(port: u16) -> Option<Bound<Dialer>> {
+        (port == LISTEN_PORT).then(|| Bound {
+            link: Dialer::new(Peer::Asks),
+            cookie_key: None,
+            iss: |_, _, _, _| LISTENER_ISS,
+            rto: RTO,
+        })
+    }
+
+    /// A served port: a real client behind the link calls, is accepted, heard, answered and
+    /// closed; the next accept waits for another, and closing frees the port.
+    #[test]
+    fn a_served_port_takes_a_peer_and_is_freed() {
+        let mut s = Socket::new(dial, bind, now);
+        let mut out = [0u8; 16];
+        assert_eq!(s.accept(), u64::MAX);
+        assert_eq!(s.listen(LISTEN_PORT + 1), u64::MAX);
+        assert_eq!(s.listen(LISTEN_PORT), 0);
+        assert_eq!(s.listen(LISTEN_PORT), 0);
+        assert_eq!(s.listen(LISTEN_PORT + 1), u64::MAX);
+        assert_eq!(s.send(b"early"), u64::MAX);
+        let mut turns = 0;
+        while s.accept() == AGAIN {
+            turns += 1;
+            assert!(turns < 100);
+        }
+        while s.recv(&mut out) == AGAIN {}
+        assert_eq!(&out[..QUESTION.len()], QUESTION);
+        assert_eq!(s.send(ANSWER), ANSWER.len() as u64);
+        for _ in 0..8 {
+            assert_eq!(s.accept(), AGAIN);
+        }
+        assert_eq!(s.server.as_ref().unwrap().bound.link.answer(), ANSWER);
+        // The next accept closed the peer it had finished with.
+        let caller = s.server.as_ref().unwrap().bound.link.caller_state();
+        assert_ne!(caller, TcpState::Established);
+        assert_eq!(s.recv(&mut out), u64::MAX);
+        s.close();
+        assert_eq!(s.accept(), u64::MAX);
+        assert_eq!(s.listen(LISTEN_PORT), 0);
+    }
+
+    /// The run's end resets a peer the port still holds, answered or not.
+    #[test]
+    fn closing_a_served_port_resets_its_peers() {
+        thread_local! {
+            static RESETS: Cell<u32> = const { Cell::new(0) };
+        }
+        /// The dialer, counting the resets sent to it.
+        struct Counting(Dialer);
+        impl ServerLink for Counting {
+            fn recv_from(
+                &self,
+                spins: u64,
+                protocol: u8,
+                out: &mut [u8],
+            ) -> Result<Option<(usize, [u8; 6])>, LinkError> {
+                self.0.recv_from(spins, protocol, out)
+            }
+            fn send_to(&self, station: [u8; 6], datagram: &[u8]) -> Result<(), LinkError> {
+                let ip = parse_ipv4(datagram).map_err(|_| LinkError::Device)?;
+                let view = parse_tcp(&ip).map_err(|_| LinkError::Device)?;
+                if view.has(crate::tcp::RST) {
+                    RESETS.set(RESETS.get() + 1);
+                }
+                self.0.send_to(station, datagram)
+            }
+            fn local_ip(&self) -> [u8; 4] {
+                self.0.local_ip()
+            }
+        }
+        let mut s = Socket::new(
+            dial,
+            |_| {
+                Some(Bound {
+                    link: Counting(Dialer::new(Peer::ConnectsAndSaysNothing)),
+                    cookie_key: None,
+                    iss: |_, _, _, _| LISTENER_ISS,
+                    rto: RTO,
+                })
+            },
+            now,
+        );
+        assert_eq!(s.listen(LISTEN_PORT), 0);
+        while s.accept() == AGAIN {}
+        let mut out = [0u8; 16];
+        assert_eq!(s.recv(&mut out), AGAIN);
+        assert_eq!(RESETS.get(), 0);
+        s.close();
+        assert_eq!(RESETS.get(), 1);
+    }
+
     fn peer(f: impl FnOnce(&mut Connection)) {
         PEER.with_borrow_mut(f);
     }
@@ -270,7 +509,7 @@ mod tests {
     #[test]
     fn a_conversation_takes_turns_and_the_slot_is_freed() {
         peer(|p| p.listen().unwrap());
-        let mut s = Socket::new(dial, now);
+        let mut s = Socket::new(dial, bind, now);
         let mut out = [0u8; 16];
         assert_eq!(s.send(b"early"), u64::MAX);
         while s.connect(THEM) == AGAIN {}
@@ -327,7 +566,9 @@ mod tests {
     #[test]
     fn a_network_call_is_admitted_only_inside_the_programs_pages() {
         use crate::progout::{admit_net, Grant, NetRequest, Window};
-        use crate::syscall::{SYS_NET_CONNECT, SYS_NET_RECV, SYS_NET_SEND};
+        use crate::syscall::{
+            SYS_NET_ACCEPT, SYS_NET_CONNECT, SYS_NET_LISTEN, SYS_NET_RECV, SYS_NET_SEND,
+        };
         let w = Window {
             code_va: 0x1000,
             stack_va: 0x2000,
@@ -343,6 +584,15 @@ mod tests {
         for (a, b) in [(1 << 32, 80), (1, 0), (1, 1 << 16)] {
             assert_eq!(admit(SYS_NET_CONNECT, a, b), None);
         }
+        assert_eq!(
+            admit(SYS_NET_LISTEN, 8080, 0),
+            Some(NetRequest::Listen(8080))
+        );
+        for a in [0, 1 << 16, u64::MAX] {
+            assert_eq!(admit(SYS_NET_LISTEN, a, 0), None);
+        }
+        assert_eq!(admit(SYS_NET_ACCEPT, 0, 0), Some(NetRequest::Accept));
+        assert_eq!(admit_net(SYS_NET_LISTEN, None, 8080, 0, w), None);
         assert!(admit(SYS_NET_SEND, 0x2000, IO_MAX as u64).is_some());
         assert!(admit(SYS_NET_RECV, 0x3000, 1).is_some());
         for (a, b) in [

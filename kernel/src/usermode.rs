@@ -38,8 +38,9 @@ use kernel_core::frameown::Owner;
 use kernel_core::sched::{RoundRobin, TaskId, TaskState};
 use kernel_core::syscall::{
     pack_process_info, Syscall, SYS_BRK, SYS_CLOCK, SYS_EMIT, SYS_EXIT, SYS_FS_LIST, SYS_FS_READ,
-    SYS_FS_WRITE, SYS_NET_CONNECT, SYS_NET_RECV, SYS_NET_SEND, SYS_POLL_INPUT, SYS_PRESENT,
-    SYS_PROCESS_INFO, SYS_RECV, SYS_SEND, SYS_SLEEP, SYS_WRITE_CONSOLE, SYS_YIELD,
+    SYS_FS_WRITE, SYS_NET_ACCEPT, SYS_NET_CONNECT, SYS_NET_LISTEN, SYS_NET_RECV, SYS_NET_SEND,
+    SYS_POLL_INPUT, SYS_PRESENT, SYS_PROCESS_INFO, SYS_RECV, SYS_SEND, SYS_SLEEP,
+    SYS_WRITE_CONSOLE, SYS_YIELD,
 };
 // REQ-IPC-008: the shared grant-table is the arch-independent authority/lifecycle layer over a
 // shared-memory region; THIS target's `vm.rs` performs the real page mapping into each address space.
@@ -338,7 +339,7 @@ pub extern "C" fn el0_trap(num: u64, arg: u64, frame: *mut TrapFrame) -> u64 {
     }
     match num {
         SYS_FS_READ | SYS_FS_WRITE | SYS_FS_LIST | SYS_NET_CONNECT | SYS_NET_SEND
-        | SYS_NET_RECV => {
+        | SYS_NET_RECV | SYS_NET_LISTEN | SYS_NET_ACCEPT => {
             // Admitted here, served by the run loop once the program is off the CPU (ADR-207).
             // SAFETY: `frame` is the saved register file; x1..x3 are the other three arguments.
             // The grant and the pending slot belong to the program running now.
@@ -1663,6 +1664,8 @@ pub const USERLAND_EDIT: &[u8] = include_bytes!("../../userland/bin/aarch64/edit
 /// `dial` (ADR-301): one TCP conversation with the address its operator typed.
 #[cfg_attr(not(feature = "interactive"), allow(dead_code))]
 pub const USERLAND_DIAL: &[u8] = include_bytes!("../../userland/bin/aarch64/dial.elf");
+/// The seeded server (ADR-309).
+pub const USERLAND_ECHOD: &[u8] = include_bytes!("../../userland/bin/aarch64/echod.elf");
 /// `tally` (ADR-292): counts the objects of the namespace and their bytes.
 pub const USERLAND_TALLY: &[u8] = include_bytes!("../../userland/bin/aarch64/tally.elf");
 /// `probe`, from `userland/` (ADR-207): the boot suite's probe of `SYS_FS_READ`; never seeded.

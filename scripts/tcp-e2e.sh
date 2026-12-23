@@ -24,6 +24,10 @@
 # `start`ed one (handed no destination) is refused, and Ctrl-C ends one waiting on a peer that never
 # answers - after which the next one connects, so the one slot was freed.
 #
+# And a program that SERVES (ADR-309): `run echod :PORT` answers host clients on the forwarded
+# port, a `start`ed one (handed no port) is refused, Ctrl-C ends it and a caller it was holding sees
+# its connection end, and the port is free for the next `run echod`, which ends itself.
+#
 # A guest that cannot reach the peer must FAIL here rather than print a friendly refusal: a console
 # that says "the peer did not answer" when a peer is answering is exactly the bug this gate exists
 # to catch.
@@ -119,6 +123,52 @@ for attempt in range(2):
         print("crowd error:", exc, flush=True)
     print("crowded dialer got:", data, flush=True)
 PYSRC
+# The clients of `echod`. `serve`: two lines answered, then a connection that says nothing and is
+# held until the guest ends it. `quit`: the line that ends the program. Each asks until it has ITS
+# OWN answer: a workstation's port monitor may be answered in between, which the server survives.
+ECHO_LOG="$(mktemp)"
+ECHO_PY="$(mktemp)"
+cat > "$ECHO_PY" <<'PYSRC'
+import socket, sys, time
+
+port, phase = int(sys.argv[1]), sys.argv[2]
+
+def ask(line):
+    for attempt in range(5):
+        data = b""
+        try:
+            c = socket.create_connection(("127.0.0.1", port), timeout=10)
+            c.settimeout(10)
+            c.sendall(line + b"\n")
+            while True:
+                chunk = c.recv(1024)
+                if not chunk:
+                    break
+                data += chunk
+            c.close()
+        except Exception as exc:
+            print("echo error:", exc, flush=True)
+        if data == b"echod: " + line + b"\n":
+            print("echo got:", data, flush=True)
+            return
+        time.sleep(1)
+
+if phase == "quit":
+    ask(b"quit")
+    sys.exit()
+ask(b"first")
+ask(b"second")
+held = socket.create_connection(("127.0.0.1", port), timeout=10)
+time.sleep(2)              # for the forward's handshake with the guest
+print("held open", flush=True)
+held.settimeout(20)        # under the program's sleep budget: only Ctrl-C can end it in time
+try:
+    print("held ended:", held.recv(64), flush=True)
+except socket.timeout:
+    print("held still open", flush=True)
+except ConnectionError:
+    print("held ended: reset", flush=True)
+PYSRC
 free_port() { python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])'; }
 HOST_PORT=0
 
@@ -197,7 +247,7 @@ echo "==> the peer is listening on 127.0.0.1:$PEER_PORT (the guest dials 10.0.2.
 
 cleanup() {
   kill "$PEER_PID" 2>/dev/null
-  rm -f "$PORT_FILE" "$PEER_PY" "$DIAL_PY" "$CROWD_PY"
+  rm -f "$PORT_FILE" "$PEER_PY" "$DIAL_PY" "$CROWD_PY" "$ECHO_PY"
 }
 trap cleanup EXIT
 
@@ -230,6 +280,7 @@ drive_session() {
     waited=$((waited + 1))
     [ "$waited" -ge "$boot_timeout" ] && break
   done
+  local echoes=0 held_before=0
   for line in "$@"; do
     local want cur spun=0
     want=$(( $(prompt_count "$log") + 1 ))
@@ -239,6 +290,13 @@ drive_session() {
       "listen ${LISTEN_PORT}x2 $CROWD_ANSWER")
       ( sleep 3; python3 "$CROWD_PY" "$HOST_PORT" "$SILENT_CALLERS" "$CROWD_KNOCK" >> "$DIAL_LOG" 2>&1 ) & ;;
     esac
+    local serving=""
+    if [ "$line" = "run echod :$LISTEN_PORT" ]; then
+      echoes=$((echoes + 1))
+      [ "$echoes" -eq 1 ] && serving=serve || serving=quit
+      held_before="$(grep -c "^held " "$ECHO_LOG")"
+      ( sleep 3; python3 "$ECHO_PY" "$HOST_PORT" "$serving" >> "$ECHO_LOG" 2>&1 ) &
+    fi
     local silent_before
     silent_before="$(grep -c "peer received: b'$SILENT_REQUEST" "$PEER_LOG")"
     printf '%s\r' "$line" >&3
@@ -252,6 +310,19 @@ drive_session() {
       done
       printf '\003' >&3 ;;
     esac
+    # Ctrl-C once the server holds a caller; then, before the next line, that caller's verdict.
+    if [ "$serving" = serve ]; then
+      local waited_held=0
+      while [ "$(grep -c "^held open" "$ECHO_LOG")" -le "$((held_before / 2))" ] \
+          && kill -0 "$qpid" 2>/dev/null && [ "$waited_held" -lt 60 ]; do
+        sleep 1; waited_held=$((waited_held + 1))
+      done
+      printf '\003' >&3
+      while [ "$(grep -c "^held " "$ECHO_LOG")" -lt "$((held_before + 2))" ] \
+          && [ "$waited_held" -lt 90 ]; do
+        sleep 1; waited_held=$((waited_held + 1))
+      done
+    fi
     local retyped=0
     while : ; do
       cur="$(prompt_count "$log")"
@@ -294,6 +365,7 @@ SESSION_CMDS=("tcp 10.0.2.2 1 nobody-listens-here" "tcp 10.0.2.2 $PEER_PORT $REQ
   "start dial 10.0.2.2:$PEER_PORT $PROGRAM_REQUEST"
   "run dial 10.0.2.2:$PEER_PORT $SILENT_REQUEST"
   "run dial 10.0.2.2:$PEER_PORT $PROGRAM_REQUEST"
+  "start echod :$LISTEN_PORT" "run echod :$LISTEN_PORT" "run echod :$LISTEN_PORT"
   "listen 0 nothing" "listen ${LISTEN_PORT}x2 $LISTEN_ANSWER" "listen ${LISTEN_PORT}x2 $CROWD_ANSWER" "halt")
 
 check_transcript() {
@@ -329,6 +401,18 @@ check_transcript() {
     || { echo "  FAIL [$label] the interrupted program's connection was not ended when its run was"; bad=1; }
   [ "$(grep -c "peer received: b'$PROGRAM_REQUEST" "$PEER_LOG")" -eq $(( PROGRAM_SEEN + 1 )) ] \
     || { echo "  FAIL [$label] the peer did not receive exactly one program request"; bad=1; }
+  # The program that serves (ADR-309), counted from the leg's start like the rest.
+  grep -q "echod: listening refused" <<<"$log" \
+    || { echo "  FAIL [$label] a started server, handed no port, was not refused"; bad=1; }
+  local said
+  for said in first second quit; do
+    [ "$(grep -c "echo got: b'echod: $said" "$ECHO_LOG")" -gt "$(grep -c "echo got: b'echod: $said" <<<"$ECHOED")" ] \
+      || { echo "  FAIL [$label] the server did not answer '$said'"; bad=1; }
+  done
+  [ "$(grep -c "^held ended" "$ECHO_LOG")" -gt "$(grep -c "^held ended" <<<"$ECHOED")" ] \
+    || { echo "  FAIL [$label] the caller the server held was not told when its run ended"; bad=1; }
+  [ "$(grep -c "TERMINATED (interrupted by the operator)" <<<"$log")" -ge 2 ] \
+    || { echo "  FAIL [$label] Ctrl-C did not end the server"; bad=1; }
   # Inbound (ADR-276): the guest names the peer that called (QEMU's forward dials from 10.0.2.2),
   # prints what it sent, and the host client received the operator's text - counted against this
   # leg's own starting point, like the peer's log above.
@@ -380,6 +464,7 @@ mmio_leg() {
   PROGRAM_SEEN="$(grep -c "peer received: b'$PROGRAM_REQUEST" "$PEER_LOG")"
   DIALS_SEEN="$(grep -c "dialer got: b'$LISTEN_ANSWER'" "$DIAL_LOG")"
   CROWDS_SEEN="$(grep -c "crowded dialer got: b'$CROWD_ANSWER'" "$DIAL_LOG")"
+  ECHOED="$(cat "$ECHO_LOG")"
   drive_session "$log" 240 "${SESSION_CMDS[@]}"
   sed -n '/interactive console/,$p' "$log"
   check_transcript "$label" "$(cat "$log")"
@@ -432,6 +517,7 @@ x86_leg() {
   PROGRAM_SEEN="$(grep -c "peer received: b'$PROGRAM_REQUEST" "$PEER_LOG")"
   DIALS_SEEN="$(grep -c "dialer got: b'$LISTEN_ANSWER'" "$DIAL_LOG")"
   CROWDS_SEEN="$(grep -c "crowded dialer got: b'$CROWD_ANSWER'" "$DIAL_LOG")"
+  ECHOED="$(cat "$ECHO_LOG")"
   drive_session "$log" 400 "${SESSION_CMDS[@]}"
   sed -n '/interactive console/,$p' "$log"
   check_transcript "$label" "$(cat "$log")"
@@ -463,6 +549,7 @@ done
 printf '========================================================================\n'
 echo "DIALER TRANSCRIPT"
 cat "$DIAL_LOG"
+cat "$ECHO_LOG"
 printf '========================================================================\n'
 echo "PEER TRANSCRIPT"
 cat "$PEER_LOG"

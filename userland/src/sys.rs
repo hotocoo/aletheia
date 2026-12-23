@@ -15,6 +15,8 @@ pub const SYS_SLEEP: u64 = 17;
 pub const SYS_NET_CONNECT: u64 = 18;
 pub const SYS_NET_SEND: u64 = 19;
 pub const SYS_NET_RECV: u64 = 20;
+pub const SYS_NET_LISTEN: u64 = 21;
+pub const SYS_NET_ACCEPT: u64 = 22;
 
 #[cfg(target_arch = "aarch64")]
 unsafe fn syscall2(num: u64, a0: u64, a1: u64) -> u64 {
@@ -244,6 +246,16 @@ pub fn send(bytes: &[u8]) -> Result<usize, ()> {
 /// Receive into the stack or writable data, at most 512 bytes a call; 0 once the peer has closed.
 pub fn recv(buf: &mut [u8]) -> Result<usize, ()> {
     settled(SYS_NET_RECV, buf.as_mut_ptr() as u64, buf.len() as u64)
+}
+
+/// Serve `port` (ADR-309). Only the one the operator typed as `:PORT` is accepted.
+pub fn listen(port: u16) -> Result<(), ()> {
+    settled(SYS_NET_LISTEN, port.into(), 0).map(|_| ())
+}
+
+/// Finish with the peer held and wait for the next; [`send`] and [`recv`] then talk to it.
+pub fn accept() -> Result<(), ()> {
+    settled(SYS_NET_ACCEPT, 0, 0).map(|_| ())
 }
 
 /// Grow writable memory to `top` (ADR-230), in zeroed pages above what the program holds; `0` asks

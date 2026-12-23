@@ -2312,6 +2312,8 @@ fn a_run_reaches_only_the_destination_its_operator_typed() {
     #[derive(Default)]
     struct Fake {
         dialled: Vec<Destination>,
+        served: Vec<u16>,
+        accepted: u32,
         closed: u32,
     }
     impl Port for Fake {
@@ -2323,6 +2325,14 @@ fn a_run_reaches_only_the_destination_its_operator_typed() {
             bytes.len() as u64
         }
         fn recv(&mut self, _: &mut [u8]) -> u64 {
+            0
+        }
+        fn listen(&mut self, port: u16) -> u64 {
+            self.served.push(port);
+            0
+        }
+        fn accept(&mut self) -> u64 {
+            self.accepted += 1;
             0
         }
         fn close(&mut self) {
@@ -2357,6 +2367,9 @@ fn a_run_reaches_only_the_destination_its_operator_typed() {
             assert_eq!(run.net_connect(other), u64::MAX);
         }
         assert_eq!(run.net_connect(typed), 0);
+        // A run that dials serves nothing, not even the dialled port (ADR-309).
+        assert_eq!(run.net_listen(80), u64::MAX);
+        assert_eq!(run.net_accept(), u64::MAX);
         assert_eq!(run.net_send(b"hi"), 2);
         run.hang_up();
     }
@@ -2370,6 +2383,32 @@ fn a_run_reaches_only_the_destination_its_operator_typed() {
         assert_eq!(run.net_recv(&mut [0; 4]), u64::MAX);
     }
     assert_eq!(port.dialled.len(), 1);
+    // `:PORT` grants that port and no other, and no destination; it is never a name to write.
+    {
+        let mut run = RunServices::new(
+            &mut fs,
+            &mut dev,
+            Role::Operator,
+            None,
+            "out :8080 :9090 10.0.2.2:80",
+        )
+        .with_net(Some(&mut port));
+        assert_eq!(run.net_listen(9090), u64::MAX);
+        assert_eq!(run.net_listen(8080), 0);
+        assert_eq!(run.net_accept(), 0);
+        assert_eq!(run.net_connect(typed), u64::MAX);
+        assert!(!run.write_object(":8080", b"x"));
+        assert!(!run.write_object("10.0.2.2:80", b"x"));
+        assert!(run.write_object("out", b"x"));
+    }
+    assert_eq!((port.served.as_slice(), port.accepted), (&[8080][..], 1));
+    for named in ["", ":0", ":65536", "8080"] {
+        let mut run = RunServices::new(&mut fs, &mut dev, Role::Operator, None, named)
+            .with_net(Some(&mut port));
+        assert_eq!(run.net_listen(8080), u64::MAX, "{named:?}");
+        assert_eq!(run.net_accept(), u64::MAX);
+    }
+    assert_eq!(port.served.len(), 1);
 }
 
 /// ADR-300: a background job writes what `start` named, as the operator who started it and only

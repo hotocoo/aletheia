@@ -730,6 +730,150 @@ impl Listener {
     }
 }
 
+/// One established peer a caller of [`Listener::take`] holds. The order it was admitted in goes
+/// with the slot, so a slot that was since given to another peer is never mistaken for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Held {
+    slot: usize,
+    order: u64,
+}
+
+/// What [`serve`] and [`Listener::turn`] share, and the surface of a caller that cannot wait
+/// (ADR-309): it turns the wire, takes an established peer, and talks to it call by call.
+impl Listener {
+    /// Take in one received datagram and send what it is owed at once.
+    #[allow(clippy::too_many_arguments)]
+    fn take_datagram<L: ServerLink + ?Sized>(
+        &mut self,
+        link: &L,
+        datagram: &[u8],
+        from: [u8; 6],
+        iss: &mut dyn FnMut([u8; 4], u16) -> u32,
+        now: &mut dyn FnMut() -> u64,
+        tx: &mut [u8],
+        out: &mut Served,
+    ) -> Result<(), LinkError> {
+        let Ok(ip) = parse_ipv4(datagram) else {
+            return Ok(());
+        };
+        if ip.dst != link.local_ip() {
+            return Ok(());
+        }
+        let Ok(view) = parse_tcp(&ip) else {
+            return Ok(());
+        };
+        let delivery = self.deliver(&view, from, iss, now(), tx);
+        match delivery {
+            Delivery::Dropped | Delivery::Slot(_, TcpEvent::Refused(_)) => out.refused += 1,
+            Delivery::Slot(..) => out.recv_segments += 1,
+            Delivery::Displaced(n, station) => {
+                out.recv_segments += 1;
+                link.send_to(station, &tx[..n])?;
+                out.sent_segments += 1;
+                self.segments_out += 1;
+            }
+            Delivery::Reply(n) | Delivery::Reset(n) => {
+                out.refused += u64::from(matches!(delivery, Delivery::Reset(_)));
+                link.send_to(from, &tx[..n])?;
+                out.sent_segments += 1;
+                self.segments_out += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// Put on the wire what every slot owes.
+    fn transmit<L: ServerLink + ?Sized>(
+        &mut self,
+        link: &L,
+        now: &mut dyn FnMut() -> u64,
+        tx: &mut [u8],
+        out: &mut Served,
+    ) -> Result<(), LinkError> {
+        for slot in &mut self.slots {
+            let half_open = slot.half_open();
+            while let Some(n) = slot.conn.poll_transmit(now(), tx) {
+                link.send_to(slot.station, &tx[..n])?;
+                out.sent_segments += 1;
+                self.segments_out += 1;
+            }
+            // The peer never acknowledged our SYN+ACK: the slot is free again.
+            if half_open && slot.conn.state() == TcpState::Listen {
+                self.half_open_dropped += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// One turn of the wire: at most `takes` datagrams in, what is owed out. A peer this side
+    /// has finished with and that has not ended `linger` ticks later is reset.
+    pub fn turn<L: ServerLink + ?Sized>(
+        &mut self,
+        link: &L,
+        spins: u64,
+        takes: usize,
+        iss: &mut dyn FnMut([u8; 4], u16) -> u32,
+        now: &mut dyn FnMut() -> u64,
+        linger: u64,
+    ) -> Result<(), LinkError> {
+        let mut tx = [0u8; TX_BUF_MIN];
+        let mut rx = [0u8; TX_BUF_MIN];
+        let mut out = Served::default();
+        for _ in 0..takes {
+            let Some((n, from)) = link.recv_from(spins, crate::tcp::PROTOCOL_TCP, &mut rx)? else {
+                break;
+            };
+            self.take_datagram(link, &rx[..n], from, iss, now, &mut tx, &mut out)?;
+        }
+        let t = now();
+        self.note_progress(t);
+        for slot in self.slots.iter_mut().filter(|s| s.answering) {
+            let ours_is_over = matches!(
+                slot.conn.state(),
+                TcpState::FinWait1 | TcpState::FinWait2 | TcpState::Closing | TcpState::LastAck
+            );
+            if ours_is_over && t.saturating_sub(slot.since.unwrap_or(t)) >= linger {
+                if let Some(n) = slot.conn.abort(&mut tx) {
+                    link.send_to(slot.station, &tx[..n])?;
+                    self.segments_out += 1;
+                }
+            }
+        }
+        self.transmit(link, now, &mut tx, &mut out)
+    }
+
+    /// The oldest established peer nobody holds yet. It gives way to nobody from here on.
+    pub fn take(&mut self) -> Option<Held> {
+        let i = (0..LISTEN_BACKLOG)
+            .filter(|&i| {
+                let s = &self.slots[i];
+                !s.answering
+                    && matches!(s.conn.state(), TcpState::Established | TcpState::CloseWait)
+            })
+            .min_by_key(|&i| self.slots[i].order)?;
+        self.slots[i].answering = true;
+        Some(Held {
+            slot: i,
+            order: self.slots[i].order,
+        })
+    }
+
+    /// The connection `held` names, while its slot is still that peer's.
+    pub fn held(&mut self, held: Held) -> Option<&mut Connection> {
+        let slot = &mut self.slots[held.slot];
+        (slot.order == held.order).then_some(&mut slot.conn)
+    }
+
+    /// Close this side of a held peer: what is staged goes out, then a FIN.
+    pub fn finish(&mut self, held: Held, now: u64) {
+        let slot = &mut self.slots[held.slot];
+        if slot.order == held.order {
+            let _ = slot.conn.close();
+            slot.since = Some(now);
+        }
+    }
+}
+
 /// [`serve`] with a reply that does not depend on the request.
 pub fn serve_once<L: ServerLink + ?Sized>(
     link: &L,
@@ -788,31 +932,7 @@ pub fn serve<L: ServerLink + ?Sized>(
         if let Some((n, from)) =
             link.recv_from(plan.spins_per_turn, crate::tcp::PROTOCOL_TCP, &mut rx)?
         {
-            if let Ok(ip) = parse_ipv4(&rx[..n]) {
-                if ip.dst == link.local_ip() {
-                    if let Ok(view) = parse_tcp(&ip) {
-                        let delivery = listener.deliver(&view, from, iss, now(), &mut tx);
-                        match delivery {
-                            Delivery::Dropped | Delivery::Slot(_, TcpEvent::Refused(_)) => {
-                                out.refused += 1
-                            }
-                            Delivery::Slot(..) => out.recv_segments += 1,
-                            Delivery::Displaced(n, station) => {
-                                out.recv_segments += 1;
-                                link.send_to(station, &tx[..n])?;
-                                out.sent_segments += 1;
-                                listener.segments_out += 1;
-                            }
-                            Delivery::Reply(n) | Delivery::Reset(n) => {
-                                out.refused += u64::from(matches!(delivery, Delivery::Reset(_)));
-                                link.send_to(from, &tx[..n])?;
-                                out.sent_segments += 1;
-                                listener.segments_out += 1;
-                            }
-                        }
-                    }
-                }
-            }
+            listener.take_datagram(link, &rx[..n], from, iss, now, &mut tx, &mut out)?;
         }
 
         // Every established peer has its own time, answered or waiting.
@@ -884,18 +1004,7 @@ pub fn serve<L: ServerLink + ?Sized>(
             }
         }
 
-        for slot in &mut listener.slots {
-            let half_open = slot.half_open();
-            while let Some(n) = slot.conn.poll_transmit(now(), &mut tx) {
-                link.send_to(slot.station, &tx[..n])?;
-                out.sent_segments += 1;
-                listener.segments_out += 1;
-            }
-            // The peer never acknowledged our SYN+ACK: the slot is free again.
-            if half_open && slot.conn.state() == TcpState::Listen {
-                listener.half_open_dropped += 1;
-            }
-        }
+        listener.transmit(link, now, &mut tx, &mut out)?;
         out.half_open_dropped = listener.half_open_dropped - dropped_before;
 
         match active.map(|i| listener.slots[i].conn.state()) {

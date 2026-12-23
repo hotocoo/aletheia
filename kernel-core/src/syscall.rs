@@ -63,6 +63,11 @@ pub const SYS_NET_CONNECT: u64 = 18;
 pub const SYS_NET_SEND: u64 = 19;
 /// `SYS_NET_RECV(buf, len)` (ADR-301): bytes received; 0 once the peer has closed.
 pub const SYS_NET_RECV: u64 = 20;
+/// `SYS_NET_LISTEN(port)` (ADR-309): serve the one port the operator named. 0, or `u64::MAX`.
+pub const SYS_NET_LISTEN: u64 = 21;
+/// `SYS_NET_ACCEPT()` (ADR-309): finish with the peer held and take the next one. 0 once one is
+/// held for [`SYS_NET_SEND`] and [`SYS_NET_RECV`], [`crate::progsock::AGAIN`] while none called.
+pub const SYS_NET_ACCEPT: u64 = 22;
 /// Upper 32 bits of [`SYS_PROCESS_INFO`] response.
 pub const PROCESS_INFO_TERMINATED_SHIFT: u32 = 32;
 
@@ -102,6 +107,8 @@ pub enum Syscall {
     NetConnect,
     NetSend,
     NetRecv,
+    NetListen,
+    NetAccept,
 }
 
 impl Syscall {
@@ -128,6 +135,8 @@ impl Syscall {
             SYS_NET_CONNECT => Some(Self::NetConnect),
             SYS_NET_SEND => Some(Self::NetSend),
             SYS_NET_RECV => Some(Self::NetRecv),
+            SYS_NET_LISTEN => Some(Self::NetListen),
+            SYS_NET_ACCEPT => Some(Self::NetAccept),
             _ => None,
         }
     }
@@ -155,6 +164,8 @@ impl Syscall {
             Self::NetConnect => SYS_NET_CONNECT,
             Self::NetSend => SYS_NET_SEND,
             Self::NetRecv => SYS_NET_RECV,
+            Self::NetListen => SYS_NET_LISTEN,
+            Self::NetAccept => SYS_NET_ACCEPT,
         }
     }
 
@@ -169,7 +180,11 @@ impl Syscall {
             Self::FsWrite => Some("fs.write"),
             Self::FsList => Some("fs.inspect"),
             Self::ProcessKill => Some("process.kill"),
-            Self::NetConnect | Self::NetSend | Self::NetRecv => Some("net.connect"),
+            Self::NetConnect
+            | Self::NetSend
+            | Self::NetRecv
+            | Self::NetListen
+            | Self::NetAccept => Some("net.connect"),
             Self::WriteConsole => Some("console.output"),
             Self::Present | Self::PollInput => Some("window.present"),
             // Reading the clock touches no object: like yielding, it needs no authority. Growing
@@ -209,6 +224,8 @@ mod tests {
             Syscall::NetConnect,
             Syscall::NetSend,
             Syscall::NetRecv,
+            Syscall::NetListen,
+            Syscall::NetAccept,
         ] {
             assert_eq!(Syscall::decode(syscall.number()), Some(syscall));
         }
@@ -216,7 +233,7 @@ mod tests {
 
     #[test]
     fn unknown_numbers_fail_closed() {
-        for number in [0, SYS_NET_RECV + 1, 99, u64::MAX] {
+        for number in [0, SYS_NET_ACCEPT + 1, 99, u64::MAX] {
             assert_eq!(Syscall::decode(number), None);
         }
     }

@@ -76,6 +76,12 @@ path = "src/edit.rs"
 test = false
 bench = false
 
+[[bin]]
+name = "echod"
+path = "src/echod.rs"
+test = false
+bench = false
+
 [profile.release]
 opt-level = "s"
 panic = "abort"

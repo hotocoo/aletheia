@@ -30,7 +30,7 @@ pub const FS_READ: &str = "fs.read";
 pub const FS_WRITE: &str = "fs.write";
 /// The action `SYS_FS_LIST` is authorized as (ADR-292).
 pub const FS_LIST: &str = "fs.inspect";
-/// The action the three network calls are authorized as (ADR-301). Where a run may connect is
+/// The action the network calls are authorized as (ADR-301, ADR-309). Where a run may connect is
 /// decided by the console, from what the operator typed.
 pub const NET_CONNECT: &str = "net.connect";
 /// The action `SYS_PRESENT` is authorized as (ADR-215).
@@ -372,6 +372,9 @@ pub fn serve_object_write(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NetRequest {
     Connect(crate::progsock::Destination),
+    /// Serve a port (ADR-309).
+    Listen(u16),
+    Accept,
     Send(NetBuf),
     Recv(NetBuf),
 }
@@ -399,6 +402,13 @@ pub fn admit_net(num: u64, grant: Option<&Grant>, a: u64, b: u64, w: Window) -> 
             port,
         }));
     }
+    if num == crate::syscall::SYS_NET_LISTEN {
+        let port = u16::try_from(a).ok().filter(|&p| p != 0)?;
+        return Some(NetRequest::Listen(port));
+    }
+    if num == crate::syscall::SYS_NET_ACCEPT {
+        return Some(NetRequest::Accept);
+    }
     let len = usize::try_from(b)
         .ok()
         .filter(|n| (1..=crate::progsock::IO_MAX).contains(n))?;
@@ -425,6 +435,8 @@ pub fn serve_net(
 ) -> u64 {
     let (b, send) = match req {
         NetRequest::Connect(to) => return services.net_connect(*to),
+        NetRequest::Listen(port) => return services.net_listen(*port),
+        NetRequest::Accept => return services.net_accept(),
         NetRequest::Send(b) => (b, true),
         NetRequest::Recv(b) => (b, false),
     };
@@ -474,7 +486,9 @@ pub fn admit_fs(num: u64, grant: Option<&Grant>, args: [u64; 4], w: Window) -> O
         }
         crate::syscall::SYS_NET_CONNECT
         | crate::syscall::SYS_NET_SEND
-        | crate::syscall::SYS_NET_RECV => {
+        | crate::syscall::SYS_NET_RECV
+        | crate::syscall::SYS_NET_LISTEN
+        | crate::syscall::SYS_NET_ACCEPT => {
             admit_net(num, grant, name, name_len, w).map(FsRequest::Net)
         }
         _ => None,
@@ -642,8 +656,15 @@ pub trait ProgramServices {
     ) -> Result<Option<(usize, u64)>, crate::fs::FsError> {
         Err(crate::fs::FsError::NotFound)
     }
-    /// The network calls (ADR-301), refused unless the run was handed a destination.
+    /// The network calls (ADR-301, ADR-309), refused unless the run was handed a destination or a
+    /// port.
     fn net_connect(&mut self, _to: crate::progsock::Destination) -> u64 {
+        u64::MAX
+    }
+    fn net_listen(&mut self, _port: u16) -> u64 {
+        u64::MAX
+    }
+    fn net_accept(&mut self) -> u64 {
         u64::MAX
     }
     fn net_send(&mut self, _bytes: &[u8]) -> u64 {
