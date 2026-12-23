@@ -6,12 +6,14 @@
 //! [`POLL_NAP_NS`], so the sleep budget (ADR-287) and Ctrl-C (ADR-293) bound the wait without a
 //! second wait loop. Where the connection may go, or which port is served, is decided by the
 //! console, not here.
+//!
+//! The same destination may instead be sent UDP datagrams (ADR-327): a run does one or the other.
 
 use crate::netguard::SECRET_LEN;
 use crate::tcp::parse_tcp;
 use crate::tcpconn::{Connection, TcpState, TX_BUF_MIN};
 use crate::tcpnet::{Held, Ipv4Link, Listener, ServerLink};
-use crate::udpv4::parse_ipv4;
+use crate::udpv4::{build_datagram, parse_ipv4, parse_udp, PROTOCOL_UDP};
 
 /// What a network call answers when there is nothing yet: ask again. `u64::MAX` stays "refused".
 pub const AGAIN: u64 = u64::MAX - 1;
@@ -20,6 +22,12 @@ pub const IO_MAX: usize = 512;
 /// How long a program told [`AGAIN`] sleeps before it asks again. Charged against the sleep
 /// budget of a blocking run, so a silent peer holds the console no longer than a sleeper does.
 pub const POLL_NAP_NS: u64 = 10_000_000;
+/// What a datagram call with a length of 0 or over [`IO_MAX`] answers (ADR-327).
+pub const BAD_LENGTH: u64 = u64::MAX - 2;
+/// Datagrams held for a program between its receives. One more is dropped, the newest, and counted.
+pub const UDP_QUEUE: usize = 4;
+/// The largest IPv4 datagram an Ethernet frame carries, so none that arrives is missed.
+const DATAGRAM_ROOM: usize = 1500;
 /// Device polls one look at the wire waits for a datagram: short, the program asks again.
 const SPINS: u64 = 1_000;
 /// Datagrams one call takes at most, so a flooding peer cannot keep the call from returning.
@@ -109,8 +117,54 @@ pub trait Port {
     /// Finish with the peer held, then 0 when another is held for send and receive, [`AGAIN`]
     /// while none has called, `u64::MAX` when no port is served.
     fn accept(&mut self) -> u64;
+    /// Send one datagram to `to`: its length, [`BAD_LENGTH`], or `u64::MAX` (ADR-327).
+    fn udp_send(&mut self, _to: Destination, _bytes: &[u8]) -> u64 {
+        u64::MAX
+    }
+    /// The next datagram from `to` into `out`: its true length, which is more than `out` holds
+    /// when it was cut, [`AGAIN`], [`BAD_LENGTH`], or `u64::MAX`.
+    fn udp_recv(&mut self, _to: Destination, _out: &mut [u8]) -> u64 {
+        u64::MAX
+    }
+    /// Datagrams dropped this run: strays, and those there was no room for.
+    fn drops(&self) -> (u32, u32) {
+        (0, 0)
+    }
     /// End the connection, or reset the served port's peers, and free the slot for the next run.
     fn close(&mut self);
+}
+
+/// One datagram held: its true length, and as much of it as a receive can ever take.
+#[derive(Clone, Copy)]
+struct Datagram {
+    len: usize,
+    bytes: [u8; IO_MAX],
+}
+
+/// The datagrams of a run, in fixed storage (ADR-327).
+struct Datagrams {
+    held: [Datagram; UDP_QUEUE],
+    first: usize,
+    count: usize,
+    /// Dropped: not from the typed address and port to ours, or damaged.
+    stray: u32,
+    /// Dropped: from the peer, with no room left.
+    overflow: u32,
+    rx: [u8; DATAGRAM_ROOM],
+}
+
+impl Datagrams {
+    const EMPTY: Self = Datagrams {
+        held: [Datagram {
+            len: 0,
+            bytes: [0; IO_MAX],
+        }; UDP_QUEUE],
+        first: 0,
+        count: 0,
+        stray: 0,
+        overflow: 0,
+        rx: [0; DATAGRAM_ROOM],
+    };
 }
 
 /// The one slot: its buffers are here, so no call allocates.
@@ -122,6 +176,9 @@ pub struct Socket<L, S> {
     up: Option<Dialled<L>>,
     /// A connection was asked for: one a run, whether or not it came up.
     spent: bool,
+    /// The run exchanges datagrams: `up` then only carries the link and the local port.
+    udp: bool,
+    datagrams: Datagrams,
     tx: [u8; TX_BUF_MIN],
     rx: [u8; TX_BUF_MIN],
 }
@@ -139,6 +196,8 @@ impl<L: Ipv4Link, S: ServerLink> Socket<L, S> {
             now,
             up: None,
             spent: false,
+            udp: false,
+            datagrams: Datagrams::EMPTY,
             tx: [0; TX_BUF_MIN],
             rx: [0; TX_BUF_MIN],
         }
@@ -178,6 +237,44 @@ impl<L: Ipv4Link, S: ServerLink> Socket<L, S> {
         self.transmit();
     }
 
+    /// Make the link and the unpredictable local port on the run's first datagram call (ADR-265).
+    fn datagram_up(&mut self, to: Destination) -> bool {
+        if !self.spent && self.server.is_none() {
+            self.spent = true;
+            self.udp = true;
+            self.up = (self.dial)(to);
+        }
+        self.udp && self.up.is_some()
+    }
+
+    /// Take what has arrived from `to` into the queue; everything else is dropped and counted.
+    fn take_datagrams(&mut self, to: Destination) {
+        let Some(up) = self.up.as_ref() else { return };
+        let q = &mut self.datagrams;
+        for _ in 0..SEGMENTS_PER_CALL {
+            let Ok(n @ 1..) = up.link.recv_ipv4(SPINS, PROTOCOL_UDP, &mut q.rx) else {
+                break;
+            };
+            let ip = parse_ipv4(&q.rx[..n]).ok();
+            let ip = ip.filter(|ip| ip.src == to.ip && ip.dst == up.link.local_ip());
+            let udp = ip.and_then(|ip| parse_udp(&ip).ok());
+            let Some(udp) = udp.filter(|u| u.sport == to.port && u.dport == up.conn.local_port())
+            else {
+                q.stray = q.stray.saturating_add(1);
+                continue;
+            };
+            if q.count == UDP_QUEUE {
+                q.overflow = q.overflow.saturating_add(1);
+                continue;
+            }
+            let slot = &mut q.held[(q.first + q.count) % UDP_QUEUE];
+            let kept = udp.payload.len().min(IO_MAX);
+            slot.len = udp.payload.len();
+            slot.bytes[..kept].copy_from_slice(&udp.payload[..kept]);
+            q.count += 1;
+        }
+    }
+
     fn state(&self) -> TcpState {
         self.up
             .as_ref()
@@ -187,6 +284,9 @@ impl<L: Ipv4Link, S: ServerLink> Socket<L, S> {
 
 impl<L: Ipv4Link, S: ServerLink> Port for Socket<L, S> {
     fn connect(&mut self, to: Destination) -> u64 {
+        if self.udp {
+            return u64::MAX;
+        }
         if !self.spent {
             self.spent = true;
             self.up = (self.dial)(to);
@@ -203,6 +303,51 @@ impl<L: Ipv4Link, S: ServerLink> Port for Socket<L, S> {
             TcpState::SynSent => AGAIN,
             _ => u64::MAX,
         }
+    }
+
+    fn udp_send(&mut self, to: Destination, bytes: &[u8]) -> u64 {
+        if bytes.is_empty() || bytes.len() > IO_MAX {
+            return BAD_LENGTH;
+        }
+        if !self.datagram_up(to) {
+            return u64::MAX;
+        }
+        let Some(up) = self.up.as_ref() else {
+            return u64::MAX;
+        };
+        let (local, port) = (up.link.local_ip(), up.conn.local_port());
+        let sent = build_datagram(&mut self.tx, 0, local, to.ip, port, to.port, bytes)
+            .is_some_and(|d| up.link.send_ipv4(d).is_ok());
+        if sent {
+            bytes.len() as u64
+        } else {
+            u64::MAX
+        }
+    }
+
+    fn udp_recv(&mut self, to: Destination, out: &mut [u8]) -> u64 {
+        if out.is_empty() || out.len() > IO_MAX {
+            return BAD_LENGTH;
+        }
+        if !self.datagram_up(to) {
+            return u64::MAX;
+        }
+        self.take_datagrams(to);
+        let q = &mut self.datagrams;
+        if q.count == 0 {
+            return AGAIN;
+        }
+        let d = &q.held[q.first];
+        let n = d.len.min(IO_MAX).min(out.len());
+        out[..n].copy_from_slice(&d.bytes[..n]);
+        let len = d.len as u64;
+        q.first = (q.first + 1) % UDP_QUEUE;
+        q.count -= 1;
+        len
+    }
+
+    fn drops(&self) -> (u32, u32) {
+        (self.datagrams.stray, self.datagrams.overflow)
     }
 
     fn listen(&mut self, port: u16) -> u64 {
@@ -305,7 +450,8 @@ impl<L: Ipv4Link, S: ServerLink> Port for Socket<L, S> {
             let _ = server.listener.shutdown(&server.bound.link);
         }
         self.server = None;
-        if let Some(up) = self.up.as_mut() {
+        // A datagram run has no connection to end.
+        if let Some(up) = self.up.as_mut().filter(|_| !self.udp) {
             let deadline = (self.now)().saturating_add(up.conn.rto_floor() * CLOSE_RTOS);
             // Staged bytes and a FIN go out; a connection still opening has nothing to flush.
             if up.conn.state() != TcpState::SynSent {
@@ -327,6 +473,9 @@ impl<L: Ipv4Link, S: ServerLink> Port for Socket<L, S> {
         }
         self.up = None;
         self.spent = false;
+        self.udp = false;
+        let q = &mut self.datagrams;
+        (q.first, q.count, q.stray, q.overflow) = (0, 0, 0, 0);
     }
 }
 

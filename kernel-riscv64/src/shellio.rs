@@ -345,6 +345,7 @@ fn mount_or_format<D: BlockDevice>(dev: &mut D) -> Option<Filesystem> {
                 ("tally", crate::usermode::USERLAND_TALLY),
                 ("dial", crate::usermode::USERLAND_DIAL),
                 ("echod", crate::usermode::USERLAND_ECHOD),
+                ("query", crate::usermode::USERLAND_QUERY),
                 ("counter", crate::usermode::USERLAND_COUNTER),
                 ("draw", crate::usermode::USERLAND_DRAW),
                 ("snake", crate::usermode::USERLAND_SNAKE),

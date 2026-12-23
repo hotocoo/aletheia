@@ -82,6 +82,12 @@ path = "src/echod.rs"
 test = false
 bench = false
 
+[[bin]]
+name = "query"
+path = "src/query.rs"
+test = false
+bench = false
+
 [profile.release]
 opt-level = "s"
 panic = "abort"

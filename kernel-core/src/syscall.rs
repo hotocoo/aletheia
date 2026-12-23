@@ -68,6 +68,13 @@ pub const SYS_NET_LISTEN: u64 = 21;
 /// `SYS_NET_ACCEPT()` (ADR-309): finish with the peer held and take the next one. 0 once one is
 /// held for [`SYS_NET_SEND`] and [`SYS_NET_RECV`], [`crate::progsock::AGAIN`] while none called.
 pub const SYS_NET_ACCEPT: u64 = 22;
+/// `SYS_UDP_SEND(buf, len)` (ADR-327): one datagram of 1 to [`crate::progsock::IO_MAX`] bytes to
+/// the address the operator typed; the program names none. The length,
+/// [`crate::progsock::BAD_LENGTH`], or `u64::MAX`.
+pub const SYS_UDP_SEND: u64 = 23;
+/// `SYS_UDP_RECV(buf, len)` (ADR-327): the next datagram from that address; its true length, so
+/// one over `len` was cut. [`crate::progsock::AGAIN`] while there is none.
+pub const SYS_UDP_RECV: u64 = 24;
 /// `SYS_READ_INPUT(buf, len)` (ADR-314): the next of the run's input, from the program before it
 /// on the line; the bytes copied, 0 at the end, refused when the run was handed none.
 pub const SYS_READ_INPUT: u64 = 25;
@@ -112,6 +119,8 @@ pub enum Syscall {
     NetRecv,
     NetListen,
     NetAccept,
+    UdpSend,
+    UdpRecv,
     ReadInput,
 }
 
@@ -141,6 +150,8 @@ impl Syscall {
             SYS_NET_RECV => Some(Self::NetRecv),
             SYS_NET_LISTEN => Some(Self::NetListen),
             SYS_NET_ACCEPT => Some(Self::NetAccept),
+            SYS_UDP_SEND => Some(Self::UdpSend),
+            SYS_UDP_RECV => Some(Self::UdpRecv),
             SYS_READ_INPUT => Some(Self::ReadInput),
             _ => None,
         }
@@ -171,6 +182,8 @@ impl Syscall {
             Self::NetRecv => SYS_NET_RECV,
             Self::NetListen => SYS_NET_LISTEN,
             Self::NetAccept => SYS_NET_ACCEPT,
+            Self::UdpSend => SYS_UDP_SEND,
+            Self::UdpRecv => SYS_UDP_RECV,
             Self::ReadInput => SYS_READ_INPUT,
         }
     }
@@ -190,7 +203,9 @@ impl Syscall {
             | Self::NetSend
             | Self::NetRecv
             | Self::NetListen
-            | Self::NetAccept => Some("net.connect"),
+            | Self::NetAccept
+            | Self::UdpSend
+            | Self::UdpRecv => Some("net.connect"),
             Self::WriteConsole => Some("console.output"),
             Self::Present | Self::PollInput => Some("window.present"),
             // Reading the clock touches no object: like yielding, it needs no authority. Growing
@@ -232,6 +247,8 @@ mod tests {
             Syscall::NetRecv,
             Syscall::NetListen,
             Syscall::NetAccept,
+            Syscall::UdpSend,
+            Syscall::UdpRecv,
             Syscall::ReadInput,
         ] {
             assert_eq!(Syscall::decode(syscall.number()), Some(syscall));
@@ -240,7 +257,7 @@ mod tests {
 
     #[test]
     fn unknown_numbers_fail_closed() {
-        for number in [0, SYS_NET_ACCEPT + 1, 99, u64::MAX] {
+        for number in [0, SYS_READ_INPUT + 1, 99, u64::MAX] {
             assert_eq!(Syscall::decode(number), None);
         }
     }

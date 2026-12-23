@@ -42,6 +42,12 @@ command -v python3 >/dev/null 2>&1 || { echo "TCP-E2E: SKIP (python3 is needed f
 # printed what was typed".
 REQUEST="hello-from-aletheia"
 ANSWER_PREFIX="peer-saw:"
+# What the datagram program sends (ADR-327), and the answers it must and must not print. The peer
+# serves UDP on the same port number as TCP; `udp-big` is answered with more than one receive takes.
+UDP_REQUEST="udp-asks"
+UDP_BIG="udp-big"
+UDP_STRAY="from-a-wrong-port"
+UDP_BIG_BYTES=600
 # What the program sends, and what the peer never answers.
 PROGRAM_REQUEST="program-asks"
 SILENT_REQUEST="say-nothing"
@@ -179,15 +185,34 @@ PORT_FILE="$(mktemp)"
 # than fed on stdin, because a here-document and a background job do not share stdin.
 PEER_PY="$(mktemp)"
 cat > "$PEER_PY" <<'PYSRC'
-import socket, sys, threading
+import socket, sys, threading, time
 
 port_file, silent = sys.argv[1], sys.argv[2].encode()
+big, stray_text, big_bytes = sys.argv[3].encode(), sys.argv[4].encode(), int(sys.argv[5])
 # How long one connection may say nothing before this peer gives up on it.
 IDLE_S = 30
 srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 srv.bind(("127.0.0.1", 0))
 srv.listen(8)
+udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+udp.bind(("127.0.0.1", srv.getsockname()[1]))
+stray = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+stray.bind(("127.0.0.1", 0))
+
+def datagrams():
+    while True:
+        data, addr = udp.recvfrom(2048)
+        print("udp received:", data, flush=True)
+        if data == big:
+            udp.sendto(b"B" * big_bytes, addr)
+        else:
+            # The wrong port first, so the guest has it in hand before the answer.
+            stray.sendto(stray_text, addr)
+            time.sleep(0.2)
+            udp.sendto(b"udp-saw:" + data, addr)
+
+threading.Thread(target=datagrams, daemon=True).start()
 with open(port_file, "w") as f:
     f.write(str(srv.getsockname()[1]))
 srv.settimeout(600)
@@ -230,7 +255,7 @@ while True:
     print("peer accepted:", addr, flush=True)
     threading.Thread(target=serve, args=(conn,), daemon=True).start()
 PYSRC
-python3 "$PEER_PY" "$PORT_FILE" "$SILENT_REQUEST" >"$PEER_LOG" 2>&1 &
+python3 "$PEER_PY" "$PORT_FILE" "$SILENT_REQUEST" "$UDP_BIG" "$UDP_STRAY" "$UDP_BIG_BYTES" >"$PEER_LOG" 2>&1 &
 PEER_PID=$!
 
 # Wait for the peer to publish its port.
@@ -365,6 +390,8 @@ SESSION_CMDS=("tcp 10.0.2.2 1 nobody-listens-here" "tcp 10.0.2.2 $PEER_PORT $REQ
   "start dial 10.0.2.2:$PEER_PORT $PROGRAM_REQUEST"
   "run dial 10.0.2.2:$PEER_PORT $SILENT_REQUEST"
   "run dial 10.0.2.2:$PEER_PORT $PROGRAM_REQUEST"
+  "start query 10.0.2.2:$PEER_PORT $UDP_REQUEST"
+  "run query 10.0.2.2:$PEER_PORT $UDP_REQUEST" "run query 10.0.2.2:$PEER_PORT $UDP_BIG"
   "start echod :$LISTEN_PORT" "run echod :$LISTEN_PORT" "run echod :$LISTEN_PORT"
   "listen 0 nothing" "listen ${LISTEN_PORT}x2 $LISTEN_ANSWER" "listen ${LISTEN_PORT}x2 $CROWD_ANSWER" "halt")
 
@@ -401,6 +428,19 @@ check_transcript() {
     || { echo "  FAIL [$label] the interrupted program's connection was not ended when its run was"; bad=1; }
   [ "$(grep -c "peer received: b'$PROGRAM_REQUEST" "$PEER_LOG")" -eq $(( PROGRAM_SEEN + 1 )) ] \
     || { echo "  FAIL [$label] the peer did not receive exactly one program request"; bad=1; }
+  # Datagrams (ADR-327): answered by the typed port only, the stray counted, a long one named cut,
+  # and a started program, handed no destination, refused.
+  grep -q "udp-saw:$UDP_REQUEST" <<<"$log" \
+    || { echo "  FAIL [$label] the program did not receive the datagram answer"; bad=1; }
+  grep -q "$UDP_STRAY" <<<"$log" \
+    && { echo "  FAIL [$label] a datagram from a wrong port reached the program"; bad=1; }
+  grep -q "run: query dropped 1 datagram(s) not from the typed address" <<<"$log" \
+    || { echo "  FAIL [$label] the stray datagram was not counted"; bad=1; }
+  grep -q "query: the answer was cut to 512 bytes" <<<"$log" \
+      && grep -q "run: query exited with status $UDP_BIG_BYTES " <<<"$log" \
+    || { echo "  FAIL [$label] a long datagram was not reported as cut"; bad=1; }
+  grep -q "query: refused" <<<"$log" \
+    || { echo "  FAIL [$label] a started program, handed no destination, sent a datagram"; bad=1; }
   # The program that serves (ADR-309), counted from the leg's start like the rest.
   grep -q "echod: listening refused" <<<"$log" \
     || { echo "  FAIL [$label] a started server, handed no port, was not refused"; bad=1; }

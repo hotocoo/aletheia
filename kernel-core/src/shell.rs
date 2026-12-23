@@ -1925,7 +1925,16 @@ fn run_stage<H: ShellHost, D: BlockDevice>(
         .with_net(host.program_net())
         .with_input(input);
     let run = run_program(host, name, args.as_bytes(), bytes, &mut services, out);
-    services.hang_up();
+    let (stray, overflow) = services.hang_up();
+    if stray != 0 || overflow != 0 {
+        outf!(
+            out,
+            "run: {} dropped {} datagram(s) not from the typed address, {} for want of room",
+            name,
+            stray,
+            overflow
+        );
+    }
     (run, services.wrote)
 }
 
@@ -2494,11 +2503,15 @@ impl<'a, D: BlockDevice> RunServices<'a, D> {
         self
     }
 
-    /// The run is over, however it ended: close what it opened.
-    pub fn hang_up(&mut self) {
-        if let Some((_, port)) = self.net.as_mut() {
-            port.close();
-        }
+    /// The run is over, however it ended: close what it opened. The datagrams it dropped
+    /// (ADR-327): strays, and those there was no room for.
+    pub fn hang_up(&mut self) -> (u32, u32) {
+        let Some((_, port)) = self.net.as_mut() else {
+            return (0, 0);
+        };
+        let drops = port.drops();
+        port.close();
+        drops
     }
 }
 
@@ -2585,6 +2598,20 @@ impl<D: BlockDevice> crate::progout::ProgramServices for RunServices<'_, D> {
         self.net
             .as_mut()
             .map_or(u64::MAX, |(_, port)| port.recv(out))
+    }
+
+    fn udp_send(&mut self, bytes: &[u8]) -> u64 {
+        match self.net.as_mut() {
+            Some((crate::progsock::Reach::Dial(to), port)) => port.udp_send(*to, bytes),
+            _ => u64::MAX,
+        }
+    }
+
+    fn udp_recv(&mut self, out: &mut [u8]) -> u64 {
+        match self.net.as_mut() {
+            Some((crate::progsock::Reach::Dial(to), port)) => port.udp_recv(*to, out),
+            _ => u64::MAX,
+        }
     }
 }
 

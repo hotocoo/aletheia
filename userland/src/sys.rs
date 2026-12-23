@@ -17,6 +17,8 @@ pub const SYS_NET_SEND: u64 = 19;
 pub const SYS_NET_RECV: u64 = 20;
 pub const SYS_NET_LISTEN: u64 = 21;
 pub const SYS_NET_ACCEPT: u64 = 22;
+pub const SYS_UDP_SEND: u64 = 23;
+pub const SYS_UDP_RECV: u64 = 24;
 pub const SYS_READ_INPUT: u64 = 25;
 
 #[cfg(target_arch = "aarch64")]
@@ -269,6 +271,29 @@ pub fn listen(port: u16) -> Result<(), ()> {
 /// Finish with the peer held and wait for the next; [`send`] and [`recv`] then talk to it.
 pub fn accept() -> Result<(), ()> {
     settled(SYS_NET_ACCEPT, 0, 0).map(|_| ())
+}
+
+/// Send one datagram of 1 to 512 bytes, from the stack or writable data, to the address the
+/// operator typed (ADR-327).
+pub fn udp_send(bytes: &[u8]) -> Result<(), ()> {
+    // SAFETY: the kernel validates the buffer against this program's own pages.
+    let r = unsafe { syscall2(SYS_UDP_SEND, bytes.as_ptr() as u64, bytes.len() as u64) };
+    if r == bytes.len() as u64 {
+        Ok(())
+    } else {
+        Err(())
+    }
+}
+
+/// The next datagram from that address, without waiting: its true length, more than `buf` holds
+/// when it was cut; `None` when there is none yet, after the sleep the kernel gives.
+pub fn udp_recv(buf: &mut [u8]) -> Result<Option<usize>, ()> {
+    // SAFETY: the kernel writes only inside the buffer of this program's own pages.
+    match unsafe { syscall2(SYS_UDP_RECV, buf.as_mut_ptr() as u64, buf.len() as u64) } {
+        AGAIN => Ok(None),
+        r if r <= u16::MAX.into() => Ok(Some(r as usize)),
+        _ => Err(()),
+    }
 }
 
 /// Grow writable memory to `top` (ADR-230), in zeroed pages above what the program holds; `0` asks

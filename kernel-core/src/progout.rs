@@ -377,6 +377,11 @@ pub enum NetRequest {
     Accept,
     Send(NetBuf),
     Recv(NetBuf),
+    /// One datagram out or in (ADR-327).
+    UdpSend(NetBuf),
+    UdpRecv(NetBuf),
+    /// A datagram call with a length out of bounds: answered by name, nothing touched.
+    BadLength,
 }
 
 /// A buffer in the stack page or in one data page, as [`place_buf`] places it: a network call's,
@@ -412,7 +417,11 @@ pub fn admit_net(num: u64, grant: Option<&Grant>, a: u64, b: u64, w: Window) -> 
     }
     let len = usize::try_from(b)
         .ok()
-        .filter(|n| (1..=crate::progsock::IO_MAX).contains(n))?;
+        .filter(|n| (1..=crate::progsock::IO_MAX).contains(n));
+    let Some(len) = len else {
+        let udp = [crate::syscall::SYS_UDP_SEND, crate::syscall::SYS_UDP_RECV].contains(&num);
+        return udp.then_some(NetRequest::BadLength);
+    };
     let (in_data, data_page, off) = place_buf(a, len, w)?;
     let buf = NetBuf {
         in_data,
@@ -423,6 +432,8 @@ pub fn admit_net(num: u64, grant: Option<&Grant>, a: u64, b: u64, w: Window) -> 
     match num {
         crate::syscall::SYS_NET_SEND => Some(NetRequest::Send(buf)),
         crate::syscall::SYS_NET_RECV => Some(NetRequest::Recv(buf)),
+        crate::syscall::SYS_UDP_SEND => Some(NetRequest::UdpSend(buf)),
+        crate::syscall::SYS_UDP_RECV => Some(NetRequest::UdpRecv(buf)),
         _ => None,
     }
 }
@@ -438,6 +449,15 @@ pub fn serve_net(
         NetRequest::Connect(to) => return services.net_connect(*to),
         NetRequest::Listen(port) => return services.net_listen(*port),
         NetRequest::Accept => return services.net_accept(),
+        NetRequest::BadLength => return crate::progsock::BAD_LENGTH,
+        NetRequest::UdpSend(b) => {
+            return buf_page(b, stack_page, data_pages)
+                .map_or(u64::MAX, |bytes| services.udp_send(bytes))
+        }
+        NetRequest::UdpRecv(b) => {
+            return buf_page(b, stack_page, data_pages)
+                .map_or(u64::MAX, |bytes| services.udp_recv(bytes))
+        }
         NetRequest::Send(b) => (b, true),
         NetRequest::Recv(b) => (b, false),
     };
@@ -512,7 +532,9 @@ pub fn admit_fs(num: u64, grant: Option<&Grant>, args: [u64; 4], w: Window) -> O
         | crate::syscall::SYS_NET_SEND
         | crate::syscall::SYS_NET_RECV
         | crate::syscall::SYS_NET_LISTEN
-        | crate::syscall::SYS_NET_ACCEPT => {
+        | crate::syscall::SYS_NET_ACCEPT
+        | crate::syscall::SYS_UDP_SEND
+        | crate::syscall::SYS_UDP_RECV => {
             admit_net(num, grant, name, name_len, w).map(FsRequest::Net)
         }
         crate::syscall::SYS_READ_INPUT => {
@@ -702,6 +724,13 @@ pub trait ProgramServices {
         u64::MAX
     }
     fn net_recv(&mut self, _out: &mut [u8]) -> u64 {
+        u64::MAX
+    }
+    /// One datagram to, or from, the destination the run was handed (ADR-327).
+    fn udp_send(&mut self, _bytes: &[u8]) -> u64 {
+        u64::MAX
+    }
+    fn udp_recv(&mut self, _out: &mut [u8]) -> u64 {
         u64::MAX
     }
     /// The next of the run's input into `out` (ADR-314): the bytes copied, 0 at the end, refused
