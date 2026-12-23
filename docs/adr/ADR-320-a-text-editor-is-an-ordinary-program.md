@@ -25,7 +25,9 @@ A person could read an object and replace it from the console, but could not edi
 * **Saving** replaces the object whole. A refused save shows `NOT SAVED` and keeps the text.
   Ctrl+Q with unsaved changes asks once.
 * **Use `start edit NAME`.** A background job writes what `start` named (ADR-300) and has no
-  run budget.
+  run budget. It still has a job's limits: 64 saves in all, no save while the console is locked or
+  under another login (ADR-300), and memory reclaim may end it (ADR-238). What it says when it
+  refuses an object is printed when the job ends.
 
 ## Evidence
 

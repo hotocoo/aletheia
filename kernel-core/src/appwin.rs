@@ -77,8 +77,9 @@ pub fn window_key(code: u16, value: u32, ctrl: bool, alt: bool) -> Option<u8> {
     const KEY_S: u16 = 31;
     const KEY_PAGEUP: u16 = 104;
     const KEY_PAGEDOWN: u16 = 109;
-    // Press or auto-repeat.
-    if !matches!(value, 1 | 2) || alt {
+    // Press, or for paging also auto-repeat: a held Ctrl+Q must not answer its own question.
+    let paging = matches!(code, KEY_PAGEUP | KEY_PAGEDOWN);
+    if !(value == 1 || value == 2 && paging) || alt {
         return None;
     }
     match code {
@@ -528,6 +529,9 @@ mod tests {
         assert_eq!(window_key(31, 1, false, false), None);
         assert_eq!(window_key(31, 0, true, false), None);
         assert_eq!(window_key(16, 1, true, true), None);
+        // Save and quit do not auto-repeat.
+        assert_eq!(window_key(16, 2, true, false), None);
+        assert_eq!(window_key(31, 2, true, false), None);
     }
 
     #[test]
