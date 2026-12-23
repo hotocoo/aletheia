@@ -12,7 +12,10 @@ use core::ptr::{read_volatile, write_volatile};
 
 use crate::dma::DmaRegistry;
 use crate::virtioblk::VirtioHal;
-use crate::virtionet::{be16, dhcp_payload, put_be16, take_lease, Addressing, ETH_HDR_LEN};
+use crate::virtionet::{
+    be16, keep_lease, lease_wait, put_be16, take_lease, Addressing, LeaseEvent, ETH_HDR_LEN,
+    LEASE_POLL,
+};
 
 // Registers (SDM §13.4).
 pub const REG_CTRL: usize = 0x0000;
@@ -279,13 +282,34 @@ impl<H: VirtioHal, R: Regs> E1000<H, R> {
     /// Take a DHCP lease over this NIC and configure it from the ACK (ADR-234); `None`, with
     /// nothing changed, when the network does not complete the exchange.
     pub fn dhcp_lease(&self, xid: u32) -> Option<Addressing> {
-        let (_, addr) = take_lease(self.mac, xid, self.addr.get(), |frame, accept| {
+        let now = H::now_ns();
+        let (_, addr) = take_lease(self.mac, xid, self.addr.get(), now, |frame, accept| {
             self.send(frame).ok()?;
-            self.recv_until(20_000_000, |f| dhcp_payload(f).and_then(accept))
-                .ok()
+            self.recv_until(20_000_000, accept).ok()
         })?;
         self.addr.set(addr);
         Some(addr)
+    }
+
+    /// As [`crate::virtionet::VirtioNet::keep_lease`] (ADR-321).
+    pub fn keep_lease(&self, force: bool) -> Option<LeaseEvent> {
+        keep_lease(self.mac, &self.addr, force, H::now_ns, |frame, accept| {
+            self.send(frame).ok()?;
+            lease_wait(
+                (self.mac, self.ip()),
+                accept,
+                H::now_ns,
+                |heard| self.recv_until(LEASE_POLL, heard).ok(),
+                |answer| {
+                    let _ = self.send(answer);
+                },
+            )
+        })
+    }
+
+    pub fn lease_view(&self) -> (crate::dhcp::Phase, u64) {
+        let (lease, now) = (self.addr.get().lease, H::now_ns());
+        (lease.phase(now), lease.remaining_secs(now))
     }
 
     pub fn link_up(&self) -> bool {

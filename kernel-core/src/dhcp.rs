@@ -50,6 +50,21 @@ const OPT_PARAMS: u8 = 55;
 const OPT_LEASE_TIME: u8 = 51;
 const OPT_MSG_TYPE: u8 = 53;
 const OPT_SERVER_ID: u8 = 54;
+const OPT_RENEW_TIME: u8 = 58;
+const OPT_REBIND_TIME: u8 = 59;
+
+const NS_PER_SEC: u64 = 1_000_000_000;
+/// A shorter lease is refused: it would spend the console on renewals (ADR-321).
+pub const MIN_LEASE_SECS: u32 = 60;
+/// A longer lease, "for ever" (0xFFFF_FFFF) included, is held as this long.
+pub const MAX_LEASE_SECS: u32 = 7 * 24 * 60 * 60;
+/// The shortest wait between two renewal requests (RFC 2131 section 4.4.5).
+const RENEW_RETRY_MIN_SECS: u64 = 60;
+/// First and longest wait between two DISCOVERs after the address was lost.
+const REDISCOVER_FIRST_SECS: u64 = 4;
+const REDISCOVER_MAX_SECS: u64 = 64;
+/// What a network verb says once the lease is gone.
+pub const NO_LEASE: &str = "this machine's DHCP lease ran out or was refused; it has no address";
 
 const MSG_DISCOVER: u8 = 1;
 const MSG_OFFER: u8 = 2;
@@ -93,6 +108,9 @@ pub struct Offer {
     pub router: Option<[u8; 4]>,
     /// Option 51: how long the server says the lease lives (seconds).
     pub lease_secs: Option<u32>,
+    /// Options 58 and 59: when to renew (T1) and to rebind (T2), seconds into the lease.
+    pub renew_secs: Option<u32>,
+    pub rebind_secs: Option<u32>,
     /// Option 6: the first name server the network names (ADR-234).
     pub dns: Option<[u8; 4]>,
 }
@@ -106,6 +124,8 @@ impl Offer {
             subnet_mask: None,
             router: None,
             lease_secs: None,
+            renew_secs: None,
+            rebind_secs: None,
             dns: None,
         }
     }
@@ -175,15 +195,72 @@ pub fn write_request<'a>(
     if let Some(server) = offer.server_id {
         opt(OPT_SERVER_ID, &server);
     }
-    opt(
-        OPT_PARAMS,
-        &[OPT_SUBNET, OPT_ROUTER, OPT_DNS, OPT_LEASE_TIME],
-    );
+    opt(OPT_PARAMS, PARAMS);
     b[at] = OPT_END;
     Some(b)
 }
 
+const PARAMS: &[u8] = &[
+    OPT_SUBNET,
+    OPT_ROUTER,
+    OPT_DNS,
+    OPT_LEASE_TIME,
+    OPT_RENEW_TIME,
+    OPT_REBIND_TIME,
+];
+
+/// Write the DHCPREQUEST that extends a lease held on `ciaddr` (renewing and rebinding, RFC 2131
+/// section 4.3.2): no requested-address and no server option, and no broadcast flag.
+pub fn write_renew(buf: &mut [u8], chaddr: [u8; 6], xid: u32, ciaddr: [u8; 4]) -> Option<&[u8]> {
+    write_discover(buf, chaddr, xid)?;
+    let b = &mut buf[..BOOTP_MIN_LEN];
+    put_be16(b, 10, 0);
+    b[12..16].copy_from_slice(&ciaddr);
+    b[242] = MSG_REQUEST;
+    b[243] = OPT_PARAMS;
+    b[244] = PARAMS.len() as u8;
+    b[245..245 + PARAMS.len()].copy_from_slice(PARAMS);
+    b[245 + PARAMS.len()] = OPT_END;
+    Some(b)
+}
+
+/// Whether a reply names our hardware address.
+pub fn is_for(buf: &[u8], chaddr: [u8; 6]) -> bool {
+    buf.get(28..34) == Some(&chaddr[..])
+}
+
+/// A server's answer to a REQUEST. Who sent it is for the caller to judge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Answer {
+    Ack(Offer),
+    Nak(Option<[u8; 4]>),
+}
+
+/// The ACK or NAK bound to `want_xid`, or `None`.
+pub fn parse_answer(buf: &[u8], want_xid: u32) -> Option<Answer> {
+    match walk(buf, want_xid).ok()? {
+        (Some(MSG_ACK), o) if o.yiaddr != [0; 4] => Some(Answer::Ack(o)),
+        (Some(MSG_NAK), o) => Some(Answer::Nak(o.server_id)),
+        _ => None,
+    }
+}
+
 fn parse_reply(buf: &[u8], want_xid: u32, want: u8) -> Result<Offer, DhcpError> {
+    let (msg_type, o) = walk(buf, want_xid)?;
+    if want == MSG_ACK && msg_type == Some(MSG_NAK) {
+        return Err(DhcpError::Nak);
+    }
+    if msg_type != Some(want) {
+        return Err(DhcpError::NotAnOffer);
+    }
+    if o.yiaddr == [0; 4] {
+        return Err(DhcpError::NoAddress);
+    }
+    Ok(o)
+}
+
+/// The structural checks and the option walk: the message type and what came with it.
+fn walk(buf: &[u8], want_xid: u32) -> Result<(Option<u8>, Offer), DhcpError> {
     if buf.len() < 240 {
         return Err(DhcpError::TooShort);
     }
@@ -246,6 +323,12 @@ fn parse_reply(buf: &[u8], want_xid: u32, want: u8) -> Result<Offer, DhcpError> 
             OPT_LEASE_TIME if len == 4 => {
                 o.lease_secs = Some(u32::from_be_bytes([val[0], val[1], val[2], val[3]]));
             }
+            OPT_RENEW_TIME if len == 4 => {
+                o.renew_secs = Some(u32::from_be_bytes([val[0], val[1], val[2], val[3]]));
+            }
+            OPT_REBIND_TIME if len == 4 => {
+                o.rebind_secs = Some(u32::from_be_bytes([val[0], val[1], val[2], val[3]]));
+            }
             _ => {} // unknown options are SKIPPED by their declared length — never interpreted
         }
         i += 2 + len;
@@ -256,17 +339,174 @@ fn parse_reply(buf: &[u8], want_xid: u32, want: u8) -> Result<Offer, DhcpError> 
         // parser that accepts prefixes would accept one crafted to look finished.
         return Err(DhcpError::TruncatedOption);
     }
-    if want == MSG_ACK && msg_type == Some(MSG_NAK) {
-        return Err(DhcpError::Nak);
-    }
-    if msg_type != Some(want) {
-        return Err(DhcpError::NotAnOffer);
-    }
     o.yiaddr = [buf[16], buf[17], buf[18], buf[19]];
-    if o.yiaddr == [0; 4] {
-        return Err(DhcpError::NoAddress);
+    Ok((msg_type, o))
+}
+
+/// Where a lease stands at a given moment.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Phase {
+    /// No lease was ever taken: the static addresses stand.
+    #[default]
+    Static,
+    Bound,
+    Renewing,
+    Rebinding,
+    /// Ran out or was refused: the machine has no address.
+    Lost,
+}
+
+/// Whether a machine in `phase` may open a network conversation.
+pub fn usable(phase: Phase) -> Result<(), &'static str> {
+    match phase {
+        Phase::Lost => Err(NO_LEASE),
+        _ => Ok(()),
     }
-    Ok(o)
+}
+
+/// What the machine should send now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ask {
+    /// Unicast to the server that granted the lease.
+    Renew,
+    /// Broadcast: any server may extend it.
+    Rebind,
+    /// Start again.
+    Discover,
+}
+
+/// The clock of one lease (ADR-321). Pure: every time is the caller's monotonic nanoseconds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Lease {
+    pub server: Option<[u8; 4]>,
+    pub server_mac: [u8; 6],
+    t1: u64,
+    t2: u64,
+    /// 0: no lease was ever taken.
+    end: u64,
+    next: u64,
+    backoff: u64,
+    lost: bool,
+}
+
+impl Lease {
+    pub const NONE: Lease = Lease {
+        server: None,
+        server_mac: [0; 6],
+        t1: 0,
+        t2: 0,
+        end: 0,
+        next: 0,
+        backoff: 0,
+        lost: false,
+    };
+
+    /// The lease `ack` grants, counted from when its REQUEST was sent. `None` when it names no
+    /// usable length. T1 and T2 that are not in order fall back to the RFC's half and 7/8.
+    pub fn granted(sent_ns: u64, ack: &Offer, server_mac: [u8; 6]) -> Option<Lease> {
+        let secs = ack.lease_secs?.min(MAX_LEASE_SECS);
+        if secs < MIN_LEASE_SECS {
+            return None;
+        }
+        let (mut t1, mut t2) = (secs / 2, secs - secs / 8);
+        let (a, b) = (ack.renew_secs.unwrap_or(t1), ack.rebind_secs.unwrap_or(t2));
+        if a >= MIN_LEASE_SECS / 2 && a < b && b < secs {
+            (t1, t2) = (a, b);
+        }
+        let at = |s: u32| sent_ns.saturating_add(u64::from(s) * NS_PER_SEC);
+        Some(Lease {
+            server: ack.server_id,
+            server_mac,
+            t1: at(t1),
+            t2: at(t2),
+            end: at(secs),
+            next: at(t1),
+            backoff: 0,
+            lost: false,
+        })
+    }
+
+    pub fn phase(&self, now: u64) -> Phase {
+        if self.lost {
+            Phase::Lost
+        } else if self.end == 0 {
+            Phase::Static
+        } else if now >= self.end {
+            Phase::Lost
+        } else if now >= self.t2 {
+            Phase::Rebinding
+        } else if now >= self.t1 {
+            Phase::Renewing
+        } else {
+            Phase::Bound
+        }
+    }
+
+    pub fn remaining_secs(&self, now: u64) -> u64 {
+        if self.lost {
+            return 0;
+        }
+        self.end.saturating_sub(now) / NS_PER_SEC
+    }
+
+    /// Note that the lease ran out; true the one time it does.
+    pub fn expire(&mut self, now: u64) -> bool {
+        let ran_out = !self.lost && self.phase(now) == Phase::Lost;
+        if ran_out {
+            self.lose(now);
+        }
+        ran_out
+    }
+
+    fn lose(&mut self, now: u64) {
+        self.lost = true;
+        self.backoff = REDISCOVER_FIRST_SECS;
+        self.next = now;
+    }
+
+    /// The server said no (DHCPNAK): the address is gone, and the next DISCOVER waits a little.
+    pub fn refused(&mut self, now: u64) {
+        self.lose(now);
+        self.next = now.saturating_add(REDISCOVER_FIRST_SECS * NS_PER_SEC);
+    }
+
+    /// What is due at `now`. `force` asks without waiting for its time.
+    pub fn due(&self, now: u64, force: bool) -> Option<Ask> {
+        let waited = force || now >= self.next;
+        match self.phase(now) {
+            Phase::Static => force.then_some(Ask::Discover),
+            Phase::Bound => force.then_some(Ask::Renew),
+            Phase::Renewing => waited.then_some(Ask::Renew),
+            // Entering rebinding does not wait for the renewal's retry time.
+            Phase::Rebinding => waited.then_some(Ask::Rebind),
+            Phase::Lost => waited.then_some(Ask::Discover),
+        }
+    }
+
+    /// Nothing usable answered: set when to ask again.
+    pub fn silent(&mut self, now: u64) {
+        let phase = self.phase(now);
+        let wait = match phase {
+            Phase::Static => return,
+            Phase::Lost => {
+                let wait = self.backoff.max(REDISCOVER_FIRST_SECS);
+                self.backoff = (wait * 2).min(REDISCOVER_MAX_SECS);
+                wait * NS_PER_SEC
+            }
+            _ => {
+                let limit = if phase == Phase::Rebinding {
+                    self.end
+                } else {
+                    self.t2
+                };
+                // Half of what is left, at least a minute, never past the next boundary.
+                (limit.saturating_sub(now) / 2)
+                    .max(RENEW_RETRY_MIN_SECS * NS_PER_SEC)
+                    .min(limit.saturating_sub(now))
+            }
+        };
+        self.next = now.saturating_add(wait);
+    }
 }
 
 fn put_be16(b: &mut [u8], at: usize, v: u16) {
@@ -505,17 +745,19 @@ mod tests {
         assert_eq!(&w[243..249], &[OPT_REQUESTED_ADDR, 4, 192, 168, 76, 15]);
         assert_eq!(&w[249..255], &[OPT_SERVER_ID, 4, 192, 168, 76, 2]);
         assert_eq!(
-            &w[255..261],
+            &w[255..263],
             &[
                 OPT_PARAMS,
-                4,
+                6,
                 OPT_SUBNET,
                 OPT_ROUTER,
                 OPT_DNS,
-                OPT_LEASE_TIME
+                OPT_LEASE_TIME,
+                OPT_RENEW_TIME,
+                OPT_REBIND_TIME
             ]
         );
-        assert_eq!(w[261], OPT_END);
+        assert_eq!(w[263], OPT_END);
         assert!(write_request(&mut [0u8; 64], [0; 6], XID, &offer).is_none());
     }
 
@@ -560,5 +802,351 @@ mod tests {
             ],
         );
         assert_eq!(parse_ack(&odd, XID).map(|l| l.dns), Ok(None));
+    }
+}
+
+#[cfg(test)]
+mod lease_tests {
+    use super::*;
+    use crate::virtionet::{keep_lease, take_lease, Addressing, LeaseEvent};
+    use alloc::vec;
+    use alloc::vec::Vec;
+    use core::cell::Cell;
+
+    const MAC: [u8; 6] = [2, 0, 0, 0, 0, 7];
+    const SERVER: [u8; 4] = [10, 0, 2, 2];
+    const OTHER: [u8; 4] = [10, 0, 2, 9];
+    const IP: [u8; 4] = [10, 0, 2, 15];
+    const S: u64 = NS_PER_SEC;
+    const LEASE: u32 = 1000;
+
+    /// How the simulated server treats one question.
+    #[derive(Clone, Copy)]
+    struct Server {
+        id: [u8; 4],
+        kind: u8,
+        secs: u32,
+        ip: [u8; 4],
+        /// Echo the question's transaction id and hardware address, or not.
+        xid_off: u32,
+        mac_off: u8,
+        /// Options 58 and 59, when the server sends them.
+        times: Option<(u32, u32)>,
+    }
+
+    const GOOD: Server = Server {
+        id: SERVER,
+        kind: MSG_ACK,
+        secs: LEASE,
+        ip: IP,
+        xid_off: 0,
+        mac_off: 0,
+        times: None,
+    };
+
+    /// The reply frame to the question in `q`: Ethernet, IPv4, UDP to port 68.
+    fn reply(q: &[u8], s: Server) -> Vec<u8> {
+        let p = &q[14 + 20 + 8..];
+        let asked = p[242];
+        let mut b = vec![0u8; BOOTP_MIN_LEN];
+        b[0] = OP_REPLY;
+        let xid = u32::from_be_bytes([p[4], p[5], p[6], p[7]]) ^ s.xid_off;
+        b[4..8].copy_from_slice(&xid.to_be_bytes());
+        b[28..34].copy_from_slice(&p[28..34]);
+        b[28] ^= s.mac_off;
+        if s.kind != MSG_NAK {
+            b[16..20].copy_from_slice(&s.ip);
+        }
+        b[236..240].copy_from_slice(&COOKIE);
+        let kind = if asked == MSG_DISCOVER {
+            MSG_OFFER
+        } else {
+            s.kind
+        };
+        let mut at = 240;
+        for (k, v) in [
+            (OPT_MSG_TYPE, &[kind][..]),
+            (OPT_SERVER_ID, &s.id),
+            (OPT_LEASE_TIME, &s.secs.to_be_bytes()),
+        ] {
+            b[at] = k;
+            b[at + 1] = v.len() as u8;
+            b[at + 2..at + 2 + v.len()].copy_from_slice(v);
+            at += 2 + v.len();
+        }
+        if let Some((t1, t2)) = s.times {
+            for (k, v) in [(OPT_RENEW_TIME, t1), (OPT_REBIND_TIME, t2)] {
+                b[at] = k;
+                b[at + 1] = 4;
+                b[at + 2..at + 6].copy_from_slice(&v.to_be_bytes());
+                at += 6;
+            }
+        }
+        b[at] = OPT_END;
+        let mut f = vec![0u8; 14 + 20 + 8 + BOOTP_MIN_LEN];
+        f[6..12].copy_from_slice(&[2, 0, 0, 0, 0, s.id[3]]);
+        f[12] = 0x08;
+        let n =
+            crate::udpv4::build_datagram(&mut f[14..], 1, s.id, IP, SERVER_PORT, CLIENT_PORT, &b)
+                .unwrap()
+                .len();
+        f.truncate(14 + n);
+        f
+    }
+
+    /// One step against `servers`, who all answer; returns the event and the frame sent last.
+    fn step(
+        cell: &Cell<Addressing>,
+        now: u64,
+        force: bool,
+        servers: &[Server],
+    ) -> (Option<LeaseEvent>, Vec<u8>) {
+        let mut sent = Vec::new();
+        let event = keep_lease(
+            MAC,
+            cell,
+            force,
+            || now,
+            |q, accept| {
+                sent = q.to_vec();
+                servers.iter().find_map(|s| accept(&reply(q, *s)))
+            },
+        );
+        (event, sent)
+    }
+
+    fn leased() -> Cell<Addressing> {
+        let (_, a) = take_lease(MAC, 7, Addressing::QEMU_USER, 0, |q, accept| {
+            accept(&reply(q, GOOD))
+        })
+        .unwrap();
+        Cell::new(a)
+    }
+
+    fn phase(c: &Cell<Addressing>, now: u64) -> Phase {
+        c.get().lease.phase(now)
+    }
+
+    #[test]
+    fn nothing_is_sent_before_t1_and_renewal_is_a_unicast_to_the_server() {
+        let c = leased();
+        assert_eq!(phase(&c, 499 * S), Phase::Bound);
+        let (e, sent) = step(&c, 499 * S, false, &[GOOD]);
+        assert!(e.is_none() && sent.is_empty());
+
+        let (e, sent) = step(&c, 500 * S, false, &[GOOD]);
+        assert_eq!(
+            e,
+            Some(LeaseEvent::Renewed {
+                server: SERVER,
+                secs: 1000
+            })
+        );
+        assert_eq!(&sent[0..6], &[2, 0, 0, 0, 0, 2], "the server's station");
+        assert_eq!((&sent[26..30], &sent[30..34]), (&IP[..], &SERVER[..]));
+        let p = &sent[42..];
+        assert_eq!(&p[12..16], &IP, "ciaddr");
+        assert_eq!(u16::from_be_bytes([p[10], p[11]]), 0, "no broadcast flag");
+        assert_eq!(&p[240..244], &[OPT_MSG_TYPE, 1, MSG_REQUEST, OPT_PARAMS]);
+        assert_eq!(phase(&c, 999 * S), Phase::Bound, "counted from the renewal");
+    }
+
+    #[test]
+    fn lost_answers_are_retried_then_rebound_by_broadcast_then_the_address_goes() {
+        let c = leased();
+        assert_eq!(step(&c, 500 * S, false, &[]).0, Some(LeaseEvent::Silent));
+        // Half of what is left before T2 (875 s).
+        assert_eq!(step(&c, 686 * S, false, &[GOOD]).0, None);
+        assert_eq!(step(&c, 688 * S, false, &[]).0, Some(LeaseEvent::Silent));
+        // A server that was not chosen is not heard while renewing.
+        let other = Server { id: OTHER, ..GOOD };
+        assert_eq!(
+            step(&c, 800 * S, false, &[other]).0,
+            Some(LeaseEvent::Silent)
+        );
+        assert_eq!(c.get().lease.server, Some(SERVER));
+        // At T2 the question is a broadcast, and any server may answer it.
+        let (e, sent) = step(&c, 875 * S, false, &[]);
+        assert_eq!(e, Some(LeaseEvent::Silent));
+        assert_eq!(
+            (&sent[0..6], &sent[30..34]),
+            (&[0xff; 6][..], &[255; 4][..])
+        );
+        let spare = Cell::new(c.get());
+        assert_eq!(
+            step(&spare, 940 * S, false, &[other]).0,
+            Some(LeaseEvent::Renewed {
+                server: OTHER,
+                secs: 1000
+            })
+        );
+        // Nobody at all: the address goes when the lease does, and only then.
+        assert!(c.get().leased);
+        assert_eq!(
+            step(&c, 1000 * S, false, &[GOOD]).0,
+            Some(LeaseEvent::Expired)
+        );
+        assert_eq!((c.get().ip, c.get().leased), ([0; 4], false));
+        assert_eq!(phase(&c, 1000 * S), Phase::Lost);
+    }
+
+    #[test]
+    fn a_lost_address_is_asked_for_again_with_a_bounded_back_off() {
+        let c = leased();
+        step(&c, 2000 * S, false, &[]);
+        let mut now = 2000 * S;
+        let mut waits = Vec::new();
+        for _ in 0..7 {
+            assert_eq!(step(&c, now, false, &[]).0, Some(LeaseEvent::Silent));
+            let from = now;
+            while c.get().lease.due(now, false).is_none() {
+                now += S;
+            }
+            waits.push((now - from) / S);
+        }
+        assert_eq!(waits, [4, 8, 16, 32, 64, 64, 64]);
+        let (e, _) = step(&c, now, false, &[GOOD]);
+        assert_eq!(e, Some(LeaseEvent::Acquired { ip: IP, secs: 1000 }));
+        assert_eq!(phase(&c, now), Phase::Bound);
+    }
+
+    #[test]
+    fn a_nak_takes_the_address_and_only_our_own_answer_counts() {
+        let nak = Server {
+            kind: MSG_NAK,
+            ..GOOD
+        };
+        for stranger in [
+            Server { xid_off: 1, ..nak },
+            Server { mac_off: 1, ..nak },
+            Server { id: OTHER, ..nak },
+            Server { ip: OTHER, ..GOOD },
+        ] {
+            let c = leased();
+            assert_eq!(
+                step(&c, 500 * S, false, &[stranger]).0,
+                Some(LeaseEvent::Silent)
+            );
+            assert_eq!(c.get().ip, IP);
+        }
+        let c = leased();
+        assert_eq!(
+            step(&c, 500 * S, false, &[nak]).0,
+            Some(LeaseEvent::Refused)
+        );
+        assert_eq!((c.get().ip, phase(&c, 500 * S)), ([0; 4], Phase::Lost));
+        assert_eq!(step(&c, 503 * S, false, &[GOOD]).0, None, "not at once");
+        assert!(matches!(
+            step(&c, 504 * S, false, &[GOOD]).0,
+            Some(LeaseEvent::Acquired { .. })
+        ));
+    }
+
+    #[test]
+    fn absurd_lease_values_are_refused_or_bounded() {
+        let with = |secs, t1, t2| {
+            let ack = Offer {
+                lease_secs: secs,
+                renew_secs: t1,
+                rebind_secs: t2,
+                ..Offer::none()
+            };
+            Lease::granted(0, &ack, [0; 6])
+        };
+        for refused in [None, Some(0), Some(1), Some(MIN_LEASE_SECS - 1)] {
+            assert_eq!(with(refused, None, None), None);
+        }
+        let ever = with(Some(u32::MAX), None, None).unwrap();
+        assert_eq!(ever.remaining_secs(0), u64::from(MAX_LEASE_SECS));
+        let good = with(Some(1000), Some(100), Some(200)).unwrap();
+        assert_eq!(
+            (good.phase(100 * S), good.phase(200 * S)),
+            (Phase::Renewing, Phase::Rebinding)
+        );
+        // Out of order, past the lease, or a T1 that would hammer the server: the defaults.
+        for (a, b) in [(900, 800), (100, 5000), (1, 200), (0, 0)] {
+            let l = with(Some(1000), Some(a), Some(b)).unwrap();
+            assert_eq!(
+                (l.phase(499 * S), l.phase(500 * S)),
+                (Phase::Bound, Phase::Renewing)
+            );
+            assert_eq!(l.phase(875 * S), Phase::Rebinding);
+        }
+    }
+
+    #[test]
+    fn the_servers_own_t1_and_t2_are_read_from_its_ack() {
+        let early = Server {
+            times: Some((100, 200)),
+            ..GOOD
+        };
+        let (_, a) = take_lease(MAC, 7, Addressing::QEMU_USER, 0, |q, accept| {
+            accept(&reply(q, early))
+        })
+        .unwrap();
+        assert_eq!(
+            (
+                a.lease.phase(99 * S),
+                a.lease.phase(100 * S),
+                a.lease.phase(200 * S)
+            ),
+            (Phase::Bound, Phase::Renewing, Phase::Rebinding)
+        );
+    }
+
+    #[test]
+    fn a_question_about_us_is_answered_while_the_ack_is_waited_for() {
+        let question = crate::netguard::arp_request([2, 0, 0, 0, 0, 2], SERVER, IP);
+        let mut wire = vec![question.to_vec(), vec![0u8; 60]].into_iter();
+        let mut answers = 0;
+        let now = Cell::new(0);
+        let got = crate::virtionet::lease_wait(
+            (MAC, IP),
+            &|f| (f == [0u8; 60]).then(Offer::none),
+            || now.get(),
+            |heard| {
+                now.set(now.get() + 1);
+                wire.next().and_then(|f| heard(&f))
+            },
+            |_| answers += 1,
+        );
+        assert_eq!((got, answers), (Some(Offer::none()), 1));
+        // A silent wire ends the wait.
+        let quiet = crate::virtionet::lease_wait(
+            (MAC, IP),
+            &|_| None,
+            || now.get(),
+            |_| {
+                now.set(now.get() + S);
+                None
+            },
+            |_| {},
+        );
+        assert_eq!(quiet, None);
+    }
+
+    #[test]
+    fn only_a_lost_lease_refuses_a_conversation() {
+        for p in [
+            Phase::Static,
+            Phase::Bound,
+            Phase::Renewing,
+            Phase::Rebinding,
+        ] {
+            assert_eq!(usable(p), Ok(()));
+        }
+        assert_eq!(usable(Phase::Lost), Err(NO_LEASE));
+    }
+
+    #[test]
+    fn a_forced_renewal_asks_at_once_and_a_static_machine_never_expires() {
+        let c = leased();
+        assert!(matches!(
+            step(&c, S, true, &[GOOD]).0,
+            Some(LeaseEvent::Renewed { .. })
+        ));
+        let fixed = Cell::new(Addressing::QEMU_USER);
+        assert_eq!(step(&fixed, u64::MAX, false, &[GOOD]).0, None);
+        assert_eq!(fixed.get(), Addressing::QEMU_USER);
     }
 }

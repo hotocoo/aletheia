@@ -161,6 +161,10 @@ check_transcript() {
   else
     echo "  SKIP [$label] real-resolver leg: this host cannot resolve $REAL_NAME itself"
   fi
+  # The lease is renewed by unicast on demand, and `net` says where it stands (ADR-321).
+  grep -q "net: lease renewed by 10\.0\.2\.2, [1-9][0-9]* s left" <<<"$log" || { echo "  FAIL [$label] the DHCP server did not renew the lease"; bad=1; }
+  grep -q "gateway 10\.0\.2\.2 (dhcp bound)" <<<"$log" || { echo "  FAIL [$label] net did not show a bound lease"; bad=1; }
+  grep -q "  lease: [1-9][0-9]* s left" <<<"$log" || { echo "  FAIL [$label] net did not show the time left"; bad=1; }
   grep -q "stub query: aletheia.test" "$PEER_LOG" || { echo "  FAIL [$label] the stub never saw the query"; bad=1; }
   [ "$bad" -eq 0 ] || fail=1
   return $bad
@@ -175,6 +179,8 @@ SESSION_CMDS=(
   "resolve loop.aletheia.test 10.0.2.2 $PEER_PORT"
   "resolve bad..name"
   "resolve $REAL_NAME"
+  "net renew"
+  "net"
   "halt"
 )
 

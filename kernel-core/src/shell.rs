@@ -894,6 +894,8 @@ pub struct NetFacts {
     pub gateway: [u8; 4],
     /// The name server the DHCP lease named, if one was taken (ADR-234).
     pub dns: Option<[u8; 4]>,
+    /// Where the DHCP lease stands and the seconds it has left (ADR-321).
+    pub lease: (crate::dhcp::Phase, u64),
     /// Frames received that were not the answer being waited for.
     pub dropped: u64,
     /// Broadcast ARP requests put on the wire since init.
@@ -1137,6 +1139,11 @@ pub trait ShellHost {
         None
     }
     /// The network device the console dials with, `None` on a machine without one (ADR-185).
+    /// One step of the DHCP lease's clock (ADR-321); `force` renews now. `None` when nothing was
+    /// due or there is no device. Only called between conversations: the console's own thread.
+    fn net_lease(&self, _force: bool) -> Option<crate::virtionet::LeaseEvent> {
+        None
+    }
     fn net_facts(&self) -> Option<NetFacts> {
         None
     }
@@ -1190,7 +1197,10 @@ pub const COMMANDS: &[(&str, &str)] = &[
         "input",
         "the machine's input session: cursor, focus, counters",
     ),
-    ("net", "the network device: addresses and driver counters"),
+    (
+        "net",
+        "the network device: addresses, DHCP lease and driver counters; `net renew` renews now",
+    ),
     (
         "tcp ADDR PORT TEXT",
         "open a TCP connection, send TEXT, print what comes back",
@@ -2871,16 +2881,31 @@ pub fn execute_as<H: ShellHost, D: BlockDevice>(
             if !authorize(host, role, ShellAction::Inspect, out) {
                 return Outcome::Continue;
             }
+            if rest.trim() == "renew" {
+                // It speaks to the network and may change the address: not a read.
+                if !authorize(host, role, ShellAction::Write, out) {
+                    return Outcome::Continue;
+                }
+                match host.net_lease(true) {
+                    Some(event) => say_lease(event, out),
+                    None => out("net: this machine has no network device"),
+                }
+                return Outcome::Continue;
+            }
             match host.net_facts() {
                 Some(f) => {
                     let m = f.mac;
                     outf!(
                         out,
-                        "net: mac {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}, address {}.{}.{}.{}, gateway {}.{}.{}.{} (static)",
+                        "net: mac {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}, address {}.{}.{}.{}, gateway {}.{}.{}.{} ({})",
                         m[0], m[1], m[2], m[3], m[4], m[5],
                         f.ip[0], f.ip[1], f.ip[2], f.ip[3],
-                        f.gateway[0], f.gateway[1], f.gateway[2], f.gateway[3]
+                        f.gateway[0], f.gateway[1], f.gateway[2], f.gateway[3],
+                        lease_word(f.lease.0)
                     );
+                    if f.lease.0 != crate::dhcp::Phase::Static {
+                        outf!(out, "  lease: {} s left", f.lease.1);
+                    }
                     outf!(
                         out,
                         "  {} frame(s) dropped, {} ARP request(s) sent, {} DMA region(s), ports and sequence numbers keyed from {}",
@@ -5004,6 +5029,44 @@ fn show_window(
     show_page(&text[..*len]);
 }
 
+fn lease_word(phase: crate::dhcp::Phase) -> &'static str {
+    use crate::dhcp::Phase;
+    match phase {
+        Phase::Static => "static",
+        Phase::Bound => "dhcp bound",
+        Phase::Renewing => "dhcp renewing",
+        Phase::Rebinding => "dhcp rebinding",
+        Phase::Lost => "dhcp lease lost",
+    }
+}
+
+fn say_lease(event: crate::virtionet::LeaseEvent, out: &mut dyn FnMut(&str)) {
+    use crate::virtionet::LeaseEvent as E;
+    match event {
+        E::Renewed { server: s, secs } => outf!(
+            out,
+            "net: lease renewed by {}.{}.{}.{}, {} s left",
+            s[0],
+            s[1],
+            s[2],
+            s[3],
+            secs
+        ),
+        E::Acquired { ip: a, secs } => outf!(
+            out,
+            "net: new lease, address {}.{}.{}.{}, {} s left",
+            a[0],
+            a[1],
+            a[2],
+            a[3],
+            secs
+        ),
+        E::Silent => out("net: no usable answer from a DHCP server"),
+        E::Refused => out("net: the DHCP server refused the address; this machine has none now"),
+        E::Expired => out("net: the DHCP lease ran out; this machine has no address now"),
+    }
+}
+
 pub fn run_loop_serviced<H: ShellHost, D: BlockDevice>(
     host: &H,
     fs: &mut Filesystem,
@@ -5031,6 +5094,16 @@ pub fn run_loop_serviced<H: ShellHost, D: BlockDevice>(
     loop {
         // The anomaly watch reads the machine's counters on every pass, typed or idle (ADR-242).
         watch_counters(host);
+        // Before the next byte is read, so no line runs on an address whose lease ran out
+        // (ADR-321). Every conversation ends inside its own command, so none is open here.
+        if let Some(event) = host.net_lease(false) {
+            if event != crate::virtionet::LeaseEvent::Silent {
+                out("\r\n");
+                say_lease(event, out);
+                out("\r\n");
+                session.prompt(out);
+            }
+        }
         let Some(byte) = getc() else {
             // A locked console serves the desktop nothing (ADR-246): the browser's request and a
             // file-panel click are taken and dropped, so neither runs now nor after a later login.

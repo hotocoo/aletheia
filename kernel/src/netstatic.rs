@@ -37,6 +37,11 @@ enum Nic {
 impl Nic {
     fn kept() -> Result<Nic, &'static str> {
         recover_net();
+        Nic::peek()
+    }
+
+    /// As [`Nic::kept`], without resetting a wedged device.
+    fn peek() -> Result<Nic, &'static str> {
         // SAFETY: main thread only (the console's own thread), and the devices outlive the machine.
         unsafe {
             if let Some(d) = (*core::ptr::addr_of!(NET)).as_ref() {
@@ -58,6 +63,20 @@ impl Nic {
 
     fn ip(&self) -> [u8; 4] {
         self.addressing().ip
+    }
+
+    /// The NIC, if the machine may use an address on it (ADR-321).
+    fn usable() -> Result<Nic, &'static str> {
+        let nic = Nic::kept()?;
+        kernel_core::dhcp::usable(nic.lease_view().0)?;
+        Ok(nic)
+    }
+
+    fn lease_view(&self) -> (kernel_core::dhcp::Phase, u64) {
+        match self {
+            Nic::Virtio(d) => d.lease_view(),
+            Nic::E1000(d) => d.lease_view(),
+        }
     }
 
     /// The link to `peer`, its MAC resolved for the next hop (itself on the leased subnet, else
@@ -210,8 +229,20 @@ pub fn facts() -> Option<kernel_core::shell::NetFacts> {
         dropped,
         arp_requests,
         dma_regions,
+        lease: nic.lease_view(),
         secret: secret().source().describe(),
     })
+}
+
+/// One step of the lease's clock on the kept NIC (ADR-321).
+pub fn keep_lease(force: bool) -> Option<kernel_core::virtionet::LeaseEvent> {
+    // The idle pass resets nothing: a wedged NIC would be reset and reported on every turn.
+    let nic = if force { Nic::kept() } else { Nic::peek() };
+    match nic.ok()? {
+        // SAFETY: the device is live, and the console calls this between conversations.
+        Nic::Virtio(d) => unsafe { d.keep_lease(force) },
+        Nic::E1000(d) => d.keep_lease(force),
+    }
 }
 
 /// Open a TCP connection to `ip:port`, send `request`, and copy the peer's answer into `reply`.
@@ -225,7 +256,7 @@ pub fn fetch(
     request: &[u8],
     reply: &mut [u8],
 ) -> Result<usize, &'static str> {
-    let nic = Nic::kept()?;
+    let nic = Nic::usable()?;
     let link = nic.link(ip)?;
 
     let lport = secret().local_port(nic.ip(), ip, port);
@@ -272,7 +303,7 @@ pub fn program_net() -> Option<&'static mut dyn kernel_core::progsock::Port> {
 
 /// A link and a closed connection to `to`, numbered as [`fetch`] numbers its own (ADR-265).
 fn dial(to: kernel_core::progsock::Destination) -> Option<kernel_core::progsock::Dialled<NicLink>> {
-    let nic = Nic::kept().ok()?;
+    let nic = Nic::usable().ok()?;
     let link = nic.link(to.ip).ok()?;
     let local = nic.ip();
     let lport = secret().local_port(local, to.ip, to.port);
@@ -293,7 +324,7 @@ pub fn serve(
     request: &mut [u8],
     each: &mut dyn FnMut(&kernel_core::tcpnet::Served, &[u8]),
 ) -> Result<(), &'static str> {
-    let nic = Nic::kept()?;
+    let nic = Nic::usable()?;
     let local = nic.ip();
     let hz = ActiveHal::timer_freq_hz().max(1);
     let cookie_key = secret().cookie_key();
@@ -330,7 +361,7 @@ pub fn resolve(
     port: u16,
     name: &[u8],
 ) -> Result<kernel_core::dns::Resolved, &'static str> {
-    let nic = Nic::kept()?;
+    let nic = Nic::usable()?;
     let (id, sport) = secret().dns_query();
     let link = nic.link(server)?;
     kernel_core::dns::resolve_over(&link, server, port, sport, id, name)
@@ -366,7 +397,7 @@ pub fn fetch_tls(
     request: &[u8],
     reply: &mut [u8],
 ) -> Result<TlsReport, &'static str> {
-    let nic = Nic::kept()?;
+    let nic = Nic::usable()?;
     let link = nic.link(ip)?;
     let lport = secret().local_port(nic.ip(), ip, port);
 

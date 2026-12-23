@@ -115,8 +115,28 @@ pub fn facts() -> Option<kernel_core::shell::NetFacts> {
         dropped: dev.dropped(),
         arp_requests: dev.arp_wire_requests(),
         dma_regions: dev.dma_regions(),
+        lease: dev.lease_view(),
         secret: secret().source().describe(),
     })
+}
+
+/// One step of the lease's clock on the kept NIC (ADR-321).
+pub fn keep_lease(force: bool) -> Option<kernel_core::virtionet::LeaseEvent> {
+    // The idle pass resets nothing: a wedged NIC would be reset and reported on every turn.
+    if force {
+        recover_net();
+    }
+    // SAFETY: main thread only, and the console calls this between conversations.
+    unsafe { (*core::ptr::addr_of!(NET)).as_ref()?.keep_lease(force) }
+}
+
+/// The NIC may carry a conversation: the machine has not lost its address (ADR-321).
+fn leased() -> Result<(), &'static str> {
+    // SAFETY: main thread only; a read of the kept device.
+    match unsafe { (*core::ptr::addr_of!(NET)).as_ref() } {
+        Some(d) => kernel_core::dhcp::usable(d.lease_view().0),
+        None => Ok(()),
+    }
 }
 
 /// Open a TCP connection to `ip:port`, send `request`, and copy the peer's answer into `reply`.
@@ -130,6 +150,7 @@ pub fn fetch(
     request: &[u8],
     reply: &mut [u8],
 ) -> Result<usize, &'static str> {
+    leased()?;
     // SAFETY: main thread only (the console's own thread), and the device outlives the machine.
     recover_net();
     let Some(dev) = (unsafe { (*core::ptr::addr_of_mut!(NET)).as_mut() }) else {
@@ -190,6 +211,7 @@ fn dial(
         NetLink<'static, crate::virtio::RiscvVirtio, kernel_core::virtioblk::MmioTransport>,
     >,
 > {
+    leased().ok()?;
     recover_net();
     // SAFETY: main thread only (the console's own thread), and the device outlives the machine.
     let dev = unsafe { (*core::ptr::addr_of!(NET)).as_ref() }?;
@@ -214,6 +236,7 @@ pub fn serve(
     request: &mut [u8],
     each: &mut dyn FnMut(&kernel_core::tcpnet::Served, &[u8]),
 ) -> Result<(), &'static str> {
+    leased()?;
     recover_net();
     // SAFETY: main thread only (the console's own thread), and the device outlives the machine.
     let Some(dev) = (unsafe { (*core::ptr::addr_of_mut!(NET)).as_mut() }) else {
@@ -249,6 +272,7 @@ pub fn resolve(
     port: u16,
     name: &[u8],
 ) -> Result<kernel_core::dns::Resolved, &'static str> {
+    leased()?;
     // SAFETY: main thread only (the console's own thread), and the device outlives the machine.
     recover_net();
     let Some(dev) = (unsafe { (*core::ptr::addr_of_mut!(NET)).as_mut() }) else {
@@ -289,6 +313,7 @@ pub fn fetch_tls(
     request: &[u8],
     reply: &mut [u8],
 ) -> Result<TlsReport, &'static str> {
+    leased()?;
     // SAFETY: main thread only (the console's own thread), and the device outlives the machine.
     recover_net();
     let Some(dev) = (unsafe { (*core::ptr::addr_of_mut!(NET)).as_mut() }) else {

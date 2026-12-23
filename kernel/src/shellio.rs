@@ -46,6 +46,9 @@ impl Host {
 }
 
 impl ShellHost for Host {
+    fn net_lease(&self, force: bool) -> Option<kernel_core::virtionet::LeaseEvent> {
+        crate::netstatic::keep_lease(force)
+    }
     fn net_facts(&self) -> Option<shell::NetFacts> {
         crate::netstatic::facts()
     }

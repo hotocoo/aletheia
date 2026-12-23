@@ -7,6 +7,24 @@ use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 struct HostHal;
+
+thread_local! {
+    static ALLOCATED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+/// Counts this thread's heap requests, so a path can be shown to make none.
+struct Counting;
+// SAFETY: every request is the system allocator's, unchanged.
+unsafe impl std::alloc::GlobalAlloc for Counting {
+    unsafe fn alloc(&self, l: std::alloc::Layout) -> *mut u8 {
+        ALLOCATED.with(|a| a.set(a.get() + l.size()));
+        std::alloc::System.alloc(l)
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: std::alloc::Layout) {
+        std::alloc::System.dealloc(p, l)
+    }
+}
+#[global_allocator]
+static HEAP: Counting = Counting;
 thread_local! { static CLOCK: AtomicU64 = const { AtomicU64::new(0) }; }
 impl VirtioHal for HostHal {
     fn now_ns() -> u64 {
@@ -258,4 +276,22 @@ fn a_network_without_the_gateway_gets_the_local_group_only() {
     .unwrap();
     let n = device_suite(&dev, &mut |i, ok, name: &str| assert!(ok, "{i}: {name}")).unwrap();
     assert_eq!(n, 3, "local group count changed - update the gates");
+}
+
+#[test]
+fn a_step_of_the_lease_clock_allocates_nothing() {
+    let dev = open(Faults::default()).unwrap();
+    let step = |force| {
+        let before = ALLOCATED.with(std::cell::Cell::get);
+        let event = dev.keep_lease(force);
+        (event, ALLOCATED.with(std::cell::Cell::get) - before)
+    };
+    // The first transmit may grow the model's own register map.
+    let _ = step(true);
+    assert_eq!(step(false), (None, 0), "the idle pass");
+    let (event, grew) = step(true);
+    assert!(event.is_some(), "a forced step asks");
+    // The model copies each transmitted frame once; the driver's question and wait add nothing.
+    let frame = 14 + 20 + 8 + kernel_core::dhcp::BOOTP_MIN_LEN;
+    assert_eq!(grew, frame, "a question and its wait");
 }

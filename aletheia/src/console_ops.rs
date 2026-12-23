@@ -142,6 +142,8 @@ fn risk_of(name: &str) -> Risk {
         | "ls" | "find" | "stat" | "cat" | "head" | "wc" | "grep" | "hexdump" | "sync"
         | "history" | "echo" | "clear" | "input" | "fsck" | "date" | "display" | "power"
         | "boot" | "caps" | "net" => Risk::Safe,
+        // `net renew` speaks to the network (ADR-321), but `net` declares no argument, so a plan can
+        // only render the bare, read-only verb (pinned by `a_plan_cannot_renew_the_lease`).
         // `tasks` starts two kernel-built user-mode stubs in their own address spaces: nothing on
         // any medium changes and nothing leaves the machine (ADR-199).
         "tasks" => Risk::Safe,
@@ -485,5 +487,23 @@ mod tests {
         let long = "x".repeat(MAX_LINE);
         let e = render("write", &json!({"name": "n", "text": long}), true).unwrap_err();
         assert!(matches!(e, Refusal::LineTooLong { .. }), "{e}");
+    }
+
+    #[test]
+    fn a_plan_cannot_renew_the_lease() {
+        assert!(lookup("net").unwrap().args.is_empty());
+        assert_eq!(
+            render("net", &serde_json::json!({}), false),
+            Ok("net".into())
+        );
+        for args in [
+            serde_json::json!({"renew": "renew"}),
+            serde_json::json!({"text": "renew"}),
+        ] {
+            assert!(matches!(
+                render("net", &args, true),
+                Err(Refusal::UnknownArgument { .. })
+            ));
+        }
     }
 }

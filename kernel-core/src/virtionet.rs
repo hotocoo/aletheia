@@ -88,6 +88,8 @@ pub struct Addressing {
     pub lease_secs: Option<u32>,
     /// Whether these came from a DHCP ACK rather than the defaults.
     pub leased: bool,
+    /// When to renew and when to give the address up (ADR-321).
+    pub lease: dhcp::Lease,
 }
 
 impl Addressing {
@@ -98,6 +100,7 @@ impl Addressing {
         dns: None,
         lease_secs: None,
         leased: false,
+        lease: dhcp::Lease::NONE,
     };
 
     /// The next hop for `dst`: itself on this subnet, the gateway otherwise.
@@ -712,7 +715,35 @@ impl<H: VirtioHal, T: Transport> VirtioNet<H, T> {
         let question = dhcp::write_discover(&mut disc, self.mac, xid).ok_or(NetError::TooLong)?;
         let mut frame = [0u8; DHCP_FRAME];
         let n = dhcp_frame(&mut frame, self.mac, xid, question).ok_or(NetError::TooLong)?;
-        self.dhcp_round(&frame[..n], &|reply| dhcp::parse_offer(reply, xid).ok())
+        self.dhcp_round(&frame[..n], &|f| {
+            dhcp::parse_offer(dhcp_payload(f)?, xid).ok()
+        })
+    }
+
+    /// Do what the lease's clock asks for now, if anything (ADR-321). `force` renews without
+    /// waiting. Bounded by [`LEASE_WAIT_NS`] per question; nothing is allocated.
+    ///
+    /// # Safety
+    /// The device must be live, and no other conversation may be waiting on it.
+    pub unsafe fn keep_lease(&self, force: bool) -> Option<LeaseEvent> {
+        keep_lease(self.mac, &self.addr, force, H::now_ns, |frame, accept| {
+            self.send(frame).ok()?;
+            lease_wait(
+                (self.mac, self.ip()),
+                accept,
+                H::now_ns,
+                |heard| self.recv_until(LEASE_POLL, heard).ok(),
+                |answer| {
+                    let _ = self.send(answer);
+                },
+            )
+        })
+    }
+
+    /// Where the lease stands, and the seconds it has left.
+    pub fn lease_view(&self) -> (dhcp::Phase, u64) {
+        let (lease, now) = (self.addr.get().lease, H::now_ns());
+        (lease.phase(now), lease.remaining_secs(now))
     }
 
     /// Take a lease (ADR-234) and configure this device from it; nothing changes unless the
@@ -721,7 +752,8 @@ impl<H: VirtioHal, T: Transport> VirtioNet<H, T> {
     /// # Safety
     /// The device must be live.
     pub unsafe fn dhcp_lease(&self, xid: u32) -> Result<dhcp::Offer, NetError> {
-        let (ack, addr) = take_lease(self.mac, xid, self.addr.get(), |frame, accept| {
+        let now = H::now_ns();
+        let (ack, addr) = take_lease(self.mac, xid, self.addr.get(), now, |frame, accept| {
             self.dhcp_round(frame, accept).ok()
         })
         .ok_or(NetError::Timeout)?;
@@ -738,7 +770,7 @@ impl<H: VirtioHal, T: Transport> VirtioNet<H, T> {
         self.send(frame)?;
         // A malformed reply is a DROPPED frame with a counted reason, not a kernel fault: the
         // wire is untrusted, and one bad packet must not stop the machine from asking again.
-        self.recv_until(20_000_000, |f| dhcp_payload(f).and_then(accept))
+        self.recv_until(20_000_000, accept)
     }
 }
 
@@ -755,14 +787,30 @@ pub(crate) fn dhcp_frame(
     xid: u32,
     question: &[u8],
 ) -> Option<usize> {
-    frame[0..6].copy_from_slice(&BROADCAST); // the client has no peer MAC for a server yet
+    let to = BROADCAST; // the client has no peer MAC for a server yet
+    let ends = (
+        [0, 0, 0, 0],
+        [255, 255, 255, 255], // limited broadcast: the question itself is addressless
+    );
+    dhcp_frame_to(frame, mac, to, ends, xid, question)
+}
+
+fn dhcp_frame_to(
+    frame: &mut [u8; DHCP_FRAME],
+    mac: [u8; 6],
+    to: [u8; 6],
+    (src, dst): ([u8; 4], [u8; 4]),
+    xid: u32,
+    question: &[u8],
+) -> Option<usize> {
+    frame[0..6].copy_from_slice(&to);
     frame[6..12].copy_from_slice(&mac);
     put_be16(frame, 12, ETHERTYPE_IPV4);
     let wrote = udpv4::build_datagram(
         &mut frame[ETH_HDR_LEN..],
         (xid >> 16) as u16,
-        [0, 0, 0, 0],
-        [255, 255, 255, 255], // limited broadcast: the question itself is addressless
+        src,
+        dst,
         dhcp::CLIENT_PORT,
         dhcp::SERVER_PORT,
         question,
@@ -785,13 +833,15 @@ pub(crate) fn dhcp_payload(f: &[u8]) -> Option<&[u8]> {
 }
 
 /// Take a lease over any network device (ADR-234): DISCOVER, then REQUEST the address offered
-/// from the server that offered it, and accept only an ACK that grants that same address.
-/// `round(frame, accept)` broadcasts one frame and returns the first reply `accept` takes. Returns
-/// the ACK and the addressing it describes (what the lease leaves out is kept from `old`).
+/// from the server that offered it, and accept only an ACK from that server that grants that same
+/// address for a usable time, to our hardware address. `round(frame, accept)` sends one frame and
+/// returns what `accept` takes from the first received frame it recognizes. Returns the ACK and
+/// the addressing it describes (what the lease leaves out is kept from `old`).
 pub(crate) fn take_lease(
     mac: [u8; 6],
     xid: u32,
     old: Addressing,
+    now_ns: u64,
     mut round: impl FnMut(&[u8], &dyn Fn(&[u8]) -> Option<dhcp::Offer>) -> Option<dhcp::Offer>,
 ) -> Option<(dhcp::Offer, Addressing)> {
     let mut q = [0u8; dhcp::BOOTP_MIN_LEN];
@@ -802,17 +852,25 @@ pub(crate) fn take_lease(
         xid,
         dhcp::write_discover(&mut q, mac, xid)?,
     )?;
-    let offer = round(&frame[..n], &|r| dhcp::parse_offer(r, xid).ok())?;
+    let offer = round(&frame[..n], &|f| {
+        let p = dhcp_payload(f).filter(|p| dhcp::is_for(p, mac))?;
+        dhcp::parse_offer(p, xid).ok()
+    })?;
     let n = dhcp_frame(
         &mut frame,
         mac,
         xid,
         dhcp::write_request(&mut q, mac, xid, &offer)?,
     )?;
-    let ack = round(&frame[..n], &|r| {
-        dhcp::parse_ack(r, xid)
-            .ok()
-            .filter(|a| a.yiaddr == offer.yiaddr)
+    let from = core::cell::Cell::new([0u8; 6]);
+    let ack = round(&frame[..n], &|f| {
+        let p = dhcp_payload(f).filter(|p| dhcp::is_for(p, mac))?;
+        let a = dhcp::parse_ack(p, xid).ok()?;
+        if a.yiaddr != offer.yiaddr || a.server_id != offer.server_id {
+            return None;
+        }
+        from.set([f[6], f[7], f[8], f[9], f[10], f[11]]);
+        Some(a)
     })?;
     let addr = Addressing {
         ip: ack.yiaddr,
@@ -821,8 +879,167 @@ pub(crate) fn take_lease(
         dns: ack.dns.or(offer.dns),
         lease_secs: ack.lease_secs,
         leased: true,
+        lease: dhcp::Lease::granted(now_ns, &ack, from.get())?,
     };
     Some((ack, addr))
+}
+
+/// Empty looks between two readings of the clock while a lease question is waited for.
+pub(crate) const LEASE_POLL: u64 = 1_000;
+/// The longest the console waits for one lease answer.
+pub const LEASE_WAIT_NS: u64 = 500_000_000;
+/// Separates the lease clock's transaction ids from the boot's.
+const LEASE_XID: u32 = 0x1EA5_0000;
+
+/// A frame heard while a lease answer is waited for.
+pub(crate) enum Heard {
+    Offer(dhcp::Offer),
+    Question([u8; crate::netguard::ARP_FRAME_LEN]),
+}
+
+/// Wait at most [`LEASE_WAIT_NS`] for what `accept` takes, answering address-resolution questions
+/// about this machine meanwhile: a server unicasting its ACK may have to ask where we are.
+pub(crate) fn lease_wait(
+    (mac, ip): ([u8; 6], [u8; 4]),
+    accept: &dyn Fn(&[u8]) -> Option<dhcp::Offer>,
+    now_ns: impl Fn() -> u64,
+    mut poll: impl FnMut(&mut dyn FnMut(&[u8]) -> Option<Heard>) -> Option<Heard>,
+    mut answer: impl FnMut(&[u8]),
+) -> Option<dhcp::Offer> {
+    let started = now_ns();
+    loop {
+        let heard = poll(&mut |f| match crate::netguard::arp_answer(f, mac, ip) {
+            Some(a) => Some(Heard::Question(a)),
+            None => accept(f).map(Heard::Offer),
+        });
+        match heard {
+            Some(Heard::Offer(o)) => return Some(o),
+            Some(Heard::Question(a)) => answer(&a),
+            None => {}
+        }
+        if now_ns().wrapping_sub(started) > LEASE_WAIT_NS {
+            return None;
+        }
+    }
+}
+
+/// What one step of the lease's clock did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeaseEvent {
+    /// The server extended the lease.
+    Renewed { server: [u8; 4], secs: u64 },
+    /// A new lease after the old one was lost, or a first one.
+    Acquired { ip: [u8; 4], secs: u64 },
+    /// Nothing usable answered.
+    Silent,
+    /// The server refused the address (DHCPNAK).
+    Refused,
+    /// The lease ran out.
+    Expired,
+}
+
+/// The addressing of a machine that may use no address.
+fn without_address(a: &mut Addressing) {
+    (a.ip, a.gateway, a.dns) = ([0; 4], [0; 4], None);
+    (a.lease_secs, a.leased) = (None, false);
+}
+
+/// One step of the lease's clock (ADR-321) over any device; `None` when nothing was due.
+pub(crate) fn keep_lease(
+    mac: [u8; 6],
+    cell: &core::cell::Cell<Addressing>,
+    force: bool,
+    now_ns: impl Fn() -> u64,
+    mut round: impl FnMut(&[u8], &dyn Fn(&[u8]) -> Option<dhcp::Offer>) -> Option<dhcp::Offer>,
+) -> Option<LeaseEvent> {
+    let mut addr = cell.get();
+    let sent = now_ns();
+    if addr.lease.expire(sent) {
+        without_address(&mut addr);
+        cell.set(addr);
+        if !force {
+            return Some(LeaseEvent::Expired);
+        }
+    }
+    let ask = addr.lease.due(sent, force)?;
+    let xid = LEASE_XID ^ u32::from_be_bytes([mac[2], mac[3], mac[4], mac[5]]) ^ sent as u32;
+    if ask == dhcp::Ask::Discover {
+        return Some(match take_lease(mac, xid, addr, sent, round) {
+            Some((_, new)) => {
+                cell.set(new);
+                LeaseEvent::Acquired {
+                    ip: new.ip,
+                    secs: new.lease.remaining_secs(now_ns()),
+                }
+            }
+            None => {
+                addr.lease.silent(now_ns());
+                cell.set(addr);
+                LeaseEvent::Silent
+            }
+        });
+    }
+
+    let held = addr.lease;
+    let (to, dst) = match (ask, held.server) {
+        (dhcp::Ask::Renew, Some(server)) => (held.server_mac, server),
+        _ => (BROADCAST, [255; 4]),
+    };
+    let mut q = [0u8; dhcp::BOOTP_MIN_LEN];
+    let mut frame = [0u8; DHCP_FRAME];
+    let question = dhcp::write_renew(&mut q, mac, xid, addr.ip)?;
+    let n = dhcp_frame_to(&mut frame, mac, to, (addr.ip, dst), xid, question)?;
+
+    let from = core::cell::Cell::new([0u8; 6]);
+    // Renewing hears the chosen server only; rebinding asked every server.
+    let chosen = |who: Option<[u8; 4]>| {
+        ask == dhcp::Ask::Rebind || held.server.is_none() || who == held.server
+    };
+    let ip = addr.ip;
+    // A NAK comes back as the empty offer: an ACK always carries an address.
+    let got = round(&frame[..n], &|f| {
+        let p = dhcp_payload(f).filter(|p| dhcp::is_for(p, mac))?;
+        match dhcp::parse_answer(p, xid)? {
+            dhcp::Answer::Ack(a) if a.yiaddr == ip && chosen(a.server_id) => {
+                from.set([f[6], f[7], f[8], f[9], f[10], f[11]]);
+                Some(a)
+            }
+            dhcp::Answer::Nak(who) if chosen(who) => Some(dhcp::Offer::none()),
+            _ => None,
+        }
+    });
+    let now = now_ns();
+    let event = match got {
+        Some(o) if o.yiaddr == [0; 4] => {
+            addr.lease.refused(now);
+            without_address(&mut addr);
+            LeaseEvent::Refused
+        }
+        Some(a) => match dhcp::Lease::granted(sent, &a, from.get()) {
+            Some(mut lease) => {
+                lease.server = lease.server.or(held.server);
+                addr.gateway = a.router.unwrap_or(addr.gateway);
+                addr.mask = a.subnet_mask.unwrap_or(addr.mask);
+                addr.dns = a.dns.or(addr.dns);
+                addr.lease_secs = a.lease_secs;
+                addr.lease = lease;
+                LeaseEvent::Renewed {
+                    server: lease.server.unwrap_or([0; 4]),
+                    secs: lease.remaining_secs(now),
+                }
+            }
+            None => {
+                addr.lease.silent(now);
+                LeaseEvent::Silent
+            }
+        },
+        None => {
+            addr.lease.silent(now);
+            LeaseEvent::Silent
+        }
+    };
+    cell.set(addr);
+    Some(event)
 }
 
 /// The network invariant suite (REQ-NET-001/002), reported through a caller-supplied logger like every
