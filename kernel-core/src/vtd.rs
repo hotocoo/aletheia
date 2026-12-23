@@ -713,7 +713,13 @@ pub fn rewrite_context_entry<M: TableMem>(
 /// this seam only ever edits a domain the builder programmed. Any absent interior entry means
 /// the caller named a window the tree never had (MalformedRange, fail-closed), and a 2 MiB
 /// huge-page leaf covering the IOVA refuses too - window revocation is page-granular by design.
-fn leaf_walk<M: TableMem>(mem: &M, top: usize, agaw: Agaw, iova: usize) -> Result<usize, VtdFault> {
+/// `Ok(None)` is an absent interior entry: no path, so no leaf.
+fn leaf_walk<M: TableMem>(
+    mem: &M,
+    top: usize,
+    agaw: Agaw,
+    iova: usize,
+) -> Result<Option<usize>, VtdFault> {
     const MASK: usize = 0x1FF;
     if !iova.is_multiple_of(PAGE) {
         return Err(VtdFault::MalformedRange);
@@ -728,12 +734,12 @@ fn leaf_walk<M: TableMem>(mem: &M, top: usize, agaw: Agaw, iova: usize) -> Resul
             // RAW access at the leaf slot: an entry revoked to zero READS as zero and can be
             // written back (restore-after-revoke needs exactly this). Presence here is the
             // CALLER's question, not this seam's refusal.
-            return Ok(table + idx * 8);
+            return Ok(Some(table + idx * 8));
         }
         if e & ENTRY_PRESENT == 0 {
             // A hole in the INTERIOR path means the caller asked about memory this device was
             // NEVER granted - the builder never created tables along that path.
-            return Err(VtdFault::MalformedRange);
+            return Ok(None);
         }
         if depth + 1 == last && e & ENTRY_PS != 0 {
             // A huge leaf here covers the IOVA wholesale - there is no 4 KiB slot beneath it,
@@ -754,8 +760,9 @@ pub fn leaf_present<M: TableMem>(
     agaw: Agaw,
     iova: usize,
 ) -> Result<bool, VtdFault> {
-    let raw = leaf_entry(mem, top, agaw, iova)?;
-    Ok(raw & ENTRY_PRESENT != 0)
+    // Another function's frame may lie in a region this tree has no table for at all.
+    let slot = leaf_walk(mem, top, agaw, iova)?;
+    Ok(slot.is_some_and(|s| mem.read_u64(s) & ENTRY_PRESENT != 0))
 }
 
 /// Read the RAW leaf entry covering `iova` - what [`rewrite_leaf`] restores after a revocation
@@ -766,7 +773,7 @@ pub fn leaf_entry<M: TableMem>(
     agaw: Agaw,
     iova: usize,
 ) -> Result<u64, VtdFault> {
-    let slot = leaf_walk(mem, top, agaw, iova)?;
+    let slot = leaf_walk(mem, top, agaw, iova)?.ok_or(VtdFault::MalformedRange)?;
     Ok(mem.read_u64(slot))
 }
 
@@ -782,7 +789,7 @@ pub fn rewrite_leaf<M: TableMem>(
     iova: usize,
     entry: Option<u64>,
 ) -> Result<(), VtdFault> {
-    let slot = leaf_walk(mem, top, agaw, iova)?;
+    let slot = leaf_walk(mem, top, agaw, iova)?.ok_or(VtdFault::MalformedRange)?;
     match entry {
         Some(raw) => mem.write_u64(slot, raw),
         None => {

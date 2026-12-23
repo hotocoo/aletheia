@@ -30,7 +30,8 @@ pub fn is_armed() -> bool {
 
 /// The next byte the USB keyboard typed, if any. With a live desktop its key events go to the
 /// desktop instead, as the virtio keyboard's do, and nothing is returned here: the terminal
-/// window's queue delivers them. Also where ports are attached and detached.
+/// window's queue delivers them. A USB mouse's events go there too (ADR-306). Also where ports
+/// are attached and detached.
 #[cfg(feature = "interactive")]
 pub fn getc() -> Option<u8> {
     // SAFETY: only the console's foreground loop calls this; nothing else touches the static after
@@ -41,6 +42,7 @@ pub fn getc() -> Option<u8> {
         while let Some(ev) = input.pop_event() {
             crate::desktop::key_event(ev);
         }
+        crate::desktop::pointer_events(|| input.pop_pointer());
         None
     } else {
         input.getc()

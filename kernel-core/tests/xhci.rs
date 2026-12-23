@@ -3,6 +3,7 @@
 //! enough to run the driver unchanged, and can be told to break it in named ways.
 
 use kernel_core::nvme::NvmeRegs;
+use kernel_core::vinput::{BTN_LEFT, BTN_RIGHT, EV_KEY, EV_REL, EV_SYN, REL_X, REL_Y};
 use kernel_core::virtioblk::VirtioHal;
 use kernel_core::xhci::{
     device_suite, parse_boot_keyboard, usage_to_evdev, xhci_interval, BootKeyboard, Xhci,
@@ -94,6 +95,12 @@ struct Faults {
     second_hub: bool,
     /// The second hub stalls every class request.
     second_hub_stalls: bool,
+    /// The device on this root port (index) is a boot mouse.
+    mouse_port: Option<usize>,
+    /// The device on this hub port is a boot mouse.
+    mouse_child: Option<u32>,
+    /// The other device is a HID device with no boot protocol.
+    not_boot: bool,
     /// The keyboard sends this report while the next hub request is being answered.
     press_during_hub_request: Option<[u8; 8]>,
 }
@@ -157,6 +164,7 @@ struct Sim {
     enq: u32,
     pcs: bool,
     reports: VecDeque<[u8; 8]>,
+    mouse_reports: VecDeque<Vec<u8>>,
     commands: Vec<u32>,
     config_value: u8,
     protocol: Option<u16>,
@@ -261,7 +269,7 @@ impl Sim {
 
     /// The slot of the hub, and of the device behind it, if enabled.
     fn slot_at(&self, hub: bool) -> Option<usize> {
-        (1..8).find(|&n| self.dev[n].used && self.is_hub(n) == hub)
+        (1..8).find(|&n| self.dev[n].used && self.is_hub(n) == hub && !self.is_mouse(n))
     }
 
     fn is_hub(&self, n: usize) -> bool {
@@ -380,13 +388,45 @@ impl Sim {
         d
     }
 
-    fn config_desc(&self, hub: bool) -> Vec<u8> {
+    fn is_mouse(&self, n: usize) -> bool {
+        let d = &self.dev[n];
+        (d.route == 0 && self.f.mouse_port == Some(d.root)) || self.f.mouse_child == Some(d.route)
+    }
+
+    fn deliver_mouse(&mut self) {
+        let Some(n) = (1..8).find(|&n| self.dev[n].used && self.is_mouse(n)) else {
+            return;
+        };
+        let d = &mut self.dev[n];
+        if d.pending.is_none() {
+            if let Some((at, param, status, _control)) = d.intr.next() {
+                d.pending = Some((at, param, status & 0x1FFFF));
+            }
+        }
+        if let Some((at, buf, len)) = d.pending {
+            let Some(r) = self.mouse_reports.pop_front() else {
+                return;
+            };
+            self.dev[n].pending = None;
+            for (i, b) in r.iter().enumerate() {
+                unsafe { ((buf as usize + i) as *mut u8).write_volatile(*b) };
+            }
+            let dci = self.dev[n].intr_dci;
+            self.xfer_event(n, at, len - r.len() as u32, CC_SHORT_PACKET, dci);
+        }
+    }
+
+    fn config_desc(&self, hub: bool, mouse: bool) -> Vec<u8> {
         if hub {
             return vec![
                 9, 2, 25, 0, 1, 1, 0, 0xE0, 0, 9, 4, 0, 0, 1, 9, 0, 0, 0, 7, 5, 0x81, 3, 2, 0, 12,
             ];
         }
-        let protocol = if self.f.mouse { 2 } else { 1 };
+        let protocol = match () {
+            _ if mouse || self.f.mouse => 2,
+            _ if self.f.not_boot => 0,
+            _ => 1,
+        };
         let mut c = vec![9, 2, 0, 0, 1, 1, 0, 0xA0, 50];
         c.extend_from_slice(&[9, 4, 0, 0, 1, 3, 1, protocol, 0]);
         c.extend_from_slice(&[9, 0x21, 0x11, 0x01, 0, 1, 0x22, 63, 0]);
@@ -549,7 +589,7 @@ impl Sim {
                                     0
                                 }))
                             }
-                            2 => Some(self.config_desc(hub)),
+                            2 => Some(self.config_desc(hub, self.is_mouse(n))),
                             _ => None,
                         },
                         (0x00, 9) => {
@@ -700,7 +740,9 @@ impl NvmeRegs for SimRegs {
                 if v == 1 {
                     s.control(n);
                 } else if v as u8 == s.dev[n].intr_dci {
-                    if s.is_hub(n) {
+                    if s.is_mouse(n) {
+                        s.deliver_mouse();
+                    } else if s.is_hub(n) {
                         s.hub_deliver();
                     } else {
                         s.deliver();
@@ -720,6 +762,14 @@ impl SimRegs {
         let mut s = self.0.borrow_mut();
         s.reports.push_back(r);
         s.deliver();
+    }
+}
+
+impl SimRegs {
+    fn mouse(&self, r: &[u8]) {
+        let mut s = self.0.borrow_mut();
+        s.mouse_reports.push_back(r.to_vec());
+        s.deliver_mouse();
     }
 }
 
@@ -847,8 +897,9 @@ fn scratchpad_pages_are_provided_and_registered() {
         scratchpads: 3,
         ..Default::default()
     });
-    // dcbaa, 3 scratchpads, command ring, event ring, then five device frames and five hub frames.
-    assert_eq!(x.dma_regions(), 16);
+    // dcbaa, 3 scratchpads, command ring, event ring, then five frames for each of the four banks
+    // (being enumerated, hub, keyboard, mouse).
+    assert_eq!(x.dma_regions(), 26);
     assert!(x.dma_gate_refuses_unregistered());
 }
 
@@ -973,7 +1024,7 @@ fn a_configuration_whose_lengths_do_not_tile_is_refused() {
     let good = SimRegs::new(Faults::default())
         .0
         .borrow()
-        .config_desc(false);
+        .config_desc(false, false);
     assert!(parse_boot_keyboard(&good).is_ok());
     let mut zero = good.clone();
     zero[9] = 0; // interface descriptor claims length 0
@@ -1532,8 +1583,8 @@ fn an_empty_hub_does_not_hide_a_keyboard_behind_another() {
 #[test]
 fn a_second_hub_is_refused_by_name_while_the_first_is_in_use() {
     let (mut input, regs) = hubbed(hub(1));
-    // Something that is not a keyboard on the first hub.
-    regs.0.borrow_mut().f.mouse = true;
+    // Something that is neither keyboard nor mouse on the first hub.
+    regs.0.borrow_mut().f.not_boot = true;
     regs.0.borrow_mut().plug_child(3, FULL);
     settle(&mut input);
     regs.0.borrow_mut().f.second_hub = true;
@@ -1554,7 +1605,7 @@ fn a_second_hub_is_refused_by_name_while_the_first_is_in_use() {
     // A keyboard pulled from the first hub and put back is still seen: the spare does not take over.
     {
         let mut sim = regs.0.borrow_mut();
-        sim.f.mouse = false;
+        sim.f.not_boot = false;
         sim.unplug_child(3);
         sim.plug_child(3, FULL);
     }
@@ -1575,4 +1626,114 @@ fn a_second_hub_is_refused_by_name_while_the_first_is_in_use() {
         ]
     );
     assert_eq!(regs.0.borrow().slots, 1);
+}
+
+// --- The boot mouse beside the keyboard (ADR-306) ------------------------------------------------
+
+/// Every pointer event one poll yields, as (type, code, signed value).
+fn pointer(input: &mut Input) -> Vec<(u16, u16, i32)> {
+    input.service();
+    core::iter::from_fn(|| input.pop_pointer())
+        .map(|e| (e.ty, e.code, e.value as i32))
+        .collect()
+}
+
+const MOUSE_AT_5: UsbNotice = UsbNotice::MouseAttached {
+    port: 5,
+    hub_port: 0,
+};
+
+/// A keyboard on root port 1 and a mouse on root port 5, both bound.
+fn keyboard_and_mouse() -> (Input, SimRegs) {
+    let (mut x, regs) = up(Faults {
+        mouse_port: Some(4),
+        ..Default::default()
+    });
+    regs.0.borrow_mut().plug(4);
+    let kb = unsafe { x.bind_keyboard() }.expect("bound");
+    let mut input = KeyboardInput::new(x, kb);
+    assert_eq!(settle(&mut input).1, [MOUSE_AT_5]);
+    assert!(input.is_bound() && input.has_mouse());
+    (input, regs)
+}
+
+#[test]
+fn a_mouse_moves_and_clicks_while_the_keyboard_types() {
+    let (mut input, regs) = keyboard_and_mouse();
+    // Right 5, up 2, with the left button going down, and a wheel byte that is not read.
+    regs.mouse(&[1, 5, 0xFE, 7]);
+    regs.press(B);
+    assert_eq!(
+        pointer(&mut input),
+        [
+            (EV_REL, REL_X, 5),
+            (EV_REL, REL_Y, -2),
+            (EV_KEY, BTN_LEFT, 1),
+            (EV_SYN, 0, 0)
+        ]
+    );
+    assert_eq!(settle(&mut input).0, b"b");
+    // Both buttons change at once: one batch each.
+    regs.mouse(&[2, 0, 0]);
+    assert_eq!(
+        pointer(&mut input),
+        [
+            (EV_KEY, BTN_LEFT, 0),
+            (EV_SYN, 0, 0),
+            (EV_KEY, BTN_RIGHT, 1),
+            (EV_SYN, 0, 0)
+        ]
+    );
+}
+
+#[test]
+fn a_mouse_that_leaves_lets_its_button_go_and_cycles_leak_nothing() {
+    let (mut input, regs) = keyboard_and_mouse();
+    let frames = || FRAMES.with(|c| c.load(Ordering::Relaxed));
+    let before = (frames(), input.dma_regions());
+    for i in 0..50 {
+        regs.mouse(&[1, 0, 0]);
+        assert_eq!(pointer(&mut input).len(), 2, "cycle {i}");
+        regs.0.borrow_mut().unplug(4);
+        assert_eq!(pointer(&mut input), [(EV_KEY, BTN_LEFT, 0), (EV_SYN, 0, 0)]);
+        settle(&mut input);
+        assert!(!input.has_mouse() && input.is_bound());
+        assert_eq!(regs.0.borrow().slots, 1);
+        regs.0.borrow_mut().plug(4);
+        assert_eq!(settle(&mut input).1, [MOUSE_AT_5]);
+    }
+    assert_eq!((frames(), input.dma_regions()), before);
+}
+
+#[test]
+fn a_mouse_report_too_short_costs_the_mouse_not_the_keyboard() {
+    let (mut input, regs) = keyboard_and_mouse();
+    regs.mouse(&[1, 5]);
+    assert_eq!(pointer(&mut input), []);
+    assert!(!input.has_mouse() && input.is_bound());
+    regs.press(B);
+    assert_eq!(settle(&mut input).0, b"b");
+    assert!(input.failed().is_none());
+}
+
+#[test]
+fn a_keyboard_and_a_mouse_behind_the_hub_go_with_it() {
+    let (mut input, regs) = hubbed(Faults {
+        mouse_child: Some(2),
+        ..hub(1)
+    });
+    regs.0.borrow_mut().plug_child(3, FULL);
+    regs.0.borrow_mut().plug_child(2, LOW);
+    settle(&mut input);
+    assert!(input.is_bound() && input.has_mouse());
+    assert_eq!(regs.0.borrow().slots, 3);
+    regs.mouse(&[0, 0x80, 0x7F]);
+    assert_eq!(
+        pointer(&mut input),
+        [(EV_REL, REL_X, -128), (EV_REL, REL_Y, 127), (EV_SYN, 0, 0)]
+    );
+    regs.0.borrow_mut().unplug(HUB_ROOT);
+    settle(&mut input);
+    assert!(!input.is_bound() && !input.has_mouse());
+    assert_eq!(regs.0.borrow().slots, 0);
 }

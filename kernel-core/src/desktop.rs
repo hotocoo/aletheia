@@ -2820,6 +2820,11 @@ impl<H: VirtioHal + Hal, T: Transport + ConfigWrite> Desktop<H, T> {
         }
     }
 
+    /// One event from a pointer that is not the tablet (the USB mouse, ADR-306).
+    pub fn pointer_event(&mut self, ev: vinput::RawEvent) {
+        self.handle_pointer_event(ev);
+    }
+
     /// Route one pointer event through the same decoder/session path used by the bounded pump.
     /// Keeping this as a small method makes the latency fast lane share exactly the normal
     /// authority and mapping path rather than introducing a second pointer implementation.

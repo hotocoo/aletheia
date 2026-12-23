@@ -213,6 +213,22 @@ pub fn key_event(ev: kernel_core::vinput::RawEvent) {
     request_pump();
 }
 
+/// The USB mouse's queued events (ADR-306), routed as the tablet's are. All under one borrow, so
+/// the tablet's cannot land inside a batch.
+#[cfg(feature = "interactive")]
+pub fn pointer_events(mut next: impl FnMut() -> Option<kernel_core::vinput::RawEvent>) {
+    let Some(first) = next() else {
+        return;
+    };
+    let _ = with_desktop(|d| {
+        d.pointer_event(first);
+        while let Some(ev) = next() {
+            d.pointer_event(ev);
+        }
+    });
+    request_pump();
+}
+
 /// Show program `owner`'s frame in its window (ADR-215). Main thread only; the pump is asked to
 /// run so the frame reaches the screen.
 #[cfg(feature = "interactive")]

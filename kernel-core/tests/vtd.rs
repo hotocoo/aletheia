@@ -719,3 +719,18 @@ fn context_entry_read_reports_absence_for_ungranted_functions() {
         "an undriven function was never programmed"
     );
 }
+
+/// The isolation gate asks about another function's frame, which may lie where this tree has no
+/// table at all: that is "no leaf", while editing there stays refused.
+#[test]
+fn a_frame_with_no_path_in_the_tree_has_no_leaf() {
+    let mut arena = Arena::new(16);
+    let (tree, _) =
+        program_identity_domain(&mut arena, &RAM_SPANS, IMAGE, Agaw::Lev4).expect("programs");
+    let far = 0x80_0000_0000;
+    assert_eq!(
+        kernel_core::vtd::leaf_present(&arena, tree, Agaw::Lev4, far),
+        Ok(false)
+    );
+    assert!(leaf_entry(&arena, tree, Agaw::Lev4, far).is_err());
+}

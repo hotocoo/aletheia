@@ -20,6 +20,9 @@
 # keyboard is pulled from its hub port and put back, then the hub is pulled with the keyboard behind
 # it and both are put back, and after each the new keyboard types.
 #
+# The desktop leg also holds a USB mouse (ADR-306): it moves the cursor and clicks focus away and
+# back, at a root port and again behind a hub.
+#
 # In every leg the serial line is a FILE with no writer. A keystroke that reaches the
 # console can only have come through the xHCI controller, its interrupt-IN endpoint, the boot
 # report decoder and the console's USB poll.
@@ -73,7 +76,7 @@ VARS="$BUILD/usbkbd-e2e-vars.fd"
 cp "$OVMF_VARS_PATH" "$VARS"
 
 cat > "$BUILD/usbkbd-drive.py" <<'PYEOF'
-import json, socket, sys, time
+import json, re, socket, sys, time
 
 qmp_path, log_path = sys.argv[1], sys.argv[2]
 display = None if sys.argv[3] == 'plain' else sys.argv[3]   # the display the keyboard is bound to
@@ -248,6 +251,97 @@ def interrupts(name):
     check(ended, name)
     if not ended:
         wait_new(mark, 'draw exited')  # the sleep budget ends it, so later steps still run
+def mouse_select():
+    # QEMU gives pointer events to one handler: name the USB mouse, or the tablet takes the buttons.
+    mice = cmd({'execute': 'query-mice'})['return']
+    index = next(m['index'] for m in mice if 'HID Mouse' in m['name'])
+    qmp('human-monitor-command', **{'command-line': 'mouse_set %d' % index})
+
+def pointer(*events):
+    qmp('input-send-event', events=list(events))
+    time.sleep(0.3)
+
+def move(dx, dy):
+    pointer({'type': 'rel', 'data': {'axis': 'x', 'value': dx}},
+            {'type': 'rel', 'data': {'axis': 'y', 'value': dy}})
+    time.sleep(0.7)   # QEMU hands a long move over in several reports
+
+def click():
+    for down in (True, False):
+        pointer({'type': 'btn', 'data': {'button': 'left', 'down': down}})
+
+def readout():
+    mark = len(log_text())
+    typed('input')
+    enter()
+    wait_new(mark, 'focus: ')
+    wait_new(mark, 'window: at ')
+    time.sleep(1)
+    chunk = log_text()[mark:]
+    at = re.search(r'cursor: \((\d+), (\d+)\)', chunk)
+    focus = re.search(r'focus: (surface \d+|none)', chunk)
+    win = re.search(r'window: at \((-?\d+), (-?\d+)\)', chunk)
+    pair = lambda m: (int(m.group(1)), int(m.group(2))) if m else None
+    return pair(at), focus and focus.group(1), pair(win)
+
+def cursor_is(want):
+    # Polled, not timed: a loaded host delivers a long move's reports late.
+    end = time.time() + 60
+    while True:
+        got = readout()
+        if got[0] == want or time.time() > end:
+            return got
+
+def mouse_moves_and_clicks(where):
+    mouse_select()
+    start, focus, win = readout()
+    check(start and win, 'mouse (%s): the desktop reports its cursor and terminal' % where)
+    if not (start and win):
+        return
+    target = (start[0] + 40, start[1] + 20)
+    move(40, 20)
+    moved = cursor_is(target)[0]
+    check(moved == target,
+          'mouse (%s): the cursor moved by what the mouse moved (%r to %r)' % (where, start, moved))
+    if moved != target:
+        return
+    inside = (win[0] + 100, win[1] + 60)   # in the terminal's client area
+    empty = (1200, 100)   # right of every window on the 1280x800 scanout
+    move(empty[0] - moved[0], empty[1] - moved[1])
+    time.sleep(1)
+    click()
+    mark = len(log_text())
+    typed('zzz')
+    time.sleep(1.5)
+    check('zzz' not in log_text()[mark:],
+          'mouse (%s): a click beside the terminal takes focus off it' % where)
+    move(inside[0] - empty[0], inside[1] - empty[1])
+    time.sleep(1)
+    click()
+    at, back, _ = cursor_is(inside)
+    check(at == inside and back == focus,
+          'mouse (%s): a click on the terminal takes focus back (%r, %r)' % (where, at, back))
+
+def mouse_leg():
+    check(wait_new(0, 'mouse attached on port'), 'mouse: found beside the keyboard')
+    mouse_moves_and_clicks('root port')
+    mark = len(log_text())
+    qmp('device_del', id='usbmouse0')
+    check(wait_new(mark, 'mouse detached from port'), 'mouse: a removed mouse is let go')
+    echoes('Kept', 'mouse: and the keyboard goes on typing')
+    mark = len(log_text())
+    add('usb-hub', 'mhub', '4')
+    check(wait_new(mark, 'hub attached on port'), 'mouse: a hub is set up beside the keyboard')
+    add('usb-mouse', 'usbmouse1', '4.2')
+    check(wait_new(mark, 'mouse attached on port') and wait_new(mark, ', hub port 2'),
+          'mouse: a mouse added behind the hub is bound')
+    mouse_moves_and_clicks('behind the hub')
+    mark = len(log_text())
+    qmp('device_del', id='mhub')
+    check(wait_new(mark, 'mouse detached from port') and wait_new(mark, 'hub detached from port'),
+          'mouse: a removed hub takes its mouse with it')
+    echoes('Both', 'mouse: and the keyboard still types')
+
 text = log_text()
 if empty:
     check('nothing connected (skipped)' in text and 'USB controller kept: no keyboard yet' in text,
@@ -266,6 +360,7 @@ if desktop:
     typed('echo Desk')
     enter()
     check('\nDesk' in log_text()[mark:].replace('\r', ''), 'desktop: USB keys reach the terminal window')
+    mouse_leg()   # first: the windows are where the desktop put them
     interrupts('desktop: Ctrl-C on the USB keyboard ends a blocking run from the terminal window')
     press('alt', 'tab')
     time.sleep(0.5)
@@ -342,6 +437,7 @@ x86_leg() {  # kept | empty | desktop | hub
                         -device usb-kbd,bus=xhci.0,port=1.2,id=usbkbd0,display=vga0)
   local gui=()
   [ "$1" = desktop ] && gui=(-device virtio-gpu-pci -device virtio-keyboard-pci -device virtio-tablet-pci)
+  [ "$1" = desktop ] && kbd+=(-device usb-mouse,bus=xhci.0,port=2,id=usbmouse0)
   hr; echo "==> x86-64 ($1): booting; the operator types on a USB keyboard behind qemu-xhci"; hr
   rm -f "$LOG" "$QMP"
   cp "$OVMF_VARS_PATH" "$VARS"
@@ -391,6 +487,7 @@ if command -v qemu-system-aarch64 >/dev/null 2>&1; then
       gui=(); route=plain
       if [ "$mode" = desktop ]; then
         kbd=(-device usb-kbd,bus=xhci.0,id=usbkbd0,display=gpu0); route=gpu0
+        kbd+=(-device usb-mouse,bus=xhci.0,port=2,id=usbmouse0)
         gui=(-device virtio-gpu-device,id=gpu0 -device virtio-keyboard-device -device virtio-tablet-device)
       fi
       hr; echo "==> aarch64 ($mode)"; hr

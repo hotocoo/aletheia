@@ -11,7 +11,7 @@ use kernel_core::compositor::{CompFault, Compositor, EventKind, MAX_INPUT_EVENTS
 use kernel_core::keymap::Keymap;
 use kernel_core::vinput::{
     route_key, route_pointer, Button, KeyDecoder, PointerBatch, PointerDecoder, RawEvent, ABS_X,
-    ABS_Y, BTN_LEFT, BTN_RIGHT, EV_ABS, EV_KEY, EV_SYN,
+    ABS_Y, BTN_LEFT, BTN_RIGHT, EV_ABS, EV_KEY, EV_REL, EV_SYN, REL_X, REL_Y,
 };
 
 fn ev(ty: u16, code: u16, value: u32) -> RawEvent {
@@ -475,4 +475,31 @@ fn identical_event_sequences_land_bit_identical() {
     let a = run();
     let b = run();
     assert_eq!(a, b);
+}
+
+/// A relative pointer (the USB mouse, ADR-306) counts from where the cursor is and stops at the
+/// scanout's edges.
+#[test]
+fn relative_movement_counts_from_the_cursor_and_is_clamped() {
+    let mut d = PointerDecoder::new(W, H);
+    let mut step = |dx: i32, dy: i32, at: (u32, u32)| {
+        for (code, v) in [(REL_X, dx), (REL_Y, dy)] {
+            let ev = RawEvent {
+                ty: EV_REL,
+                code,
+                value: v as u32,
+            };
+            assert_eq!(d.feed_from(ev, at), Default::default());
+        }
+        let syn = RawEvent {
+            ty: EV_SYN,
+            code: 0,
+            value: 0,
+        };
+        d.feed_from(syn, at).move_to
+    };
+    assert_eq!(step(5, -2, (100, 100)), Some((105, 98)));
+    assert_eq!(step(-128, 127, (3, H - 1)), Some((0, H - 1)));
+    assert_eq!(step(i32::MAX, i32::MIN, (1, 1)), Some((W - 1, 0)));
+    assert_eq!(step(0, 0, (7, 7)), None, "no movement, no move");
 }

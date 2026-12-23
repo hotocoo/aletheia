@@ -101,6 +101,10 @@ pub const EV_SYN: u16 = 0;
 /// Event type 1: a key or button; value 1 = press, 0 = release, 2 = autorepeat.
 pub const EV_KEY: u16 = 1;
 /// Event type 3: an absolute axis sample.
+/// Relative axes, as a mouse reports movement (evdev).
+pub const EV_REL: u16 = 2;
+pub const REL_X: u16 = 0;
+pub const REL_Y: u16 = 1;
 pub const EV_ABS: u16 = 3;
 /// Axis 0 / axis 1: the pointing device's X / Y.
 pub const ABS_X: u16 = 0;
@@ -824,6 +828,8 @@ pub struct PointerDecoder {
     scanout: (u32, u32),
     pend: (Option<u32>, Option<u32>),
     pend_btn: Option<(Button, bool)>,
+    /// Movement of a relative pointer (a mouse) waiting for its batch end.
+    rel: (i32, i32),
     unknown: u64,
 }
 
@@ -837,6 +843,7 @@ impl PointerDecoder {
             scanout: (scanout_w, scanout_h),
             pend: (None, None),
             pend_btn: None,
+            rel: (0, 0),
             unknown: 0,
         }
     }
@@ -855,7 +862,22 @@ impl PointerDecoder {
     /// Decode one event. Only an EV_SYN returns a batch — everything else accumulates under
     /// the sync that will commit it, which is what makes a move+click land as ONE decision.
     pub fn feed(&mut self, ev: RawEvent) -> PointerBatch {
+        self.feed_from(ev, (0, 0))
+    }
+
+    /// [`Self::feed`] for a decoder that may be fed relative movement: `at` is where the cursor is
+    /// now, which the movement counts from.
+    pub fn feed_from(&mut self, ev: RawEvent, at: (u32, u32)) -> PointerBatch {
         match ev.ty {
+            EV_REL => {
+                // The value is a signed count in two's complement.
+                match ev.code {
+                    REL_X => self.rel.0 = self.rel.0.saturating_add(ev.value as i32),
+                    REL_Y => self.rel.1 = self.rel.1.saturating_add(ev.value as i32),
+                    _ => self.unknown += 1,
+                }
+                PointerBatch::default()
+            }
             EV_ABS => {
                 match ev.code {
                     ABS_X => self.pend.0 = Some(ev.value.min(self.x_max)),
@@ -882,7 +904,13 @@ impl PointerDecoder {
                     (Some(x), Some(y)) => {
                         Some((self.map(x, self.x_max, sx), self.map(y, self.y_max, sy)))
                     }
-                    (None, None) => None,
+                    (None, None) => {
+                        let moved = |from: u32, by: i32, span: u32| {
+                            (from as i64 + by as i64).clamp(0, span.max(1) as i64 - 1) as u32
+                        };
+                        (self.rel != (0, 0))
+                            .then(|| (moved(at.0, self.rel.0, sx), moved(at.1, self.rel.1, sy)))
+                    }
                     // One axis without the other is a batch a real tablet never sends (both
                     // axes sample together). A half-batch is refused by name and contributes
                     // NO position — a cursor that teleports on half a sample is a cursor
@@ -892,6 +920,7 @@ impl PointerDecoder {
                         None
                     }
                 };
+                self.rel = (0, 0);
                 PointerBatch {
                     move_to,
                     button: self.pend_btn.take(),
@@ -958,7 +987,7 @@ pub fn route_pointer_batch(
     sess: u64,
     ev: RawEvent,
 ) -> Result<PointerBatch, CompFault> {
-    let batch = dec.feed(ev);
+    let batch = dec.feed_from(ev, comp.cursor().unwrap_or((0, 0)));
     if let Some((x, y)) = batch.move_to {
         comp.move_cursor(sess, x, y)?;
     }
@@ -985,7 +1014,7 @@ pub fn route_pointer_motion(
     sess: u64,
     ev: RawEvent,
 ) -> Result<PointerBatch, CompFault> {
-    let batch = dec.feed(ev);
+    let batch = dec.feed_from(ev, comp.cursor().unwrap_or((0, 0)));
     if let Some((x, y)) = batch.move_to {
         comp.move_cursor(sess, x, y)?;
     }
