@@ -85,6 +85,11 @@ def throttle(bps):
             if "return" in got: break
     s.close()
 
+# The step before this one leaves its disk damaged on purpose (ADR-312): start from blank ones.
+for a in argv:
+    if "file=" in a and ",id=blk" in a:
+        with open(a.split("file=", 1)[1].split(",")[0], "r+b") as f:
+            f.write(bytes(os.fstat(f.fileno()).st_size))
 boot()
 if b"wrote" not in run(b"write r " + KEPT): fail("the object to read later was not written")
 halt()
