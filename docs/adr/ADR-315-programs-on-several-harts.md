@@ -62,4 +62,4 @@ timer), so only `KERNEL_CTX` had to move.
 * **Not for `run` or `start`.** One program and background jobs stay on the boot hart.
 * **Not simultaneity under single-threaded emulation**, where harts interleave. The proof is that
   both programs run on different harts within one round, not a speed or an instant.
-* Floating-point registers are still neither saved nor cleared between programs, on any hart.
+* Floating-point registers were neither saved nor cleared between programs; ADR-325 denies them.
