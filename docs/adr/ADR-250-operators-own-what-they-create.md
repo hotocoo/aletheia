@@ -32,6 +32,9 @@ listed per-file permissions as an open row.
   operators over one namespace: an operator's creation is refused to the other through `write`,
   `rm`, `mv`, `cp` and `append`, still readable by it; a shared object stays shared; the record is
   refused and unlisted; after an admin removes the object the name is free again.
+* Host (added 2026-12-23): `a_read_error_never_hands_one_operators_object_to_another` fails each single
+  read of `write`, `rm`, `cp` and `mv` in turn. Until then a failed directory read counted as "no such
+  object", so one read error at the right moment let an operator change another's object.
 * kernel-core release suite, boot gates on all three CPUs, console and console-fuzz gates.
 
 ## What this is not

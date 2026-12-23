@@ -100,11 +100,11 @@ pub const CFG_ABS_INFO: u8 = 0x12;
 pub const EV_SYN: u16 = 0;
 /// Event type 1: a key or button; value 1 = press, 0 = release, 2 = autorepeat.
 pub const EV_KEY: u16 = 1;
-/// Event type 3: an absolute axis sample.
-/// Relative axes, as a mouse reports movement (evdev).
+/// Event type 2: relative movement, as a mouse reports it (evdev).
 pub const EV_REL: u16 = 2;
 pub const REL_X: u16 = 0;
 pub const REL_Y: u16 = 1;
+/// Event type 3: an absolute axis sample.
 pub const EV_ABS: u16 = 3;
 /// Axis 0 / axis 1: the pointing device's X / Y.
 pub const ABS_X: u16 = 0;

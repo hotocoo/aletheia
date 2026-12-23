@@ -2970,3 +2970,82 @@ fn a_redirection_that_cannot_read_its_target_leaves_it_alone() {
     assert!(log.contains("storage:"), "{log}");
     assert_eq!(host.handed.borrow().len(), ran);
 }
+
+/// A device whose `n`th read from now fails, once.
+struct FailsOneRead {
+    inner: MemBlockDevice,
+    reads_left: std::cell::Cell<Option<usize>>,
+}
+
+impl kernel_core::storage::BlockDevice for FailsOneRead {
+    fn num_blocks(&self) -> usize {
+        self.inner.num_blocks()
+    }
+    fn read_block(
+        &self,
+        idx: usize,
+        buf: &mut [u8],
+    ) -> Result<(), kernel_core::storage::StorageError> {
+        match self.reads_left.get() {
+            Some(0) => {
+                self.reads_left.set(None);
+                return Err(kernel_core::storage::StorageError::Device);
+            }
+            left => self.reads_left.set(left.map(|n| n - 1)),
+        }
+        self.inner.read_block(idx, buf)
+    }
+    fn write_block(
+        &mut self,
+        idx: usize,
+        buf: &[u8],
+    ) -> Result<(), kernel_core::storage::StorageError> {
+        self.inner.write_block(idx, buf)
+    }
+    fn flush(&mut self) -> Result<(), kernel_core::storage::StorageError> {
+        self.inner.flush()
+    }
+}
+
+/// ADR-250: whichever single read fails, one operator never changes or takes another's object.
+#[test]
+fn a_read_error_never_hands_one_operators_object_to_another() {
+    let host = TestHost;
+    for line in ["write hers mine", "rm hers", "cp his hers", "mv his hers"] {
+        for nth in 0.. {
+            let mut dev = FailsOneRead {
+                inner: device(),
+                reads_left: Default::default(),
+            };
+            Filesystem::format(&mut dev).unwrap();
+            let mut fs = Filesystem::mount(&mut dev).unwrap();
+            fs.create(&mut dev, "hers", b"ada's").unwrap();
+            fs.create(&mut dev, "his", b"bob's").unwrap();
+            fs.create(&mut dev, ".owners", b"hers:ada\nhis:bob\n")
+                .unwrap();
+            dev.reads_left.set(Some(nth));
+            kernel_core::shell::execute_as(
+                line,
+                &host,
+                &mut fs,
+                &mut dev,
+                &[],
+                &mut kernel_core::browser::Navigator::new(),
+                kernel_core::login::Role::Operator,
+                Some("bob"),
+                &mut |_| {},
+            );
+            let failed = dev.reads_left.take().is_none();
+            assert_eq!(
+                fs.read(&dev, "hers").unwrap(),
+                b"ada's",
+                "{line}, read {nth}"
+            );
+            let owners = fs.read(&dev, ".owners").unwrap();
+            assert!(owners.starts_with(b"hers:ada\n"), "{line}, read {nth}");
+            if !failed {
+                break;
+            }
+        }
+    }
+}

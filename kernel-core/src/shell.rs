@@ -1946,12 +1946,9 @@ fn may_redirect<H: ShellHost, D: BlockDevice>(
         );
         return false;
     }
-    match fs.stat(dev, object) {
-        Ok(_) | Err(FsError::NotFound) => {}
-        Err(e) => {
-            out(&fs_error(e));
-            return false;
-        }
+    if let Err(e) = is_absent(fs, dev, object) {
+        out(&fs_error(e));
+        return false;
     }
     owners.may_change(fs, dev, object, out)
 }
@@ -1975,9 +1972,8 @@ fn redirect_output<D: BlockDevice>(
         return;
     }
     // Only absence is a new object: any other error must not replace what is there.
-    let new = match fs.stat(dev, to.object) {
-        Ok(_) => false,
-        Err(FsError::NotFound) => true,
+    let new = match is_absent(fs, dev, to.object) {
+        Ok(new) => new,
         Err(e) => return out(&fs_error(e)),
     };
     let mut bytes = Vec::new();
@@ -2333,6 +2329,20 @@ fn read_record<D: BlockDevice>(fs: &Filesystem, dev: &D, name: &str) -> Option<O
     }
 }
 
+/// Whether no object is called `name`. Only `NotFound` says so: any other error is not an answer,
+/// and taking it for one hands an object to whoever asks (ADR-250, ADR-310).
+fn is_absent<D: BlockDevice>(
+    fs: &Filesystem,
+    dev: &D,
+    name: &str,
+) -> Result<bool, crate::fs::FsError> {
+    match fs.stat(dev, name) {
+        Ok(_) => Ok(false),
+        Err(crate::fs::FsError::NotFound) => Ok(true),
+        Err(e) => Err(e),
+    }
+}
+
 impl Owners<'_> {
     /// The operator this rule applies to, if any.
     fn operator(&self) -> Option<&str> {
@@ -2368,7 +2378,7 @@ impl Owners<'_> {
         };
         // A line left by an object an admin removed names nothing: only a live object is owned.
         match crate::login::owner_of(&record, name) {
-            Some(o) if o != me && fs.stat(dev, name).is_ok() => {
+            Some(o) if o != me && is_absent(fs, dev, name) != Ok(true) => {
                 outf!(out, "permission denied: {} belongs to {}", name, o);
                 false
             }
@@ -2498,7 +2508,9 @@ impl<D: BlockDevice> crate::progout::ProgramServices for RunServices<'_, D> {
         {
             return false;
         }
-        let new = self.fs.stat(self.dev, name).is_err();
+        let Ok(new) = is_absent(self.fs, self.dev, name) else {
+            return false;
+        };
         if self.fs.replace(self.dev, name, bytes).is_err() {
             return false;
         }
@@ -4383,7 +4395,13 @@ pub fn execute_as<H: ShellHost, D: BlockDevice>(
                 if !owners.may_change(fs, dev, name, out) {
                     return Outcome::Continue;
                 }
-                let new = fs.stat(dev, name).is_err();
+                let new = match is_absent(fs, dev, name) {
+                    Ok(new) => new,
+                    Err(e) => {
+                        out(&fs_error(e));
+                        return Outcome::Continue;
+                    }
+                };
                 // `replace` rather than remove+create: one transaction, so a crash mid-write leaves
                 // the old contents or the new ones, never a vanished name (ADR-035).
                 match fs.replace(dev, name, text.as_bytes()) {
@@ -4657,7 +4675,13 @@ pub fn execute_as<H: ShellHost, D: BlockDevice>(
                 || (verb == "mv" && !owners.may_change(fs, dev, src, out))
             {
             } else {
-                let new = fs.stat(dev, dst).is_err();
+                let new = match is_absent(fs, dev, dst) {
+                    Ok(new) => new,
+                    Err(e) => {
+                        out(&fs_error(e));
+                        return Outcome::Continue;
+                    }
+                };
                 match fs.read(dev, src) {
                     Ok(bytes) => match fs.replace(dev, dst, &bytes) {
                         Ok(()) => {
