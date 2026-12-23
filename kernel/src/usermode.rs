@@ -1660,11 +1660,13 @@ pub const USERLAND_SHOW: &[u8] = include_bytes!("../../userland/bin/aarch64/show
 /// `sort`, from `userland/` (ADR-286): rewrites the object its operator names.
 pub const USERLAND_SORT: &[u8] = include_bytes!("../../userland/bin/aarch64/sort.elf");
 /// `edit`, from `userland/` (ADR-320): a text editor in its own window.
+#[cfg_attr(not(feature = "interactive"), allow(dead_code))]
 pub const USERLAND_EDIT: &[u8] = include_bytes!("../../userland/bin/aarch64/edit.elf");
 /// `dial` (ADR-301): one TCP conversation with the address its operator typed.
 #[cfg_attr(not(feature = "interactive"), allow(dead_code))]
 pub const USERLAND_DIAL: &[u8] = include_bytes!("../../userland/bin/aarch64/dial.elf");
 /// The seeded server (ADR-309).
+#[cfg_attr(not(feature = "interactive"), allow(dead_code))]
 pub const USERLAND_ECHOD: &[u8] = include_bytes!("../../userland/bin/aarch64/echod.elf");
 /// `tally` (ADR-292): counts the objects of the namespace and their bytes.
 pub const USERLAND_TALLY: &[u8] = include_bytes!("../../userland/bin/aarch64/tally.elf");

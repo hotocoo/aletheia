@@ -42,8 +42,8 @@ use kernel_core::sched::{RoundRobin, TaskId, TaskState};
 use kernel_core::syscall::{
     pack_process_info, Syscall, SYS_BRK, SYS_CLOCK, SYS_EMIT, SYS_EXIT, SYS_FS_LIST, SYS_FS_READ,
     SYS_FS_WRITE, SYS_NET_ACCEPT, SYS_NET_CONNECT, SYS_NET_LISTEN, SYS_NET_RECV, SYS_NET_SEND,
-    SYS_POLL_INPUT, SYS_PRESENT, SYS_PROCESS_INFO, SYS_READ_INPUT, SYS_RECV, SYS_REGCHECK, SYS_SEND, SYS_SLEEP,
-    SYS_WRITE_CONSOLE, SYS_YIELD,
+    SYS_POLL_INPUT, SYS_PRESENT, SYS_PROCESS_INFO, SYS_READ_INPUT, SYS_RECV, SYS_REGCHECK,
+    SYS_SEND, SYS_SLEEP, SYS_WRITE_CONSOLE, SYS_YIELD,
 };
 // REQ-IPC-008: the shared grant-table is the arch-independent authority/lifecycle layer over a
 // shared-memory region; THIS target's PML4 `vm.rs` performs the real page mapping into each space.
@@ -2004,11 +2004,13 @@ pub const USERLAND_SHOW: &[u8] = include_bytes!("../../userland/bin/x86_64/show.
 /// `sort`, from `userland/` (ADR-286): rewrites the object its operator names.
 pub const USERLAND_SORT: &[u8] = include_bytes!("../../userland/bin/x86_64/sort.elf");
 /// `edit`, from `userland/` (ADR-320): a text editor in its own window.
+#[cfg_attr(not(feature = "interactive"), allow(dead_code))]
 pub const USERLAND_EDIT: &[u8] = include_bytes!("../../userland/bin/x86_64/edit.elf");
 /// `dial` (ADR-301): one TCP conversation with the address its operator typed.
 #[cfg_attr(not(feature = "interactive"), allow(dead_code))]
 pub const USERLAND_DIAL: &[u8] = include_bytes!("../../userland/bin/x86_64/dial.elf");
 /// The seeded server (ADR-309).
+#[cfg_attr(not(feature = "interactive"), allow(dead_code))]
 pub const USERLAND_ECHOD: &[u8] = include_bytes!("../../userland/bin/x86_64/echod.elf");
 /// `tally` (ADR-292): counts the objects of the namespace and their bytes.
 pub const USERLAND_TALLY: &[u8] = include_bytes!("../../userland/bin/x86_64/tally.elf");
