@@ -2,7 +2,8 @@
 //! shape is refused by name.
 
 use kernel_core::elf::{
-    build, hello_code, judge, trap_code, Machine, Refusal, Target, HELLO_LINE, HELLO_STATUS,
+    build, fp_probes, hello_code, judge, trap_code, Machine, Refusal, Target, HELLO_LINE,
+    HELLO_STATUS,
 };
 
 const A64: Target = Target {
@@ -278,4 +279,17 @@ fn hostile_images_never_panic_and_accepted_ones_stay_in_bounds() {
         accepted > 0,
         "the campaign never exercised the accepting path"
     );
+}
+
+/// Every floating-point probe of the boot suite is a program its target accepts (ADR-325): one that
+/// was refused would never run, and the invariant would not be about the registers.
+#[test]
+fn every_floating_point_probe_is_an_accepted_program() {
+    for machine in [Machine::Aarch64, Machine::Riscv64, Machine::X86_64] {
+        let t = Target { machine, ..A64 };
+        assert!(!fp_probes(machine).is_empty());
+        for code in fp_probes(machine) {
+            assert!(judge(&build(t, code), t).is_ok(), "{machine:?}");
+        }
+    }
 }

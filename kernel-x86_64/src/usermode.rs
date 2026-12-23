@@ -60,8 +60,14 @@ core::arch::global_asm!(
 // frame in CURRENT_FRAME (so an entry saves back into it), build an iretq frame from *frame, load
 // the whole register file, and iretq to ring 3. Starts a fresh task and resumes a yielded/preempted
 // one identically.
+.equ CR0_NO_FPU, (1 << 3) | (1 << 1)   // TS and MP
 .global resume_frame
 resume_frame:
+    // CR0.TS and MP: every x87, MMX, SSE or AVX instruction in ring 3 raises #NM (ADR-325). Only
+    // ring 0 can clear them, and the kernel is built without any such instruction.
+    mov     rax, cr0
+    or      rax, CR0_NO_FPU
+    mov     cr0, rax
     lea     rax, [rip + KERNEL_CTX]
     mov     [rax + 0], rbx
     mov     [rax + 8], rbp
@@ -3354,6 +3360,16 @@ fn run_shared_memory() -> (bool, bool, bool) {
     (cap_gated, shared_across_spaces, revoke_unmaps)
 }
 
+/// Leave the canary in `xmm0` and `mm0` with the unit open: what a program must not see
+/// (ADR-325). `resume_frame` has to close it again.
+fn plant_fp_canary() {
+    // SAFETY: the kernel is built without SSE or MMX code, so none of these registers is live.
+    unsafe {
+        core::arch::asm!("clts", "movq xmm0, {v}", "movq mm0, {v}",
+            v = in(reg) kernel_core::elf::FP_KERNEL_CANARY, options(nomem, nostack))
+    };
+}
+
 /// Prove the ring-3 boundary + multitasking invariants live. `Ok(n)` all passed; `Err((idx,name))`.
 pub fn selftest() -> Result<u32, (u32, &'static str)> {
     // Mask interrupts for the whole suite, THEN repoint the vectors (advisor: a tick landing
@@ -4353,6 +4369,28 @@ pub fn selftest() -> Result<u32, (u32, &'static str)> {
                 && frames::free_count() == frames0
                 && crate::heap::live_bytes() == heap0,
             "sleep: a background sleeper wakes and ends, one asleep for an hour gets no turn, is killed, and everything is given back"
+        );
+        // No program reaches a floating-point or vector register (ADR-325). The kernel leaves a
+        // canary with the unit on; a probe that exits has read or written what it must not.
+        plant_fp_canary();
+        let mut denied = true;
+        for (i, code) in kernel_core::elf::fp_probes(t.machine).iter().enumerate() {
+            let ran = judge(&build(t, code), t).ok().and_then(|p| {
+                run_program_contained(
+                    &p,
+                    b"",
+                    &mut kernel_core::progout::NoServices,
+                    PROGRAM_SLICES,
+                )
+            });
+            if let Some(r) = ran.as_ref().filter(|r| r.exited) {
+                kprintln!("  [fp] probe {} read {:#x}", i, r.status);
+            }
+            denied &= ran.is_some_and(|r| !r.exited && r.terminated.is_some());
+        }
+        check!(
+            denied,
+            "fp: every floating-point or vector instruction costs only that program, which reads nothing the kernel or another left"
         );
         if STORMS {
             let (held, frames0, heap0) = (

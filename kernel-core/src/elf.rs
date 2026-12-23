@@ -292,6 +292,71 @@ pub fn build(target: Target, code: &[u8]) -> Vec<u8> {
 /// Is `machine`'s hand-assembled code, as `build` lays it out, entered at this offset?
 pub const BUILD_ENTRY_OFFSET: u64 = (EHDR + PHDR) as u64;
 
+/// Hostile programs for REQ-SEC-006 (ADR-325). Each uses the floating-point or vector unit once
+/// and then exits with what it got, so one that exits at all has reached registers it must not.
+/// The order matters to the reader: the second writes [`FP_PROGRAM_MARK`], the third reads after it.
+pub fn fp_probes(machine: Machine) -> &'static [&'static [u8]] {
+    match machine {
+        // <probe>; mov x8, #3; svc #0; b .
+        Machine::Aarch64 => {
+            macro_rules! probe {
+                ($($b:expr),+) => {
+                    &[$($b),+, 0x68, 0x00, 0x80, 0xd2, 0x01, 0x00, 0x00, 0xd4, 0x00, 0x00, 0x00, 0x14]
+                };
+            }
+            &[
+                probe!(0x00, 0x00, 0x66, 0x9e),                         // fmov x0, d0
+                probe!(0xa0, 0x0a, 0x80, 0xd2, 0x00, 0x00, 0x67, 0x9e), // mov x0, #0x55; fmov d0, x0
+                probe!(0x00, 0x00, 0x66, 0x9e),                         // fmov x0, d0
+                probe!(0x00, 0x3c, 0x18, 0x4e),                         // umov x0, v0.d[1]
+                probe!(0x00, 0x44, 0x3b, 0xd5),                         // mrs x0, fpcr
+                probe!(0x20, 0x44, 0x3b, 0xd5),                         // mrs x0, fpsr
+            ]
+        }
+        // <probe>; li a7, 3; ecall; j .
+        Machine::Riscv64 => {
+            macro_rules! probe {
+                ($($b:expr),+) => {
+                    &[$($b),+, 0x93, 0x08, 0x30, 0x00, 0x73, 0x00, 0x00, 0x00, 0x6f, 0x00, 0x00, 0x00]
+                };
+            }
+            &[
+                probe!(0x53, 0x05, 0x00, 0xe2), // fmv.x.d a0, f0
+                probe!(0x13, 0x05, 0x50, 0x05, 0x53, 0x00, 0x05, 0xf2), // li a0, 0x55; fmv.d.x f0, a0
+                probe!(0x53, 0x05, 0x00, 0xe2),                         // fmv.x.d a0, f0
+                probe!(0x73, 0x25, 0x30, 0x00),                         // frcsr a0
+            ]
+        }
+        // <probe>; mov eax, 3; int 0x80; jmp .
+        Machine::X86_64 => {
+            macro_rules! probe {
+                ($($b:expr),+) => {
+                    &[$($b),+, 0xb8, 0x03, 0x00, 0x00, 0x00, 0xcd, 0x80, 0xeb, 0xfe]
+                };
+            }
+            &[
+                probe!(0x66, 0x48, 0x0f, 0x7e, 0xc7), // movq rdi, xmm0
+                // mov edi, 0x55; movq xmm0, rdi
+                probe!(0xbf, 0x55, 0x00, 0x00, 0x00, 0x66, 0x48, 0x0f, 0x6e, 0xc7),
+                probe!(0x66, 0x48, 0x0f, 0x7e, 0xc7), // movq rdi, xmm0
+                probe!(0x48, 0x0f, 0x7e, 0xc7),       // movq rdi, mm0
+                // fstp qword [rsp-8]; mov rdi, [rsp-8]
+                probe!(0xdd, 0x5c, 0x24, 0xf8, 0x48, 0x8b, 0x7c, 0x24, 0xf8),
+                // stmxcsr [rsp-8]; mov edi, [rsp-8]
+                probe!(0x0f, 0xae, 0x5c, 0x24, 0xf8, 0x8b, 0x7c, 0x24, 0xf8),
+                // vextractf128 xmm0, ymm0, 1; movq rdi, xmm0 -- the AVX upper half
+                probe!(0xc4, 0xe3, 0x7d, 0x19, 0xc0, 0x01, 0x66, 0x48, 0x0f, 0x7e, 0xc7),
+            ]
+        }
+    }
+}
+
+/// What the second of [`fp_probes`] writes into the first vector register.
+pub const FP_PROGRAM_MARK: u64 = 0x55;
+/// What the kernel plants in the registers before the probes run: an ordinary `f64` bit pattern,
+/// so the x87 stack holds it unchanged.
+pub const FP_KERNEL_CANARY: u64 = 0x4a1e_7e1a_5ec2_e701;
+
 /// The program every machine seeds as `hello` (ADR-201, ADR-204): write [`HELLO_LINE`] to the
 /// console with `SYS_WRITE_CONSOLE`, sum 1..=10 in user mode, then exit with the sum, so the exit
 /// status (55) is proof the code ran rather than merely loaded. The line sits right after the code

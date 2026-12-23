@@ -69,6 +69,10 @@ const VA_P: usize = 0x5000_3000; // per-process private data page (cross-process
 // --- sstatus / sie bit fields ---------------------------------------------------------------
 const SSTATUS_SPP: u64 = 1 << 8; // Previous privilege (1=S, 0=U) — cleared to return to U-mode
 const SSTATUS_SPIE: u64 = 1 << 5; // Previous interrupt-enable, restored into SIE on `sret`
+/// `sstatus.FS` and `sstatus.VS`. Both `Off` in user mode: every floating-point or vector
+/// instruction, and every read of `fcsr`, is then an illegal instruction (ADR-325). The kernel
+/// image has none of its own, so it never turns them back on.
+const SSTATUS_FS_VS: u64 = (3 << 13) | (3 << 9);
 const SIE_STIE: u64 = 1 << 5; // Supervisor Timer Interrupt Enable
 const SIE_SSIE: usize = 1 << 1; // Supervisor Software (IPI) Interrupt Enable
 const CAUSE_U_ECALL: u64 = 8; // `scause` of an `ecall` from U-mode
@@ -139,7 +143,7 @@ fn make_frame(entry: usize, sp: usize, a0: u64, s2: u64, s3: u64) -> TrapFrame {
     let cur: u64;
     // SAFETY: reading sstatus is always sound at S-mode.
     unsafe { asm!("csrr {}, sstatus", out(reg) cur, options(nomem, nostack)) };
-    f.sstatus = (cur & !SSTATUS_SPP) | SSTATUS_SPIE;
+    f.sstatus = (cur & !(SSTATUS_SPP | SSTATUS_FS_VS)) | SSTATUS_SPIE;
     f
 }
 
@@ -1853,6 +1857,16 @@ fn idle_states() -> Option<[IdleState; crate::smp::MAX_CPUS]> {
     None
 }
 
+/// Leave the canary in this hart's `f0` and its floating-point unit on: what a program must not
+/// see (ADR-325).
+fn plant_fp_canary() {
+    // SAFETY: the kernel image uses no floating-point register, so none is live here.
+    unsafe {
+        asm!("csrs sstatus, {on}", "fmv.d.x f0, {v}", on = in(reg) SSTATUS_FS_VS,
+             v = in(reg) kernel_core::elf::FP_KERNEL_CANARY, options(nomem, nostack))
+    };
+}
+
 /// The multi-hart invariants (ADR-315), run once the SMP suite has put the other harts in the crew.
 pub fn cores_selftest() -> Result<u32, (u32, &'static str)> {
     let mut n = 0u32;
@@ -1889,11 +1903,13 @@ pub fn cores_selftest() -> Result<u32, (u32, &'static str)> {
     let mut yields = alloc::vec![0x93, 8, 0x20, 0, 0x73, 0, 0, 0];
     yields.extend_from_slice(&COUNTDOWN);
     let yielder = build(t, &yields);
-    let (Ok(spin), Ok(patch), Ok(peek), Ok(yielder)) = (
+    let reader = build(t, kernel_core::elf::fp_probes(t.machine)[0]);
+    let (Ok(spin), Ok(patch), Ok(peek), Ok(yielder), Ok(reader)) = (
         judge(&spin, t),
         judge(&patch, t),
         judge(&peek, t),
         judge(&yielder, t),
+        judge(&reader, t),
     ) else {
         return Err((0, "cores: the suite's own programs were refused"));
     };
@@ -1946,6 +1962,23 @@ pub fn cores_selftest() -> Result<u32, (u32, &'static str)> {
     check!(
         contained_off_boot(&peek),
         "cores: a load from the kernel, faulting off the boot hart, costs only that program"
+    );
+    // Every hart leaves the canary in its own registers, then the reader runs in rounds.
+    let mut planted = true;
+    let harts = crate::smp::CREW.processors().min(MAX_PARTS);
+    let parts: [Option<SpinLock<()>>; MAX_PARTS] =
+        core::array::from_fn(|i| (i < harts).then(|| SpinLock::new(())));
+    for _ in 0..FAULT_TRIES {
+        planted = gang::run(&crate::smp::CREW, now_ns, &parts[..harts], &|_| {
+            plant_fp_canary()
+        });
+        if planted {
+            break;
+        }
+    }
+    check!(
+        planted && contained_off_boot(&reader),
+        "cores: a program off the boot hart reads none of the floating-point registers that hart holds"
     );
     // The boot hart takes a part of the first round; the survivor then runs on it alone.
     let lone = run(&[(&yielder, b""), (&patch, b"")], BOOT_SPIN_SLICES);
@@ -3941,6 +3974,29 @@ pub fn selftest() -> Result<u32, (u32, &'static str)> {
                 && frames::free_count() == frames0
                 && crate::heap::live_bytes() == heap0,
             "sleep: a background sleeper wakes and ends, one asleep for an hour gets no turn, is killed, and everything is given back"
+        );
+        // No program reaches a floating-point or vector register (ADR-325). The kernel leaves a
+        // canary with the unit on; a probe that exits has read or written what it must not.
+        plant_fp_canary();
+        let mut denied = true;
+        for (i, code) in kernel_core::elf::fp_probes(t.machine).iter().enumerate() {
+            let ran = judge(&build(t, code), t).ok().and_then(|p| {
+                run_program(
+                    &p,
+                    b"",
+                    &mut kernel_core::progout::NoServices,
+                    false,
+                    PROGRAM_SLICES,
+                )
+            });
+            if let Some(r) = ran.as_ref().filter(|r| r.exited) {
+                kprintln!("  [fp] probe {} read {:#x}", i, r.status);
+            }
+            denied &= ran.is_some_and(|r| !r.exited && r.terminated.is_some());
+        }
+        check!(
+            denied,
+            "fp: every floating-point or vector instruction costs only that program, which reads nothing the kernel or another left"
         );
         if STORMS {
             let (held, frames0, heap0) = (

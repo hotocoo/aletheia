@@ -41,7 +41,7 @@ data structures, drivers' logic and all protocol code are plain safe-or-reviewed
 | `kernel/src/semihosting.rs` | 2 | ARM semihosting call sequence (HLT instruction) |
 | `kernel/src/shellio.rs` | 1 | the PSCI `SYSTEM_RESET` call behind `reboot` (the idle's `wfi` moved to `conirq.rs`, ADR-180) |
 | `kernel/src/smp.rs` | 8 | secondary-CPU startup trampoline, PSCI CPU_ON conduit, IPI dispatch, the crew's barrier and WFI (ADR-283, ADR-285) |
-| `kernel/src/usermode.rs` | 10 | EL0 transition eret frames, syscall entry/return, context switch; the `wfi` a blocking run waits for a sleeping program with (ADR-287) |
+| `kernel/src/usermode.rs` | 11 | EL0 transition eret frames, syscall entry/return, context switch; the `wfi` a blocking run waits for a sleeping program with (ADR-287); `msr cpacr_el1` and `fmov d0` of the ADR-325 canary |
 | `kernel/src/virtio.rs` | 1 | MMIO notify write with device-memory fence |
 | `kernel/src/vm.rs` | 13 | TTBR0 load, TLBI shootdown variants, DSB/ISB barriers, descriptor walks |
 | `kernel/src/heap.rs` | 4 | the `heaptrace` diagnostic feature (ADR-182): one read of x29 to start the frame-record walk, compiled out of gate builds; the freeing heap's interrupt mask (ADR-198): `mrs daif` + `msr daifset, #2` to save-and-mask, `msr daifclr, #2` to restore, so the timer interrupt never spins on a lock its own CPU holds |
@@ -53,7 +53,7 @@ data structures, drivers' logic and all protocol code are plain safe-or-reviewed
 | `kernel-riscv64/src/sbi.rs` | 2 | SBI ecall wrappers (console putchar, system reset) |
 | `kernel-riscv64/src/smp.rs` | 8 | secondary hart start via SBI HSM, IPI via CLINT/SSIP, the crew's WFI and its `sie.SSIE` (ADR-283) |
 | `kernel-riscv64/src/trap.rs` | 5 | stvec vector stubs, scause/seepage-free save/restore frames |
-| `kernel-riscv64/src/usermode.rs` | 22 | U-mode transition sret frames, syscall trampolines; the console's `tasks` run (ADR-199): `csrrw sie, zero` to mask every interrupt source for the run, `csrw sie` to restore it; `SYS_WRITE_CONSOLE` (ADR-204): `csrs sstatus, SUM` so S-mode may read the program's page for exactly the copy, `csrc sstatus, SUM` after; the `wfi` a blocking run waits for a sleeping program with (ADR-287); a slice on any hart in a round (ADR-315): `csrr` of `stvec`/`sie`, `csrw sie` to leave only the slice timer and later both restored, `fence.i` before running code the boot hart wrote; the boot suite reads each hart's `sie`, `stvec` and `sip` |
+| `kernel-riscv64/src/usermode.rs` | 23 | U-mode transition sret frames, syscall trampolines; the console's `tasks` run (ADR-199): `csrrw sie, zero` to mask every interrupt source for the run, `csrw sie` to restore it; `SYS_WRITE_CONSOLE` (ADR-204): `csrs sstatus, SUM` so S-mode may read the program's page for exactly the copy, `csrc sstatus, SUM` after; the `wfi` a blocking run waits for a sleeping program with (ADR-287); a slice on any hart in a round (ADR-315): `csrr` of `stvec`/`sie`, `csrw sie` to leave only the slice timer and later both restored, `fence.i` before running code the boot hart wrote; the boot suite reads each hart's `sie`, `stvec` and `sip`; the ADR-325 canary: `csrs sstatus, FS` and `fmv.d.x` |
 | `userland/src/sys.rs` | 6 | the program side of the syscall ABI (ADR-205): one trap instruction per CPU (`svc #0`, `ecall`, `int 0x80`) with the number and two arguments in the registers the kernel reads, and the four-argument form for `SYS_FS_READ` and `SYS_FS_WRITE` (ADR-207, ADR-286: x0..x3, a0..a3, rdi/rsi/rdx/r10) |
 | `kernel-riscv64/src/virtio.rs` | 1 | MMIO notify write with fence |
 | `kernel-riscv64/src/vm.rs` | 6 | satp load, sfence.vma shootdowns, fence.i |
@@ -62,7 +62,7 @@ data structures, drivers' logic and all protocol code are plain safe-or-reviewed
 | `kernel-x86_64/src/rdrand.rs` | 1 | `rdrand` + `setc`: the CPU generator as the TLS entropy source when no virtio-rng exists (ADR-236) |
 | `kernel-x86_64/src/hwpm.rs` | 2 | `rdmsr`/`wrmsr` for the architectural HWP performance registers |
 | `kernel-x86_64/src/smp.rs` | 3 | INIT-SIPI startup sequence, LAPIC EOI, pause |
-| `kernel-x86_64/src/usermode.rs` | 2 | syscall/sysret fast-path and iretq ring-3 frames |
+| `kernel-x86_64/src/usermode.rs` | 3 | syscall/sysret fast-path and iretq ring-3 frames; the ADR-325 canary: `clts` and `movq` into `xmm0` and `mm0` |
 | `kernel-x86_64/src/virtio.rs` | 1 | MMIO notify write |
 | `kernel-x86_64/src/shellio.rs` | 1 | the block completion wait's `sti; hlt` (ADR-260), issued after IF was cleared and the used ring checked, with a LAPIC one-shot armed so a dead device still wakes the CPU |
 | `kernel-x86_64/src/conirq.rs` | 1 | the console idle's `sti; hlt`, issued after IF was cleared and the ring checked empty, so `sti`'s shadow cannot lose the wake-up (ADR-180) |

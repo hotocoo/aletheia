@@ -91,6 +91,9 @@ resume_frame:
     ldp     x25, x26, [x0, #200]
     ldp     x27, x28, [x0, #216]
     ldp     x29, x30, [x0, #232]
+    // CPACR_EL1 = 0: every FP, SIMD, FPCR or FPSR use at EL0 traps (ADR-325). The softfloat
+    // kernel has none of its own.
+    msr     cpacr_el1, xzr
     ldr     x0, [x0, #0]            // x0 last (was the frame base)
     isb
     eret
@@ -3068,6 +3071,20 @@ fn run_shared_memory() -> (bool, bool, bool) {
     (cap_gated, shared_across_spaces, revoke_unmaps)
 }
 
+/// `CPACR_EL1.FPEN` = 0b11: floating point and SIMD trap at neither level.
+const CPACR_FPEN_OPEN: u64 = 3 << 20;
+
+/// Leave the canary in `d0` and EL0/EL1 floating point enabled: what a program must not see
+/// (ADR-325). `resume_frame` has to close it again.
+fn plant_fp_canary() {
+    // SAFETY: a softfloat kernel keeps nothing in these registers. `.inst` is `fmov d0, x9`.
+    unsafe {
+        core::arch::asm!("msr cpacr_el1, {on}", "isb", ".inst 0x9e670120",
+            on = in(reg) CPACR_FPEN_OPEN, in("x9") kernel_core::elf::FP_KERNEL_CANARY,
+            options(nomem, nostack))
+    };
+}
+
 /// Prove the EL0 boundary + multitasking + process-info invariants live. `Ok(n)` all passed;
 /// `Err((idx,name))` identifies first failure.
 pub fn selftest() -> Result<u32, (u32, &'static str)> {
@@ -3976,6 +3993,28 @@ pub fn selftest() -> Result<u32, (u32, &'static str)> {
                 && frames::free_count() == frames0
                 && crate::heap::live_bytes() == heap0,
             "sleep: a background sleeper wakes and ends, one asleep for an hour gets no turn, is killed, and everything is given back"
+        );
+        // No program reaches a floating-point or vector register (ADR-325). The kernel leaves a
+        // canary with the unit on; a probe that exits has read or written what it must not.
+        plant_fp_canary();
+        let mut denied = true;
+        for (i, code) in kernel_core::elf::fp_probes(t.machine).iter().enumerate() {
+            let ran = judge(&build(t, code), t).ok().and_then(|p| {
+                run_program(
+                    &p,
+                    b"",
+                    &mut kernel_core::progout::NoServices,
+                    PROGRAM_SLICES,
+                )
+            });
+            if let Some(r) = ran.as_ref().filter(|r| r.exited) {
+                kprintln!("  [fp] probe {} read {:#x}", i, r.status);
+            }
+            denied &= ran.is_some_and(|r| !r.exited && r.terminated.is_some());
+        }
+        check!(
+            denied,
+            "fp: every floating-point or vector instruction costs only that program, which reads nothing the kernel or another left"
         );
         if STORMS {
             let (held, frames0, heap0) = (
