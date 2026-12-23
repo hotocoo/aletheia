@@ -1940,6 +1940,8 @@ fn operators_own_what_they_create() {
 struct FailingReads {
     inner: MemBlockDevice,
     failing: std::cell::Cell<bool>,
+    /// The next read alone fails.
+    glitch: std::rc::Rc<std::cell::Cell<bool>>,
 }
 
 impl kernel_core::storage::BlockDevice for FailingReads {
@@ -1951,7 +1953,7 @@ impl kernel_core::storage::BlockDevice for FailingReads {
         idx: usize,
         buf: &mut [u8],
     ) -> Result<(), kernel_core::storage::StorageError> {
-        if self.failing.get() {
+        if self.failing.get() || self.glitch.replace(false) {
             return Err(kernel_core::storage::StorageError::OutOfRange);
         }
         self.inner.read_block(idx, buf)
@@ -1978,6 +1980,7 @@ fn an_unreadable_account_record_keeps_the_console_locked() {
     let mut dev = FailingReads {
         inner: device(),
         failing: std::cell::Cell::new(false),
+        glitch: Default::default(),
     };
     Filesystem::format(&mut dev).unwrap();
     let mut fs = Filesystem::mount(&mut dev).unwrap();
@@ -2649,6 +2652,9 @@ struct RedirectHost {
     end: std::cell::RefCell<kernel_core::shell::ProgramRun>,
     handed: std::cell::RefCell<Vec<String>>,
     took: std::cell::Cell<bool>,
+    /// Set while a program runs: the console's next device read fails.
+    glitch: std::rc::Rc<std::cell::Cell<bool>>,
+    glitch_after_run: std::cell::Cell<bool>,
 }
 
 impl ShellHost for RedirectHost {
@@ -2685,6 +2691,7 @@ impl ShellHost for RedirectHost {
         }
         self.took
             .set(self.took.get() | services.write_object("out", b"program"));
+        self.glitch.set(self.glitch_after_run.get());
         Some(vec![self.end.borrow().clone()])
     }
 }
@@ -2916,4 +2923,50 @@ fn a_pipe_hands_the_first_programs_output_to_the_second() {
     );
     assert_eq!(host.runs.borrow().len(), ran + 1);
     assert_eq!(fs.read(&dev, "out").unwrap(), b"PEAR\nAPPLE\n");
+}
+
+/// ADR-310: only a missing object is a new one. A read error leaves the object and its owner.
+#[test]
+fn a_redirection_that_cannot_read_its_target_leaves_it_alone() {
+    use kernel_core::elf::{build, hello_code, Machine};
+    let hello = build(PROGRAM_TARGET, hello_code(Machine::Aarch64));
+    let host = RedirectHost::default();
+    let mut dev = FailingReads {
+        inner: device(),
+        failing: Default::default(),
+        glitch: host.glitch.clone(),
+    };
+    Filesystem::format(&mut dev).unwrap();
+    let mut fs = Filesystem::mount(&mut dev).unwrap();
+    fs.create(&mut dev, "hello", &hello).unwrap();
+    fs.create(&mut dev, "log", b"kept\n").unwrap();
+    *host.end.borrow_mut() = said(b"more\n");
+    let mut nav = kernel_core::browser::Navigator::new();
+    let mut run = |fs: &mut Filesystem, dev: &mut FailingReads| {
+        let mut log = String::new();
+        kernel_core::shell::execute(
+            "run hello >> log",
+            &host,
+            fs,
+            dev,
+            &[],
+            &mut nav,
+            &mut |s| log.push_str(s),
+        );
+        log
+    };
+
+    // The read that looks the target up fails after the program has run.
+    host.glitch_after_run.set(true);
+    let log = run(&mut fs, &mut dev);
+    assert!(log.contains("storage:"), "{log}");
+    assert_eq!(fs.read(&dev, "log").unwrap(), b"kept\n");
+
+    // And before it: nothing runs.
+    host.glitch_after_run.set(false);
+    let ran = host.handed.borrow().len();
+    dev.glitch.set(true);
+    let log = run(&mut fs, &mut dev);
+    assert!(log.contains("storage:"), "{log}");
+    assert_eq!(host.handed.borrow().len(), ran);
 }

@@ -1946,9 +1946,12 @@ fn may_redirect<H: ShellHost, D: BlockDevice>(
         );
         return false;
     }
-    if let Err(e @ FsError::BadName) = fs.stat(dev, object) {
-        out(&fs_error(e));
-        return false;
+    match fs.stat(dev, object) {
+        Ok(_) | Err(FsError::NotFound) => {}
+        Err(e) => {
+            out(&fs_error(e));
+            return false;
+        }
     }
     owners.may_change(fs, dev, object, out)
 }
@@ -1971,7 +1974,12 @@ fn redirect_output<D: BlockDevice>(
         );
         return;
     }
-    let new = fs.stat(dev, to.object).is_err();
+    // Only absence is a new object: any other error must not replace what is there.
+    let new = match fs.stat(dev, to.object) {
+        Ok(_) => false,
+        Err(FsError::NotFound) => true,
+        Err(e) => return out(&fs_error(e)),
+    };
     let mut bytes = Vec::new();
     if to.append && !new {
         bytes = match fs.read(dev, to.object) {
