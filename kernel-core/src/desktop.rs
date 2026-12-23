@@ -2807,6 +2807,14 @@ impl<H: VirtioHal + Hal, T: Transport + ConfigWrite> Desktop<H, T> {
             // Alt+Tab is a desktop-level focus gesture; never leak the Tab byte into
             // the focused application's input queue.
             let _ = self.kb_dec.feed(ev);
+        } else if let Some(byte) = crate::appwin::window_key(ev.code, ev.value, ctrl, alt)
+            .filter(|_| ev.ty == vinput::EV_KEY && self.comp.focus() == Some(APP_ID))
+        {
+            // Keys only a program's window understands (ADR-320), queued in order with its text.
+            if self.comp.post_key(self.sess, byte).is_ok() {
+                self.posted += 1;
+            }
+            let _ = self.kb_dec.feed(ev);
         } else if let Ok(nb) = vinput::route_key(&mut self.kb_dec, &mut self.comp, self.sess, ev) {
             self.posted += nb as u64;
         }

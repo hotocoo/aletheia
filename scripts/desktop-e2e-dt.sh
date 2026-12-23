@@ -231,6 +231,35 @@ time.sleep(.2)  # the rest of the number
 m=re.search(r'snake exited with status (\d+)',txt()[n0:])
 assert m and 2000<=int(m.group(1))<2100, 'snake did not report a score: '+txt()[n0:][-300:]
 print(f'snake ended with status {m.group(1)}')
+# The editor (ADR-320): `edit` is typed into through the virtio keyboard and clicked, saves, asks
+# once before dropping an unsaved `k`, and the object the console prints is exactly what was meant.
+def press(*ks):
+    chord(True,list(ks)); chord(False,list(reversed(ks)))
+def typed(text):
+    for c in text: press('ret' if c=='\n' else c)
+# `start`, not `run`: a blocking run's slice budget would end an editor in seconds.
+n0=len(txt()); serial('start edit memo','running in the background')
+time.sleep(3)
+typed('helo'); press('left'); typed('l'); press('end'); typed('\nwrld'); press('home'); press('right'); typed('o')
+press('pgup'); press('end'); typed('s'); press('pgdn'); typed('sz'); press('left'); press('delete')
+typed('q'); press('backspace')
+time.sleep(1)
+# The window opens at (160, 40); text starts below its 10-pixel title band. Row 0, column 1.
+send([{'type':'abs','data':{'axis':'x','value':(172*32768)//640+1}},{'type':'abs','data':{'axis':'y','value':(54*32768)//240+1}}])
+time.sleep(.5)
+send([{'type':'btn','data':{'button':'left','down':True}}]); send([{'type':'btn','data':{'button':'left','down':False}}])
+time.sleep(1)
+typed('y'); press('ctrl','s')
+assert wait_from(n0,'a background program wrote memo',30), 'the save did not reach the console: '+txt()[n0:][-300:]
+typed('k'); press('ctrl','q'); time.sleep(1)
+assert 'edit exited' not in txt()[n0:], 'one Ctrl+Q dropped unsaved text: '+txt()[n0:][-300:]
+press('ctrl','q')
+assert wait_from(n0,'edit exited with status 15',30), 'the editor did not quit with 15 bytes: '+txt()[n0:][-300:]
+n0=len(txt()); s.sendall(b'cat memo\r')
+assert wait_from(n0,'aletheia>',30)
+got=txt()[n0:].replace('\r','')
+print(f'cat memo: {got!r}')
+assert '\nhyellos\nworlds\n' in got, 'the saved object is not what was typed'
 print('DESKTOP LIVE E2E: PASS')
 PY
   kill -9 "$pid" 2>/dev/null || true; trap - RETURN; rm -f "$qmp" "$ser"

@@ -329,6 +329,7 @@ fn mount_or_format<D: BlockDevice>(dev: &mut D) -> Option<Filesystem> {
                 ("hello", crate::usermode::USERLAND_HELLO),
                 ("show", crate::usermode::USERLAND_SHOW),
                 ("sort", crate::usermode::USERLAND_SORT),
+                ("edit", crate::usermode::USERLAND_EDIT),
                 ("tally", crate::usermode::USERLAND_TALLY),
                 ("dial", crate::usermode::USERLAND_DIAL),
                 ("counter", crate::usermode::USERLAND_COUNTER),
@@ -337,7 +338,7 @@ fn mount_or_format<D: BlockDevice>(dev: &mut D) -> Option<Filesystem> {
             ],
         ) {
             Ok(()) => {
-                kprintln!("[console] new namespace: seeded the programs `hello`, `show`, `sort`, `tally`, `dial`, `counter`, `draw`, `snake`, `trap` and `spin`")
+                kprintln!("[console] new namespace: seeded the programs `hello`, `show`, `sort`, `tally`, `dial`, `counter`, `draw`, `snake`, `edit`, `trap` and `spin`")
             }
             Err(e) => kprintln!("[console] could not seed the namespace's programs: {:?}", e),
         }

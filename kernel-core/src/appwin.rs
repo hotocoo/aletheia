@@ -63,6 +63,33 @@ pub const KEY: u64 = 0x100;
 /// The window lost the keyboard to another.
 pub const FOCUS_LOST: u64 = 0x200;
 
+/// Keys only a program's window is sent (ADR-320): bytes the keyboard decoder never emits, so they
+/// cannot be mistaken for typing.
+pub const APP_SAVE: u8 = 0x80;
+pub const APP_QUIT: u8 = 0x81;
+pub const APP_PAGE_UP: u8 = 0x82;
+pub const APP_PAGE_DOWN: u8 = 0x83;
+
+/// The window-only key a press of `code` means, if any: Ctrl+S, Ctrl+Q, Page Up, Page Down.
+pub fn window_key(code: u16, value: u32, ctrl: bool, alt: bool) -> Option<u8> {
+    // Linux input codes, as the virtio and USB keyboards report them.
+    const KEY_Q: u16 = 16;
+    const KEY_S: u16 = 31;
+    const KEY_PAGEUP: u16 = 104;
+    const KEY_PAGEDOWN: u16 = 109;
+    // Press or auto-repeat.
+    if !matches!(value, 1 | 2) || alt {
+        return None;
+    }
+    match code {
+        KEY_S if ctrl => Some(APP_SAVE),
+        KEY_Q if ctrl => Some(APP_QUIT),
+        KEY_PAGEUP if !ctrl => Some(APP_PAGE_UP),
+        KEY_PAGEDOWN if !ctrl => Some(APP_PAGE_DOWN),
+        _ => None,
+    }
+}
+
 /// An input event as `SYS_POLL_INPUT` returns it (ADR-216). Never `u64::MAX`, which is a refusal.
 pub fn encode(e: Option<crate::compositor::Event>) -> u64 {
     match e.map(|e| e.kind) {
@@ -489,6 +516,18 @@ mod tests {
             ),
             Ok(())
         );
+    }
+
+    #[test]
+    fn window_only_keys_are_chords_and_page_keys() {
+        assert_eq!(window_key(31, 1, true, false), Some(APP_SAVE));
+        assert_eq!(window_key(16, 1, true, false), Some(APP_QUIT));
+        assert_eq!(window_key(104, 2, false, false), Some(APP_PAGE_UP));
+        assert_eq!(window_key(109, 1, false, false), Some(APP_PAGE_DOWN));
+        // A plain letter, a release and an Alt chord are not window keys.
+        assert_eq!(window_key(31, 1, false, false), None);
+        assert_eq!(window_key(31, 0, true, false), None);
+        assert_eq!(window_key(16, 1, true, true), None);
     }
 
     #[test]

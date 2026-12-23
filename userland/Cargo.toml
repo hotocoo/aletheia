@@ -70,6 +70,12 @@ path = "src/dial.rs"
 test = false
 bench = false
 
+[[bin]]
+name = "edit"
+path = "src/edit.rs"
+test = false
+bench = false
+
 [profile.release]
 opt-level = "s"
 panic = "abort"

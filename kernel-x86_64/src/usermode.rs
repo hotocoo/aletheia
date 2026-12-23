@@ -2002,6 +2002,8 @@ pub const USERLAND_HELLO: &[u8] = include_bytes!("../../userland/bin/x86_64/hell
 pub const USERLAND_SHOW: &[u8] = include_bytes!("../../userland/bin/x86_64/show.elf");
 /// `sort`, from `userland/` (ADR-286): rewrites the object its operator names.
 pub const USERLAND_SORT: &[u8] = include_bytes!("../../userland/bin/x86_64/sort.elf");
+/// `edit`, from `userland/` (ADR-320): a text editor in its own window.
+pub const USERLAND_EDIT: &[u8] = include_bytes!("../../userland/bin/x86_64/edit.elf");
 /// `dial` (ADR-301): one TCP conversation with the address its operator typed.
 #[cfg_attr(not(feature = "interactive"), allow(dead_code))]
 pub const USERLAND_DIAL: &[u8] = include_bytes!("../../userland/bin/x86_64/dial.elf");
