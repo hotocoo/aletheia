@@ -903,6 +903,14 @@ pub extern "C" fn kmain() -> ! {
                 "[boot] smp suite: {} ms",
                 kernel_core::boottime::lap::<ActiveHal>("smp")
             );
+            // ADR-315: user programs on those harts, now that they are in the crew.
+            match usermode::cores_selftest() {
+                Ok(n) => kprintln!("[usersmp] ALL {} MULTI-HART PROGRAM INVARIANTS HOLD", n),
+                Err((idx, name)) => {
+                    kprintln!("[usersmp] FAILED at invariant {}: {}", idx, name);
+                    ActiveHal::exit(170 + idx as i32);
+                }
+            }
         }
         Err((idx, name)) => {
             kprintln!("[smp] FAILED at SMP invariant {}: {}", idx, name);

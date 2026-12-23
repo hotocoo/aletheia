@@ -45,7 +45,7 @@ extern "C" {
 }
 
 /// Max harts this suite drives (the gate boots 4).
-const MAX_CPUS: usize = 8;
+pub const MAX_CPUS: usize = 8;
 const STACK_BYTES: usize = 16 * 1024;
 
 #[repr(C, align(16))]
@@ -234,6 +234,26 @@ fn crew_stuck() {
 }
 
 // --- Secondary-hart code path ------------------------------------------------------------------
+/// The hart the caller is running on, told by which stack it is on: `tp` is the program's to
+/// overwrite once a program has run on a hart (ADR-315).
+pub fn this_hart() -> usize {
+    let here = 0u8;
+    let sp = core::ptr::addr_of!(here) as usize;
+    (0..MAX_CPUS)
+        .find(|&h| {
+            // SAFETY: address-of a static array element; nothing is read or written.
+            let base = unsafe { core::ptr::addr_of!(SECONDARY_STACKS[h]) } as usize;
+            (base..base + STACK_BYTES).contains(&sp)
+        })
+        .unwrap_or_else(boot_hart)
+}
+
+/// The hart the machine booted on.
+pub fn boot_hart() -> usize {
+    // SAFETY: BOOT_HART is written once by boot.s before kmain; read-only here.
+    unsafe { core::ptr::read_volatile(core::ptr::addr_of!(BOOT_HART)) as usize }
+}
+
 /// Rust entry for a started hart (from `_secondary_start`: satp=0, SIE masked, SP = private
 /// stack, a0 = hartid). Never returns; joins [`CREW`] when the suite completes.
 #[no_mangle]
@@ -391,8 +411,7 @@ pub fn selftest() -> Result<u32, (u32, &'static str)> {
     }
 
     KERNEL_ROOT.store(vm::active_root(), Ordering::Release);
-    // SAFETY: BOOT_HART is written once by boot.s before kmain; read-only here.
-    let boot_hart = unsafe { core::ptr::read_volatile(core::ptr::addr_of!(BOOT_HART)) } as usize;
+    let boot_hart = boot_hart();
     let entry = _secondary_start as *const () as usize;
 
     // 1 — start every present hart via SBI HSM. Errors mark the end of the topology.

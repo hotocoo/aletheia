@@ -37,6 +37,10 @@ use crate::{arch, frames, sbi, vm};
 use alloc::vec::Vec;
 use core::arch::{asm, global_asm};
 use core::ptr::{addr_of, addr_of_mut};
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use kernel_core::crew::MAX_PARTS;
+use kernel_core::gang;
+use kernel_core::sync::SpinLock;
 // REQ-KERN-005: the RISC-V target DRIVES the shared arch-independent scheduling policy from
 // kernel-core rather than hand-rolling its own rotation — kernel-core decides which task runs next;
 // this module performs only the context-switch MECHANISM (run_one_shot + satp address-space switch).
@@ -66,6 +70,8 @@ const VA_P: usize = 0x5000_3000; // per-process private data page (cross-process
 const SSTATUS_SPP: u64 = 1 << 8; // Previous privilege (1=S, 0=U) — cleared to return to U-mode
 const SSTATUS_SPIE: u64 = 1 << 5; // Previous interrupt-enable, restored into SIE on `sret`
 const SIE_STIE: u64 = 1 << 5; // Supervisor Timer Interrupt Enable
+const SIE_SSIE: usize = 1 << 1; // Supervisor Software (IPI) Interrupt Enable
+const CAUSE_U_ECALL: u64 = 8; // `scause` of an `ecall` from U-mode
 
 // --- Timer preemption tuning (QEMU virt `time` CSR = 10 MHz) --------------------------------
 const SLICE_TICKS: u64 = 50_000; // ~5 ms slice: long enough to run, short enough to preempt fast
@@ -93,6 +99,16 @@ struct TrapFrame {
     regs: [u64; 32],
     sepc: u64,
     sstatus: u64,
+    /// Where the kernel that resumed this frame left off: `[ra, sp, s0..s11]` (RISC-V calling
+    /// convention). In the frame, not in a static, so that every hart has its own (ADR-315).
+    kernel: [u64; 14],
+    /// Non-zero while the frame runs as part of a round: the trap is only noted, in `cause` and
+    /// `value`, for the boot hart to serve.
+    away: u64,
+    cause: u64,
+    value: u64,
+    /// A noted trap waits to be served instead of a resume.
+    held: bool,
 }
 
 impl TrapFrame {
@@ -101,6 +117,11 @@ impl TrapFrame {
             regs: [0; 32],
             sepc: 0,
             sstatus: 0,
+            kernel: [0; 14],
+            away: 0,
+            cause: 0,
+            value: 0,
+            held: false,
         }
     }
 }
@@ -122,35 +143,29 @@ fn make_frame(entry: usize, sp: usize, a0: u64, s2: u64, s3: u64) -> TrapFrame {
     f
 }
 
-/// Kernel-side callee-saved stash for the `resume_frame`/`resume_return` coroutine handoff:
-/// `[ra, sp, s0..s11]` (RISC-V calling convention). One resume in flight at a time → one slot.
-#[no_mangle]
-static mut KERNEL_CTX: [u64; 14] = [0; 14];
-
 global_asm!(
     r#"
 .section .text
 .balign 4
 
-# resume_frame(frame: *mut TrapFrame) — save kernel callee-saved into KERNEL_CTX, load the user
+# resume_frame(frame: *mut TrapFrame) — save kernel callee-saved into the frame, load the user
 # frame, and `sret` to U-mode. It "returns" (via resume_return) only once the task traps back.
 .global resume_frame
 resume_frame:
-    la    t0, KERNEL_CTX
-    sd    ra,  0*8(t0)
-    sd    sp,  1*8(t0)
-    sd    s0,  2*8(t0)
-    sd    s1,  3*8(t0)
-    sd    s2,  4*8(t0)
-    sd    s3,  5*8(t0)
-    sd    s4,  6*8(t0)
-    sd    s5,  7*8(t0)
-    sd    s6,  8*8(t0)
-    sd    s7,  9*8(t0)
-    sd    s8, 10*8(t0)
-    sd    s9, 11*8(t0)
-    sd    s10,12*8(t0)
-    sd    s11,13*8(t0)
+    sd    ra, 272(a0)
+    sd    sp, 280(a0)
+    sd    s0, 288(a0)
+    sd    s1, 296(a0)
+    sd    s2, 304(a0)
+    sd    s3, 312(a0)
+    sd    s4, 320(a0)
+    sd    s5, 328(a0)
+    sd    s6, 336(a0)
+    sd    s7, 344(a0)
+    sd    s8, 352(a0)
+    sd    s9, 360(a0)
+    sd    s10, 368(a0)
+    sd    s11, 376(a0)
     csrw  sscratch, a0            # sscratch = current task frame ptr (recovered on next trap)
     ld    t0, 256(a0)
     csrw  sepc, t0
@@ -234,31 +249,30 @@ _user_trap_entry:
     csrr  t0, sstatus
     sd    t0, 264(sp)
     mv    a0, sp                  # a0 = frame ptr (arg to the Rust handler)
-    la    t0, KERNEL_CTX
-    ld    sp, 1*8(t0)             # run the handler on the scheduler's kernel stack
+    ld    sp, 280(a0)             # run the handler on the resumer's kernel stack
     call  _user_trap_rust
     j     resume_return
 
-# resume_return — restore kernel callee-saved from KERNEL_CTX and `ret`, so the Rust caller of
+# resume_return — restore kernel callee-saved from the frame and `ret`, so the Rust caller of
 # resume_frame resumes exactly where it left off (its resume_frame call "returns").
 .balign 4
 .global resume_return
 resume_return:
-    la    t0, KERNEL_CTX
-    ld    ra,  0*8(t0)
-    ld    sp,  1*8(t0)
-    ld    s0,  2*8(t0)
-    ld    s1,  3*8(t0)
-    ld    s2,  4*8(t0)
-    ld    s3,  5*8(t0)
-    ld    s4,  6*8(t0)
-    ld    s5,  7*8(t0)
-    ld    s6,  8*8(t0)
-    ld    s7,  9*8(t0)
-    ld    s8, 10*8(t0)
-    ld    s9, 11*8(t0)
-    ld    s10,12*8(t0)
-    ld    s11,13*8(t0)
+    csrr  t0, sscratch            # the frame just trapped from
+    ld    ra, 272(t0)
+    ld    sp, 280(t0)
+    ld    s0, 288(t0)
+    ld    s1, 296(t0)
+    ld    s2, 304(t0)
+    ld    s3, 312(t0)
+    ld    s4, 320(t0)
+    ld    s5, 328(t0)
+    ld    s6, 336(t0)
+    ld    s7, 344(t0)
+    ld    s8, 352(t0)
+    ld    s9, 360(t0)
+    ld    s10, 368(t0)
+    ld    s11, 376(t0)
     ret
 
 # User task stubs (position-independent: only relative branches, ecall, register ops). Copied byte-
@@ -451,13 +465,27 @@ static mut SCHED: SchedState = SchedState {
 extern "C" fn _user_trap_rust(frame: *mut TrapFrame) {
     let scause: u64;
     let stval: u64;
-    let sstatus: u64;
     // SAFETY: reading trap CSRs is always sound inside the handler.
     unsafe {
         asm!("csrr {}, scause", out(reg) scause, options(nomem, nostack));
         asm!("csrr {}, stval", out(reg) stval, options(nomem, nostack));
-        asm!("csrr {}, sstatus", out(reg) sstatus, options(nomem, nostack));
     }
+    // SAFETY: `frame` is the frame this hart resumed, and nobody else holds it until it returns.
+    // A frame in a round touches nothing else here: every static below is the boot hart's.
+    unsafe {
+        if (*frame).away != 0 {
+            (*frame).cause = scause;
+            (*frame).value = stval;
+            return;
+        }
+    }
+    user_trap(frame, scause, stval);
+}
+
+/// Serve one trap taken from `frame`: at once, or later for one noted in a round (ADR-315).
+fn user_trap(frame: *mut TrapFrame, scause: u64, stval: u64) {
+    // SAFETY: the saved register file of the current task, in kernel RAM.
+    let sstatus = unsafe { (*frame).sstatus };
 
     if scause >> 63 != 0 {
         // Interrupt. Supervisor timer = code 5.
@@ -954,13 +982,7 @@ fn run_unexpected_fault() -> u64 {
             fault_va: 0,
         });
     }
-    let mut frame = make_frame(
-        USER_CODE_VA,
-        USER_STACK_TOP,
-        addr_of!(KERNEL_CTX) as u64,
-        0,
-        0,
-    );
+    let mut frame = make_frame(USER_CODE_VA, USER_STACK_TOP, addr_of!(SCHED) as u64, 0, 0);
     unsafe {
         vm::switch_address_space(root);
         run_one_shot(&mut frame);
@@ -1089,8 +1111,8 @@ fn run_isolation() -> (bool, usize) {
             fault_va: 0,
         });
     }
-    // KERNEL_CTX lives in kernel RAM — identity-mapped WITHOUT the U bit, so a U-mode load faults.
-    let kaddr = addr_of!(KERNEL_CTX) as usize;
+    // SCHED lives in kernel RAM — identity-mapped WITHOUT the U bit, so a U-mode load faults.
+    let kaddr = addr_of!(SCHED) as usize;
     let mut f = make_frame(USER_CODE_VA, USER_STACK_TOP, kaddr as u64, 0, 0);
     // SAFETY: see run_syscall.
     unsafe {
@@ -1357,6 +1379,9 @@ const PROGRAM_DISPATCHES: u32 = 65_536;
 /// The boot suite's spinner budget: the same proof (preempted every slice, abandoned at the
 /// budget) without spending 64 real slices of every boot on it.
 const BOOT_SPIN_SLICES: u32 = 4;
+/// Runs the boot suite gives the harts to take a faulting program off the boot hart: which hart
+/// takes which program is not fixed.
+const FAULT_TRIES: u32 = 32;
 /// The longest the boot suite gives a background sleeper to wake and end (ADR-287).
 const BOOT_SLEEP_WAIT_NS: u64 = 30_000_000_000;
 
@@ -1591,7 +1616,13 @@ fn run_slice(
         slot.swap_onto_cpu();
         // The slot's root replicates the kernel identity map; switch for the slice.
         vm::switch_address_space(slot.root);
-        run_one_shot(&mut slot.frame);
+        if core::mem::take(&mut slot.frame.held) {
+            // Already run, in a round (ADR-315): serve its trap as if it had just been taken.
+            let (cause, value) = (slot.frame.cause, slot.frame.value);
+            user_trap(&mut slot.frame, cause, value);
+        } else {
+            run_one_shot(&mut slot.frame);
+        }
         vm::switch_address_space(root_main);
         slot.swap_onto_cpu();
         high
@@ -1690,6 +1721,173 @@ fn run_slice(
         slot.frame.regs[10] = grow_data(slot, pages);
     }
     None
+}
+
+// --- Programs on several harts at once (ADR-315) ------------------------------------------------
+// The boot hart owns every static above. A hart in a round reads and writes only its own `Lane` (the
+// frame, under the lane's lock) and these counters, which only the boot suite reads.
+
+/// User slices each hart has run in a round.
+static HART_SLICES: [AtomicU32; crate::smp::MAX_CPUS] =
+    [const { AtomicU32::new(0) }; crate::smp::MAX_CPUS];
+/// Rounds whose programs were all taken before any began, on more than one hart.
+static SHARED_ROUNDS: AtomicUsize = AtomicUsize::new(0);
+/// Faults a program raised on a hart other than the boot hart.
+static AWAY_FAULTS: AtomicUsize = AtomicUsize::new(0);
+
+/// What one hart is given of a program.
+struct Lane<'a> {
+    frame: &'a mut TrapFrame,
+    root: usize,
+}
+
+/// Run one slice of each of `ids` at once, one hart each, leaving every trap noted in its frame.
+/// Returns only when every hart is back out of the program's address space.
+fn run_round(slots: &mut [Slot], ids: &[TaskId]) {
+    let mut lanes: [Option<SpinLock<Lane>>; MAX_PARTS] = [const { None }; MAX_PARTS];
+    for (i, slot) in slots.iter_mut().enumerate() {
+        if let Some(k) = ids.iter().position(|id| id.0 == i as u64) {
+            lanes[k] = Some(SpinLock::new(Lane {
+                frame: &mut slot.frame,
+                root: slot.root,
+            }));
+        }
+    }
+    let harts = AtomicUsize::new(0);
+    let together = gang::run(&crate::smp::CREW, now_ns, &lanes[..ids.len()], &|lane| {
+        harts.fetch_or(1 << run_away(lane), Ordering::SeqCst);
+    });
+    if together && harts.load(Ordering::SeqCst).count_ones() > 1 {
+        SHARED_ROUNDS.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// One slice of one program on the calling hart, until its first trap. Touches this hart's own
+/// registers and the lane only; returns the hart, with `satp`, `stvec`, `sie` and the timer as it
+/// found them (the timer off), so that the crew's idle wait is what it was (ADR-285).
+fn run_away(lane: &mut Lane) -> usize {
+    let hart = crate::smp::this_hart();
+    let stvec: usize;
+    let sie: usize;
+    // SAFETY: reading this hart's own trap CSRs.
+    unsafe {
+        asm!("csrr {}, stvec", out(reg) stvec, options(nomem, nostack));
+        asm!("csrr {}, sie", out(reg) sie, options(nomem, nostack));
+    }
+    let kernel_root = vm::active_root();
+    install_trap_vector();
+    // SAFETY: the program's root replicates the kernel identity map. Nothing changes its tables
+    // while it is on a hart, and every `satp` write fences the whole TLB, so no hart keeps a stale
+    // translation and no shootdown is owed. `fence.i`: the boot hart wrote its code. `sie` leaves
+    // only the slice timer: a wake-up IPI must not end the slice.
+    unsafe {
+        asm!("csrw sie, {}", in(reg) (sie & !SIE_SSIE) | SIE_STIE as usize, options(nomem, nostack));
+        vm::switch_address_space(lane.root);
+        asm!("fence.i", options(nostack));
+    }
+    timer_arm();
+    lane.frame.away = 1;
+    run_one_shot(lane.frame);
+    lane.frame.away = 0;
+    lane.frame.held = true;
+    // SAFETY: back to the space, vector and interrupt sources this hart came with.
+    unsafe {
+        vm::switch_address_space(kernel_root);
+        timer_disable();
+        asm!("csrw sie, {}", in(reg) sie, options(nomem, nostack));
+        asm!("csrw stvec, {}", in(reg) stvec, options(nomem, nostack));
+    }
+    HART_SLICES[hart].fetch_add(1, Ordering::SeqCst);
+    let exception = lane.frame.cause >> 63 == 0 && lane.frame.cause != CAUSE_U_ECALL;
+    if exception && hart != crate::smp::boot_hart() {
+        AWAY_FAULTS.fetch_add(1, Ordering::SeqCst);
+    }
+    hart
+}
+
+/// The multi-hart invariants (ADR-315), run once the SMP suite has put the other harts in the crew.
+pub fn cores_selftest() -> Result<u32, (u32, &'static str)> {
+    let mut n = 0u32;
+    macro_rules! check {
+        ($cond:expr, $name:expr) => {{
+            n += 1;
+            if !($cond) {
+                kprintln!("  [FAIL {:>2}] {}", n, $name);
+                return Err((n, $name));
+            }
+            kprintln!("  [pass {:>2}] {}", n, $name);
+        }};
+    }
+    use kernel_core::elf::{build, judge, spin_code};
+    let t = PROGRAM_TARGET;
+    let spin = build(t, spin_code(t.machine));
+    // auipc t0, 0; sw zero, 0(t0); j .  -- a store into its own code page (W^X).
+    let patch = build(t, &[0x97, 2, 0, 0, 0x23, 0xa0, 2, 0, 0x6f, 0, 0, 0]);
+    // li t0, 1; slli t0, t0, 31; ld t1, 0(t0); j .  -- a load from the kernel's RAM.
+    let peek = build(
+        t,
+        &[
+            0x93, 2, 0x10, 0, 0x93, 0x92, 0xf2, 0x01, 0x03, 0xb3, 2, 0, 0x6f, 0, 0, 0,
+        ],
+    );
+    let (Ok(spin), Ok(patch), Ok(peek)) = (judge(&spin, t), judge(&patch, t), judge(&peek, t))
+    else {
+        return Err((0, "cores: the suite's own programs were refused"));
+    };
+    let run = |set: &[(&kernel_core::elf::Placement, &[u8])], slices| {
+        run_programs(set, &mut kernel_core::progout::NoServices, false, slices)
+    };
+    install_trap_vector();
+
+    let before: [u32; crate::smp::MAX_CPUS] =
+        core::array::from_fn(|h| HART_SLICES[h].load(Ordering::SeqCst));
+    let shared = SHARED_ROUNDS.load(Ordering::SeqCst);
+    let two = run(&[(&spin, b""), (&spin, b"")], PROGRAM_SLICES);
+    let ran_on = (0..crate::smp::MAX_CPUS)
+        .filter(|&h| HART_SLICES[h].load(Ordering::SeqCst) > before[h])
+        .count();
+    check!(
+        two.is_some_and(|r| r.iter().all(|p| p.preempted == PROGRAM_SLICES))
+            && ran_on > 1
+            && SHARED_ROUNDS.load(Ordering::SeqCst) > shared,
+        "cores: two programs that never yield run on two harts in the same round, by the kernel's per-hart count"
+    );
+
+    let (frames0, heap0) = (frames::free_count(), crate::heap::live_bytes());
+    let faults = AWAY_FAULTS.load(Ordering::SeqCst);
+    let mut contained = true;
+    for _ in 0..FAULT_TRIES {
+        let dead = supervisor().terminated();
+        let set = run(
+            &[(&spin, b""), (&patch, b""), (&peek, b""), (&spin, b"")],
+            BOOT_SPIN_SLICES,
+        );
+        contained &= set.is_some_and(|r| {
+            r[1].terminated.is_some()
+                && r[2].terminated.is_some()
+                && [&r[0], &r[3]]
+                    .iter()
+                    .all(|p| p.terminated.is_none() && p.preempted == BOOT_SPIN_SLICES)
+        }) && supervisor().terminated() == dead + 2;
+        if !contained || AWAY_FAULTS.load(Ordering::SeqCst) > faults {
+            break;
+        }
+    }
+    check!(
+        contained && AWAY_FAULTS.load(Ordering::SeqCst) > faults,
+        "cores: a store into code and a load from the kernel, faulting off the boot hart, each cost only that program"
+    );
+    check!(
+        frames::free_count() == frames0 && crate::heap::live_bytes() == heap0,
+        "cores: programs run on several harts give back every frame and heap byte"
+    );
+    crate::trap::init();
+    let helped = crate::smp::CREW.helped();
+    check!(
+        crate::smp::CREW.muster() && crate::smp::CREW.helped() > helped,
+        "cores: every hart is back in the crew and still takes its part"
+    );
+    Ok(n)
 }
 
 /// Map `pages` zeroed writable pages above a program's data and widen its window to them (ADR-230):
@@ -1816,10 +2014,16 @@ fn run_programs(
     let mut dispatched = 0u32;
     // A sleeper is out of the scheduler until it is due, and costs no dispatch and no budget
     // meanwhile (ADR-287).
+    // One program per hart in the crew, the boot hart among them (ADR-315).
+    let width = if slots.len() > 1 {
+        crate::smp::CREW.processors()
+    } else {
+        1
+    };
     // The operator's Ctrl-C ends the whole run (ADR-293).
     let mut stopped = false;
     crate::conirq::watch_interrupt(true);
-    while let Some(id) = kernel_core::jobs::next_awake(
+    while let Some(first) = kernel_core::jobs::next_awake(
         &mut policy,
         &mut slots,
         |s| &mut s.nap,
@@ -1830,21 +2034,31 @@ fn run_programs(
             stopped
         },
     ) {
-        dispatched += 1;
-        let slot = &mut slots[id.0 as usize];
-        slot.run.ended_at = dispatched;
-        let ended = run_slice(slot, root_main, services);
-        let spent = slot.run.preempted >= budget
-            || slot.run.slices >= PROGRAM_DISPATCHES
-            || slot.nap.over_run_budget();
-        // Ended, or its budget spent (abandoned): the others keep their turns either way.
-        if let Some(outcome) = ended.or(spent.then_some(Outcome::Evicted)) {
-            // Nothing is waited for on a program that is over.
-            slot.nap.wake_ns = 0;
-            policy.finish(id);
-            resident::observe_outcome(JobId(2), UserId(0), outcome);
-        } else if slot.nap.wake_ns != 0 {
-            policy.suspend(id);
+        let (ids, n) = gang::pick(&mut policy, first, width);
+        if n > 1 {
+            run_round(&mut slots, &ids[..n]);
+        }
+        // Served one at a time, in the order picked.
+        for &id in &ids[..n] {
+            dispatched += 1;
+            let slot = &mut slots[id.0 as usize];
+            slot.run.ended_at = dispatched;
+            let ended = run_slice(slot, root_main, services);
+            let spent = slot.run.preempted >= budget
+                || slot.run.slices >= PROGRAM_DISPATCHES
+                || slot.nap.over_run_budget();
+            // Ended, or its budget spent (abandoned): the others keep their turns either way.
+            if let Some(outcome) = ended.or(spent.then_some(Outcome::Evicted)) {
+                // Nothing is waited for on a program that is over.
+                slot.nap.wake_ns = 0;
+                policy.finish(id);
+                resident::observe_outcome(JobId(2), UserId(0), outcome);
+            } else if slot.nap.wake_ns != 0 {
+                policy.suspend(id);
+            } else {
+                // Back from a round; no effect on a program that was never suspended.
+                policy.resume(id);
+            }
         }
     }
     crate::conirq::watch_interrupt(false);
@@ -2788,7 +3002,7 @@ pub fn selftest() -> Result<u32, (u32, &'static str)> {
 
     let (held, fva) = run_isolation();
     check!(
-        held && fva == addr_of!(KERNEL_CTX) as usize,
+        held && fva == addr_of!(SCHED) as usize,
         "u-mode: U-mode read of kernel memory faults — address-space isolation holds"
     );
 
