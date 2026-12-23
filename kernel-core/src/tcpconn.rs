@@ -36,6 +36,13 @@
 //! RFC 5681 in integers: the third duplicate acknowledgement resends the oldest segment without
 //! waiting for the timer, and a congestion window (slow start, then congestion avoidance) bounds
 //! what is in flight after a loss. No partial-acknowledgement recovery (RFC 6582).
+//!
+//! ## A closed window (REQ-NET-017, ADR-324)
+//!
+//! A reader that frees room says so, and a sender facing a zero window with nothing in flight
+//! probes it with one byte on a backed-off timer, because that update can be lost. A peer that
+//! answers is alive however long its window stays shut: the caller's own budget ends that wait.
+//! One that does not answer ends after [`MAX_RETRIES`] probes.
 
 use crate::tcp::{
     build_segment, seq_leq, seq_lt, Segment, TcpView, ACK, FIN, PSH, RST, SYN, TCP_HDR_MIN,
@@ -58,6 +65,13 @@ const DUP_ACK_THRESHOLD: u8 = 3;
 const INITIAL_CWND: usize = 4 * MSS;
 /// The slow-start threshold never falls below this (RFC 5681 equation 4).
 const SSTHRESH_FLOOR: usize = 2 * MSS;
+/// How much more room than last advertised is worth telling the peer unasked (the receiver's
+/// silly-window rule, RFC 1122 section 4.2.3.3).
+const WINDOW_UPDATE_MIN: usize = if RECV_CAP / 2 < MSS {
+    RECV_CAP / 2
+} else {
+    MSS
+};
 /// The smallest buffer `poll_transmit` can ever need.
 pub const TX_BUF_MIN: usize = IPV4_HDR_MIN + TCP_HDR_MIN + MSS;
 /// The first octet from which an IPv4 address is no single host's: 224.0.0.0 and above are
@@ -185,6 +199,10 @@ pub struct Connection {
     dup_acks: u8,
     /// The oldest segment is to be resent now, without waiting for the timer.
     resend_due: bool,
+    /// The wait before the next zero-window probe; 0 while there is no closed window to probe.
+    persist: u64,
+    /// The window in the last segment sent.
+    advertised: usize,
 
     /// Staged bytes. `send[..send_len]` starts at `snd_una`; `in_flight` of them have been sent.
     send: [u8; SEND_CAP],
@@ -238,6 +256,8 @@ pub struct Connection {
     pub segments_held: u64,
     /// Retransmissions sent on duplicate acknowledgements (also counted in `retransmits`).
     pub fast_retransmits: u64,
+    /// Probes sent into a zero window.
+    pub window_probes: u64,
 }
 
 impl Connection {
@@ -258,6 +278,8 @@ impl Connection {
             ssthresh: usize::MAX,
             dup_acks: 0,
             resend_due: false,
+            persist: 0,
+            advertised: RECV_CAP,
             send: [0; SEND_CAP],
             send_len: 0,
             in_flight: 0,
@@ -286,6 +308,7 @@ impl Connection {
             bytes_out: 0,
             segments_held: 0,
             fast_retransmits: 0,
+            window_probes: 0,
         }
     }
 
@@ -471,6 +494,7 @@ impl Connection {
         self.ssthresh = usize::MAX;
         self.dup_acks = 0;
         self.resend_due = false;
+        self.persist = 0;
         Ok(())
     }
 
@@ -500,6 +524,9 @@ impl Connection {
         // The whole tail moves: held bytes sit beyond `recv_len`.
         self.recv.copy_within(take.., 0);
         self.recv_len -= take;
+        if RECV_CAP - self.recv_len >= self.advertised + WINDOW_UPDATE_MIN {
+            self.ack_due = true;
+        }
         take
     }
 
@@ -651,6 +678,7 @@ impl Connection {
             && !seg.has(FIN)
             && seg.payload.is_empty()
             && self.in_flight > 0
+            && seg.window != 0
             && seg.ack == self.snd_una
             && u32::from(seg.window) == self.snd_wnd;
         // A segment overtaken on the way carries an old window.
@@ -664,6 +692,11 @@ impl Connection {
             if let Err(r) = self.apply_ack(seg.ack, now) {
                 self.refusals += 1;
                 return TcpEvent::Refused(r);
+            }
+            // A peer that answers with its window shut is alive: what it is not taking does not
+            // count against it.
+            if self.snd_wnd == 0 && self.send_len > 0 && !seq_lt(seg.ack, self.snd_una) {
+                self.retries = 0;
             }
         }
         // How much of this segment was already taken. A resend that carries something new past
@@ -817,7 +850,9 @@ impl Connection {
     /// Advance the send window. An acknowledgement above what was sent is refused rather than
     /// believed: it would move `snd_una` past `snd_nxt` and make every later comparison nonsense.
     fn apply_ack(&mut self, ack: u32, now: u64) -> Result<(), TcpRefusal> {
-        if seq_lt(self.snd_nxt, ack) {
+        // A probe's byte is sent but not counted in flight; a peer with room again takes it.
+        let probed = self.persist > 0 && ack == self.snd_una.wrapping_add(1);
+        if seq_lt(self.snd_nxt, ack) && !probed {
             return Err(TcpRefusal::AckTooHigh);
         }
         if seq_leq(ack, self.snd_una) {
@@ -830,6 +865,9 @@ impl Connection {
             self.sample_rtt(now.saturating_sub(sent));
         }
         self.snd_una = ack;
+        if seq_lt(self.snd_nxt, ack) {
+            self.snd_nxt = ack;
+        }
         self.retries = 0;
         self.last_tx = now;
         self.open_cwnd(advanced);
@@ -972,6 +1010,40 @@ impl Connection {
             self.dup_acks_owed -= 1;
             self.ack_due = false;
             return self.emit_ack(buf);
+        }
+
+        // A closed window with nothing in flight: no acknowledgement is coming to reopen it, so
+        // ask (RFC 1122 section 4.2.2.17).
+        if self.snd_wnd == 0 && self.in_flight == 0 && unsent > 0 {
+            if self.persist == 0 {
+                self.persist = self.rto;
+                self.retries = 0;
+                self.last_tx = now;
+            } else if now.saturating_sub(self.last_tx) >= self.persist {
+                if self.retries >= MAX_RETRIES {
+                    self.state = TcpState::Closed;
+                    self.refusals += 1;
+                    return None;
+                }
+                self.persist = (self.persist * 2).min(self.rto_floor.saturating_mul(RTO_CEILING));
+                self.retries += 1;
+                self.window_probes += 1;
+                self.last_tx = now;
+                self.ack_due = false;
+                let probe = [self.send[0]];
+                return self.emit(
+                    buf,
+                    Segment {
+                        seq: self.snd_una,
+                        ack: self.rcv_nxt,
+                        flags: ACK | PSH,
+                        window: (RECV_CAP - self.recv_len) as u16,
+                        payload: &probe,
+                    },
+                );
+            }
+        } else if self.snd_wnd > 0 {
+            self.persist = 0;
         }
 
         // 1. New data, bounded by the peer's window, the congestion window and one MSS.
@@ -1117,6 +1189,7 @@ impl Connection {
             &seg,
         )?
         .len();
+        self.advertised = seg.window as usize;
         self.segments_out += 1;
         Some(n)
     }

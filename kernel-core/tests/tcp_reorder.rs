@@ -3,7 +3,8 @@
 
 use kernel_core::tcp::{build_segment, parse_tcp, Segment, ACK, FIN, PSH, RST, SYN};
 use kernel_core::tcpconn::{
-    Connection, TcpEvent, TcpRefusal, TcpState, HELD_RANGES, MSS, RECV_CAP, TX_BUF_MIN,
+    Connection, TcpEvent, TcpRefusal, TcpState, HELD_RANGES, MAX_RETRIES, MSS, RECV_CAP,
+    RTO_CEILING, TX_BUF_MIN,
 };
 use kernel_core::udpv4::parse_ipv4;
 use std::collections::HashMap;
@@ -67,6 +68,8 @@ struct End {
     send: Vec<u8>,
     offered: usize,
     got: Vec<u8>,
+    /// Ticks between reads; 1 reads every time.
+    reads_every: u64,
 }
 
 impl End {
@@ -88,8 +91,10 @@ impl End {
                 None => arrived = false,
             }
             assert!(self.conn.readable() <= RECV_CAP);
-            let n = self.conn.recv(&mut out);
-            self.got.extend_from_slice(&out[..n]);
+            if now.is_multiple_of(self.reads_every) {
+                let n = self.conn.recv(&mut out);
+                self.got.extend_from_slice(&out[..n]);
+            }
             if self.offered < self.send.len() {
                 let chunk = (1 + rng.below(900) as usize).min(self.send.len() - self.offered);
                 let piece = &self.send[self.offered..self.offered + chunk];
@@ -105,7 +110,7 @@ impl End {
 }
 
 /// Run one seed to both FINs; returns segments held and retransmissions.
-fn run(seed: u64) -> (u64, u64, u64, u64) {
+fn run(seed: u64, reads_every: u64) -> (u64, u64, u64, u64, u64) {
     let mut rng = Rng(seed * 0x9E37_79B9 + 1);
     let stream = |rng: &mut Rng| (0..STREAM).map(|_| rng.below(256) as u8).collect();
     let mut a = End {
@@ -113,12 +118,14 @@ fn run(seed: u64) -> (u64, u64, u64, u64) {
         send: stream(&mut rng),
         offered: 0,
         got: Vec::new(),
+        reads_every: 1,
     };
     let mut b = End {
         conn: Connection::listener(B, BPORT, RTO),
         send: stream(&mut rng),
         offered: 0,
         got: Vec::new(),
+        reads_every,
     };
     b.conn.listen().unwrap();
     // Both sequence spaces wrap during the run.
@@ -135,6 +142,7 @@ fn run(seed: u64) -> (u64, u64, u64, u64) {
                 a.conn.retransmits + b.conn.retransmits,
                 now,
                 a.conn.fast_retransmits + b.conn.fast_retransmits,
+                a.conn.window_probes + b.conn.window_probes,
             );
         }
     }
@@ -151,7 +159,7 @@ fn run(seed: u64) -> (u64, u64, u64, u64) {
 fn two_connections_over_a_hostile_wire_deliver_exact_streams() {
     let (mut held, mut retransmits, mut ticks, mut fast) = (0, 0, 0, 0);
     for seed in 1..=SEEDS {
-        let (h, r, t, f) = run(seed);
+        let (h, r, t, f, _) = run(seed, 1);
         fast += f;
         ticks += t;
         held += h;
@@ -409,4 +417,110 @@ fn an_overtaken_acknowledgement_does_not_close_the_window() {
     ack(&mut c, n, 0, 0);
     c.send(b"more").unwrap();
     assert_eq!(sent(&mut c, 5), [M]);
+}
+
+#[test]
+fn a_slow_reader_shuts_the_window_and_both_streams_still_arrive() {
+    let probes: u64 = (1..=SEEDS).map(|seed| run(seed, 500).4).sum();
+    eprintln!("[tcp] slow reader: {probes} window probes");
+    assert!(probes > 0, "the window never shut");
+}
+
+/// A sender whose peer has shut its window with everything sent so far acknowledged, and more
+/// staged; `iss` is our first sequence number.
+fn shut(iss: u32) -> (Connection, [u8; TX_BUF_MIN]) {
+    let mut c = Connection::new(A, APORT, B, BPORT, RTO);
+    let mut wire = [0u8; TX_BUF_MIN];
+    c.open(iss, 0).unwrap();
+    c.poll_transmit(0, &mut wire).unwrap();
+    from_peer(&mut c, iss.wrapping_add(1), SYN | ACK, 0, 1);
+    c.send(b"data").unwrap();
+    c.poll_transmit(1, &mut wire).unwrap();
+    assert_eq!(c.poll_transmit(1, &mut wire), None);
+    (c, wire)
+}
+
+fn from_peer(c: &mut Connection, ack: u32, flags: u8, window: u16, now: u64) -> TcpEvent {
+    let mut wire = [0u8; TX_BUF_MIN];
+    let seg = Segment {
+        seq: if flags & SYN != 0 { 0x5000 } else { 0x5001 },
+        ack,
+        flags,
+        window,
+        payload: b"",
+    };
+    let n = build_segment(&mut wire, 1, B, A, BPORT, APORT, &seg)
+        .unwrap()
+        .len();
+    let ip = parse_ipv4(&wire[..n]).unwrap();
+    c.on_segment(&parse_tcp(&ip).unwrap(), now)
+}
+
+/// The next probe: when it went, and its sequence number and bytes.
+fn probe(c: &mut Connection, from: u64) -> (u64, u32, Vec<u8>) {
+    let mut wire = [0u8; TX_BUF_MIN];
+    for now in from..=from + RTO * RTO_CEILING {
+        if let Some(n) = c.poll_transmit(now, &mut wire) {
+            let ip = parse_ipv4(&wire[..n]).unwrap();
+            let v = parse_tcp(&ip).unwrap();
+            return (now, v.seq, v.payload.to_vec());
+        }
+    }
+    panic!("no probe, state {:?}", c.state());
+}
+
+#[test]
+fn a_lost_window_update_is_recovered_by_a_one_byte_probe_across_the_wrap() {
+    let iss = u32::MAX - 1;
+    let (mut c, mut wire) = shut(iss);
+    let una = iss.wrapping_add(1);
+    assert_eq!(probe(&mut c, 2), (1 + RTO, una, b"d".to_vec()));
+    // The peer has room again and takes the byte: acknowledged past anything counted as sent.
+    assert_eq!(
+        from_peer(&mut c, una.wrapping_add(1), ACK, 4096, 2 + RTO),
+        TcpEvent::Nothing
+    );
+    assert_eq!(c.unacked(), 3);
+    let n = c.poll_transmit(3 + RTO, &mut wire).unwrap();
+    let ip = parse_ipv4(&wire[..n]).unwrap();
+    let v = parse_tcp(&ip).unwrap();
+    assert_eq!((v.seq, v.payload), (una.wrapping_add(1), &b"ata"[..]));
+}
+
+#[test]
+fn a_peer_that_refuses_every_probe_stays_and_one_that_is_silent_ends() {
+    let (mut c, mut wire) = shut(0x1000);
+    let (mut at, mut last) = (1, 0);
+    for i in 0..3 * u32::from(MAX_RETRIES) {
+        let (now, seq, byte) = probe(&mut c, at + 1);
+        assert_eq!((seq, byte), (0x1001, b"d".to_vec()));
+        assert!(now - at >= last, "probe {i} came early");
+        assert!(now - at <= RTO * RTO_CEILING, "the back-off has no bound");
+        (at, last) = (now, (now - at).min(RTO * RTO_CEILING));
+        from_peer(&mut c, 0x1001, ACK, 0, now);
+    }
+    assert_eq!(c.state(), TcpState::Established);
+    assert_eq!(c.fast_retransmits, 0);
+    // Now it says nothing.
+    let mut probes = 0;
+    for now in (at + 1..).step_by(RTO as usize).take(10_000) {
+        probes += u32::from(c.poll_transmit(now, &mut wire).is_some());
+    }
+    assert_eq!(c.state(), TcpState::Closed);
+    assert!(probes <= u32::from(MAX_RETRIES), "{probes} probes");
+}
+
+#[test]
+fn reading_announces_the_room_once_it_is_worth_a_segment() {
+    let (mut c, mut n) = open(0x5000);
+    for _ in 0..RECV_CAP / 512 {
+        data(&mut c, n, &[7; 512]);
+        n += 512;
+    }
+    acks(&mut c);
+    let mut out = [0u8; MSS - 1];
+    c.recv(&mut out);
+    assert!(acks(&mut c).is_empty(), "too little to tell");
+    c.recv(&mut out[..1]);
+    assert_eq!(acks(&mut c), [n]);
 }
