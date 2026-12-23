@@ -36,6 +36,12 @@ pub const CLOSE_W: u32 = 10;
 pub const CONTROL_W: u32 = 10;
 /// Size of the resize grips, painted and hit-tested from this same constant.
 pub const RESIZE_W: u32 = 10;
+/// What a logout prints (ADR-322): xterm's "erase scrollback". This grid forgets its screen too.
+pub const FORGET: &str = "\x1b[3J";
+/// Width of one kept history row (ADR-322): the widest grid a 1280-pixel logical desktop makes.
+/// Fixed, so a resize never reflows or reallocates the history.
+/// shortcut: a wider window's rows are cut here; raise it when a desktop needs more.
+pub const HISTORY_COLS: u32 = 160;
 
 /// Small windows do not get a resize grip: the handle must not consume most of a tiny client
 /// area. The manager uses this same predicate for hit-testing.
@@ -65,7 +71,7 @@ pub struct TextGrid {
     col: u32,
     row: u32,
     /// Inside an `ESC [` sequence: bytes are consumed until the final byte (0x40..=0x7E).
-    csi: u8, // 0 = none, 1 = saw ESC, 2 = in CSI
+    csi: u8, // 0 = none, 1 = saw ESC, 2 = in CSI, 3 = the parameter is "3" so far, 4 = other
     /// Lines completed (newlines seen or wraps taken) since creation.
     lines: u64,
     /// Bytes refused: not printable, not a control this grid models.
@@ -76,6 +82,14 @@ pub struct TextGrid {
     /// here and swaps, so a window dragged through a hundred sizes allocates at most its
     /// high-water size, not a fresh grid per motion event on a heap that never frees.
     spare: Vec<u8>,
+    /// Rows that scrolled off the top (ADR-322): a ring of [`HISTORY_COLS`]-wide rows, empty for
+    /// a grid that keeps none. Allocated once.
+    history: Vec<u8>,
+    /// The ring slot the next row goes into, and how many rows it holds.
+    head: u32,
+    kept: u32,
+    /// How many rows above the live screen the view is; 0 shows the live screen.
+    view: u32,
 }
 
 impl TextGrid {
@@ -94,7 +108,88 @@ impl TextGrid {
             refused: 0,
             dirty: true,
             spare: Vec::new(),
+            history: Vec::new(),
+            head: 0,
+            kept: 0,
+            view: 0,
         }
+    }
+
+    /// A grid that keeps the last `lines` rows that scroll off its top (ADR-322).
+    pub fn with_history(cols: u32, rows: u32, lines: u32) -> Self {
+        let mut g = Self::new(cols, rows);
+        g.history = alloc::vec![b' '; (lines * HISTORY_COLS) as usize];
+        g
+    }
+
+    /// Rows the ring can hold.
+    fn capacity(&self) -> u32 {
+        self.history.len() as u32 / HISTORY_COLS
+    }
+
+    /// Rows of history held now.
+    pub fn history_len(&self) -> u32 {
+        self.kept
+    }
+
+    /// How far back the view is, in rows.
+    pub fn view(&self) -> u32 {
+        self.view
+    }
+
+    /// Move the view `rows` back into history (negative: towards the live screen), clamped.
+    pub fn scroll_view(&mut self, rows: i32) {
+        let to = (self.view as i64 + rows as i64).clamp(0, self.kept as i64) as u32;
+        self.dirty |= to != self.view;
+        self.view = to;
+    }
+
+    pub fn scroll_to_bottom(&mut self) {
+        self.scroll_view(i32::MIN);
+    }
+
+    /// The byte the view shows at (`col`, `row`): history above, the live screen below it.
+    fn shown(&self, col: u32, row: u32) -> u8 {
+        if row >= self.view {
+            return self.cells[((row - self.view) * self.cols + col) as usize];
+        }
+        if col >= HISTORY_COLS {
+            return b' ';
+        }
+        let cap = self.capacity();
+        let slot = (self.head + cap - self.view + row) % cap;
+        self.history[(slot * HISTORY_COLS + col) as usize]
+    }
+
+    /// One row as the view shows it, copied into `out`; returns the length without trailing
+    /// blanks.
+    pub fn shown_line(&self, row: u32, out: &mut [u8]) -> usize {
+        let mut end = 0;
+        if row < self.rows {
+            for (col, slot) in (0..self.cols).zip(out.iter_mut()) {
+                *slot = self.shown(col, row);
+                if *slot != b' ' {
+                    end = col as usize + 1;
+                }
+            }
+        }
+        end
+    }
+
+    /// Keep live row `row` in the history ring, the oldest row giving way.
+    fn keep(&mut self, row: u32) {
+        let cap = self.capacity();
+        if cap == 0 {
+            return;
+        }
+        let w = self.cols.min(HISTORY_COLS) as usize;
+        let from = (row * self.cols) as usize;
+        let to = (self.head * HISTORY_COLS) as usize;
+        let slot = &mut self.history[to..to + HISTORY_COLS as usize];
+        slot.fill(b' ');
+        slot[..w].copy_from_slice(&self.cells[from..from + w]);
+        self.head = (self.head + 1) % cap;
+        self.kept = (self.kept + 1).min(cap);
     }
 
     pub fn cols(&self) -> u32 {
@@ -117,9 +212,21 @@ impl TextGrid {
         cells.clear();
         cells.resize((cols * rows) as usize, b' ');
         let copy_cols = self.cols.min(cols);
-        let copy_rows = self.rows.min(rows);
+        // A grid with history keeps the cursor's row on a shorter screen: the rows above it that
+        // no longer fit go into history (ADR-322). Without history the top rows stay, as before.
+        let shift = if self.history.is_empty() {
+            0
+        } else {
+            (self.row + 1).saturating_sub(rows)
+        };
+        for row in 0..shift {
+            self.keep(row);
+        }
+        self.row -= shift;
+        self.view = 0;
+        let copy_rows = (self.rows - shift).min(rows);
         for row in 0..copy_rows {
-            let old_start = (row * self.cols) as usize;
+            let old_start = ((row + shift) * self.cols) as usize;
             let new_start = (row * cols) as usize;
             cells[new_start..new_start + copy_cols as usize]
                 .copy_from_slice(&self.cells[old_start..old_start + copy_cols as usize]);
@@ -178,15 +285,22 @@ impl TextGrid {
 
     /// Accept one byte of the console's output stream.
     pub fn put(&mut self, b: u8) {
+        // New output returns the view to the live screen (ADR-322).
+        self.scroll_to_bottom();
         match self.csi {
             1 => {
                 // After ESC: `[` opens a CSI; anything else ends the escape unpainted.
                 self.csi = if b == b'[' { 2 } else { 0 };
                 return;
             }
-            2 => {
+            2..=4 => {
                 if (0x40..=0x7E).contains(&b) {
+                    if self.csi == 3 && b == b'J' {
+                        self.forget();
+                    }
                     self.csi = 0;
+                } else {
+                    self.csi = if self.csi == 2 && b == b'3' { 3 } else { 4 };
                 }
                 return;
             }
@@ -229,7 +343,18 @@ impl TextGrid {
         self.col = 0;
         self.row = 0;
         self.csi = 0;
+        self.view = 0;
         self.dirty = true;
+    }
+
+    /// Overwrite everything this grid has shown (ADR-322): the next person at a locked console
+    /// reads none of it.
+    fn forget(&mut self) {
+        self.clear();
+        self.history.fill(b' ');
+        self.spare.fill(b' ');
+        self.head = 0;
+        self.kept = 0;
     }
 
     /// Accept a whole string of the console's output.
@@ -246,6 +371,7 @@ impl TextGrid {
             self.row += 1;
         } else {
             let w = self.cols as usize;
+            self.keep(0);
             self.cells.copy_within(w.., 0);
             let last = (self.rows as usize - 1) * w;
             for c in &mut self.cells[last..] {
@@ -366,7 +492,7 @@ impl TextGrid {
         // Cells: glyphs in ink on the blank text area.
         for row in 0..self.rows {
             for col in 0..self.cols {
-                let ch = self.cells[(row * self.cols + col) as usize];
+                let ch = self.shown(col, row);
                 if ch == b' ' {
                     continue;
                 }
@@ -395,7 +521,8 @@ impl TextGrid {
         let served = self.render_packed(title, out);
         let (w, h) = self.pixel_size();
         let x0 = self.col * CELL;
-        let y0 = TITLE_H + self.row * CELL;
+        // A scrolled view moves the live screen down, the caret with it, possibly off the window.
+        let y0 = TITLE_H + (self.row + self.view) * CELL;
         if x0 < w && y0 < h {
             for y in y0..(y0 + CELL).min(h) {
                 let i = (y * w + x0) as usize;
@@ -547,6 +674,63 @@ pub fn textgrid_suite(
         check!(
             controls_ok && title_clear,
             "textgrid: title-bar lifecycle controls are painted in exact manager hit-test slots"
+        );
+    }
+    // 8 - rows that scroll off the top are kept in a ring of fixed size, the oldest giving way;
+    //     the view walks back over them without moving the live screen, output returns it, and
+    //     neither output nor scrolling moves or grows the ring (ADR-322).
+    {
+        let mut g = TextGrid::with_history(4, 2, 3);
+        let ring = (g.history.as_ptr(), g.history.capacity());
+        g.write(b"a\nb\nc\nd\ne\nf\ng");
+        let mut row = [0u8; 4];
+        g.scroll_view(100);
+        let oldest = g.view() == 3 && g.shown_line(0, &mut row) == 1 && row[0] == b'c';
+        let live = g.line(0) == b"f" && g.current_line() == b"g";
+        g.scroll_view(-1);
+        let walked = g.shown_line(0, &mut row) == 1 && row[0] == b'd';
+        g.put(b'h');
+        check!(
+            oldest
+                && live
+                && walked
+                && g.view() == 0
+                && g.history_len() == 3
+                && ring == (g.history.as_ptr(), g.history.capacity()),
+            "textgrid: scrolled-off rows are kept in a fixed ring, scrolled back to and left by output"
+        );
+    }
+    // 9 - a shorter grid keeps the cursor's row and puts the rows above it into history.
+    {
+        let mut g = TextGrid::with_history(4, 3, 4);
+        g.write(b"a\nb\nc");
+        g.resize(4, 1);
+        let kept = g.line(0) == b"c" && g.history_len() == 2;
+        g.resize(8, 3);
+        let mut row = [0u8; 8];
+        g.scroll_view(2);
+        check!(
+            kept && g.shown_line(0, &mut row) == 1
+                && row[0] == b'a'
+                && g.shown_line(2, &mut row) == 1
+                && row[0] == b'c',
+            "textgrid: a resize loses no history and keeps the cursor's row"
+        );
+    }
+    // 10 - what a logout prints leaves no byte of the screen or the history (ADR-322).
+    {
+        let mut g = TextGrid::with_history(4, 2, 3);
+        g.write(b"a\nb\nc");
+        g.resize(4, 2);
+        g.write(b"\x1b[J");
+        let kept = g.history_len() == 1;
+        g.write(FORGET.as_bytes());
+        check!(
+            kept && g.history_len() == 0
+                && g.line(0).is_empty()
+                && g.line(1).is_empty()
+                && g.history.iter().chain(g.spare.iter()).all(|&b| b == b' '),
+            "textgrid: what a logout prints erases the screen and the history"
         );
     }
     Ok(n)

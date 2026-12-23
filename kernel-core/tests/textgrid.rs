@@ -11,7 +11,7 @@ fn the_boot_suite_passes_on_the_host() {
         assert!(ok, "{name}");
     })
     .unwrap();
-    assert_eq!(n, 7);
+    assert_eq!(n, 10);
 }
 
 #[test]
@@ -116,3 +116,44 @@ fn rendering_is_deterministic() {
     assert_eq!(oa, ob);
     assert_eq!(a, b);
 }
+
+#[test]
+fn output_and_scrolling_over_a_full_history_allocate_nothing() {
+    let mut g = TextGrid::with_history(8, 3, 16);
+    let mut out = Vec::new();
+    g.render_packed_with_cursor(b"t", &mut out);
+    let before = allocations();
+    for _ in 0..1000 {
+        g.write(b"0123456789\n");
+        g.scroll_view(5);
+        g.render_packed_with_cursor(b"t", &mut out);
+        g.scroll_to_bottom();
+    }
+    assert_eq!(allocations(), before);
+    assert_eq!(g.history_len(), 16);
+}
+
+/// Allocations this thread has made: what a heap that never frees would have spent.
+fn allocations() -> usize {
+    COUNT.with(|c| c.get())
+}
+
+thread_local!(static COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
+struct Counting;
+
+// SAFETY: every call is handed to the system allocator unchanged.
+unsafe impl std::alloc::GlobalAlloc for Counting {
+    unsafe fn alloc(&self, l: std::alloc::Layout) -> *mut u8 {
+        let _ = COUNT.try_with(|c| c.set(c.get() + 1));
+        // SAFETY: the caller's contract, passed through.
+        unsafe { std::alloc::System.alloc(l) }
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: std::alloc::Layout) {
+        // SAFETY: the caller's contract, passed through.
+        unsafe { std::alloc::System.dealloc(p, l) }
+    }
+}
+
+#[global_allocator]
+static A: Counting = Counting;

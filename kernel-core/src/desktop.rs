@@ -236,6 +236,13 @@ const FILES: u32 = 8;
 /// scanout remains for an "empty space" click.
 const TERM_COLS: u32 = 40;
 const TERM_ROWS: u32 = 12;
+/// Rows the terminal keeps after they scroll off (ADR-322): 256 x `HISTORY_COLS` = 40 KiB, once
+/// per desktop, under 3% of what a mode switch already budgets and far inside the 2 MiB margin.
+const TERM_HISTORY_LINES: u32 = 256;
+/// Rows one wheel notch scrolls the terminal.
+const WHEEL_ROWS: i32 = 3;
+const KEY_PAGEUP: u16 = 104;
+const KEY_PAGEDOWN: u16 = 109;
 const WINDOW_X: i32 = 300;
 const WINDOW_Y: i32 = 60;
 const TITLE: &[u8] = b"aletheia";
@@ -887,7 +894,7 @@ impl<H: VirtioHal + Hal, T: Transport + ConfigWrite> Desktop<H, T> {
         let (w, h) = (w / scale, h / scale);
         let chrome_m = chrome_for(w, h);
 
-        let term = TextGrid::new(TERM_COLS, TERM_ROWS);
+        let term = TextGrid::with_history(TERM_COLS, TERM_ROWS, TERM_HISTORY_LINES);
         let (tw, th) = term.pixel_size();
         let mon = TextGrid::new(MON_COLS, MON_ROWS);
         let (mw, mh) = mon.pixel_size();
@@ -976,7 +983,7 @@ impl<H: VirtioHal + Hal, T: Transport + ConfigWrite> Desktop<H, T> {
             b"Ctrl+Alt+R  keyboard resize mode",
             b"Ctrl+Alt+Enter/M/Backspace  max/min/close",
             b"Shift+F10  context menu",
-            b"Alt+Tab    show window switcher",
+            b"Shift+PgUp/PgDn, wheel  terminal history",
             b"F6/Arrows/Tab  keyboard taskbar navigation",
             b"Space/Enter  activate taskbar selection",
             b"1-9  select a start-menu command",
@@ -2181,6 +2188,10 @@ impl<H: VirtioHal + Hal, T: Transport + ConfigWrite> Desktop<H, T> {
                 }
             }
         }
+        if batch.wheel != 0 && matches!(self.wm.window_at(&self.comp, px, py), Some((WINDOW, ..))) {
+            self.term
+                .scroll_view(batch.wheel.saturating_mul(WHEEL_ROWS));
+        }
         if let Some((Button::Left, down)) = batch.button {
             if down {
                 if self.comp.is_visible(SWITCHER) == Some(true) {
@@ -2290,6 +2301,8 @@ impl<H: VirtioHal + Hal, T: Transport + ConfigWrite> Desktop<H, T> {
         // that never frees is a leak with a nicer name. The storm suite holds this claim.
         while let Ok(Some(e)) = self.comp.pop_input(WINDOW, tok) {
             if let EventKind::Key(b) = e.kind {
+                // Typing returns the view to the live screen, echoed or not (ADR-322).
+                self.term.scroll_to_bottom();
                 if self.term_input.len() < TERM_INPUT_CAP {
                     self.term_input.push_back(b);
                 } else {
@@ -2589,7 +2602,27 @@ impl<H: VirtioHal + Hal, T: Transport + ConfigWrite> Desktop<H, T> {
         } else {
             None
         };
-        if taskbar_enter {
+        // Shift+PageUp/PageDown walk the terminal's history while it holds focus (ADR-322).
+        let history_page = if ev.ty == vinput::EV_KEY
+            && matches!(ev.value, 1 | 2)
+            && shift
+            && !ctrl
+            && !alt
+            && self.comp.focus() == Some(WINDOW)
+        {
+            match ev.code {
+                KEY_PAGEUP => Some(1),
+                KEY_PAGEDOWN => Some(-1),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(way) = history_page {
+            let page = self.term.rows().saturating_sub(1).max(1) as i32;
+            self.term.scroll_view(way * page);
+            let _ = self.kb_dec.feed(ev);
+        } else if taskbar_enter {
             if self.taskbar_keyboard_target.is_some() {
                 let current = self.taskbar_keyboard_target.unwrap_or(1);
                 self.taskbar_keyboard_target = Some(if shift {
@@ -2949,7 +2982,8 @@ impl<H: VirtioHal + Hal, T: Transport + ConfigWrite> Desktop<H, T> {
     }
 
     pub fn term_write(&mut self, bytes: &[u8]) {
-        if !self.wm.is_open(WINDOW) {
+        // A closed window can be reopened with its text, so a logout reaches it too (ADR-322).
+        if !self.wm.is_open(WINDOW) && bytes != crate::textgrid::FORGET.as_bytes() {
             return;
         }
         self.term.write(bytes);
@@ -3061,7 +3095,7 @@ mod tests {
             b"Ctrl+Alt+R  keyboard resize mode",
             b"Ctrl+Alt+Enter/M/Backspace  max/min/close",
             b"Shift+F10  context menu",
-            b"Alt+Tab    show window switcher",
+            b"Shift+PgUp/PgDn, wheel  terminal history",
             b"F6/Arrows/Tab  keyboard taskbar navigation",
             b"Space/Enter  activate taskbar selection",
             b"1-9  select a start-menu command",

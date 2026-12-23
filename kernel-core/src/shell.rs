@@ -5053,6 +5053,10 @@ impl Session {
                     fs.read(dev, crate::login::RECORD),
                     Err(crate::fs::FsError::NotFound)
                 );
+                // Nothing this session printed stays for whoever comes next (ADR-322).
+                if self.auth.locked {
+                    out(crate::textgrid::FORGET);
+                }
                 say(
                     out,
                     if self.auth.locked {

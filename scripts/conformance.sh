@@ -321,6 +321,9 @@ CONTRACT=(
   "textgrid: a newline on the last row scrolls exactly one row"
   "textgrid: rendering is pixel-exact - solid title band, glyph bits at the cell, blank elsewhere"
   "textgrid: title-bar lifecycle controls are painted in exact manager hit-test slots"
+  "textgrid: scrolled-off rows are kept in a fixed ring, scrolled back to and left by output"
+  "textgrid: a resize loses no history and keeps the cursor's row"
+  "textgrid: what a logout prints erases the screen and the history"
 
   # The desktop's shell conventions (ADR-136): the same reachability on every CPU, every persona.
   "persona: the in-house convention reproduces the historic packed panel layout"

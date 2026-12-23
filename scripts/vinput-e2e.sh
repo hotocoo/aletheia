@@ -92,7 +92,7 @@ qemu-system-x86_64 -machine q35 -m 256 -cpu qemu64,+smep -display none -S "${QEM
   -drive if=pflash,format=raw,unit=0,readonly=on,file="$OVMF_CODE_PATH" \
   -drive if=pflash,format=raw,unit=1,file="$VARS" \
   -drive if=none,id=boot,format=raw,file="$IMG" -device ide-hd,drive=boot,bus=ide.0,bootindex=0 \
-  -device virtio-gpu-pci,disable-legacy=on,xres=640,yres=240 \
+  -device virtio-gpu-pci,id=gpu0,disable-legacy=on,xres=640,yres=240 \
   -device virtio-keyboard-pci \
   -device virtio-tablet-pci \
   -chardev "socket,id=ser0,path=$SER,server=on,wait=off" \
@@ -333,6 +333,53 @@ press(['ret'])
 wait_for('commands:', timeout=30)
 answered = 'commands:' in log_text()[mark:]
 check(answered, 'keyboard: `help` typed on the virtio keyboard was answered by the console')
+
+# Scrollback (ADR-322): `help` pushed rows off the terminal's top. Shift+PageUp and the wheel
+# bring them back onto the DISPLAY, and Shift+PageDown, the wheel or typing return the view.
+# Only the terminal's rectangle is compared; the monitor beside it repaints on its own.
+def term_px():
+    path = log_path + '.scroll.ppm'
+    # The machine also has a VGA adapter, which a screendump with no device named would read.
+    r = cmd({'execute': 'screendump', 'arguments': {'filename': path, 'device': 'gpu0'}})
+    head = open(path, 'rb').read().split(b'\n', 3)
+    assert 'error' not in r and head[1] == b'%d %d' % (SCAN_W, SCAN_H), (r, head[:3])
+    px = head[3]
+    return b''.join(px[(y * SCAN_W + 300) * 3:(y * SCAN_W + 620) * 3] for y in range(70, 166))
+def shows(pred):
+    end = time.time() + 20
+    while time.time() < end:
+        if pred(term_px()):
+            return True
+        time.sleep(0.2)
+    return False
+def wheel(way):
+    pointer([{'type': 'btn', 'data': {'button': 'wheel-' + way, 'down': True}}])
+    pointer([{'type': 'btn', 'data': {'button': 'wheel-' + way, 'down': False}}])
+def settled():
+    # The console may still be printing on a loaded host: two equal looks a second apart.
+    end = time.time() + 60
+    last = term_px()
+    while time.time() < end:
+        time.sleep(1.0)
+        now = term_px()
+        if now == last and log_text().rstrip().endswith('aletheia>'):
+            break
+        last = now
+    return last
+bottom = settled()
+press(['shift', 'pgup'])
+check(shows(lambda p: p != bottom), 'scrollback: Shift+PageUp shows rows that scrolled off')
+press(['shift', 'pgdn'])
+check(shows(lambda p: p == bottom), 'scrollback: Shift+PageDown returns to the bottom')
+wheel('up')
+check(shows(lambda p: p != bottom), 'scrollback: the wheel over the terminal scrolls back')
+wheel('down')
+check(shows(lambda p: p == bottom), 'scrollback: the wheel down returns to the bottom')
+press(['shift', 'pgup'])
+shows(lambda p: p != bottom)
+press(['x'])
+press(['backspace'])
+check(shows(lambda p: p == bottom), 'scrollback: typing returns the view to the bottom')
 
 # Ctrl-C from the virtio keyboard ends a blocking run started in the terminal window (ADR-303).
 # `draw nap` only sleeps, so nothing but the chord ends it inside the wait. Each key waits for its

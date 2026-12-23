@@ -104,6 +104,7 @@ pub const EV_KEY: u16 = 1;
 pub const EV_REL: u16 = 2;
 pub const REL_X: u16 = 0;
 pub const REL_Y: u16 = 1;
+pub const REL_WHEEL: u16 = 8;
 /// Event type 3: an absolute axis sample.
 pub const EV_ABS: u16 = 3;
 /// Axis 0 / axis 1: the pointing device's X / Y.
@@ -815,6 +816,8 @@ pub enum Button {
 pub struct PointerBatch {
     pub move_to: Option<(u32, u32)>,
     pub button: Option<(Button, bool)>,
+    /// Wheel notches, positive away from the person (ADR-322).
+    pub wheel: i32,
 }
 
 /// The pointer decoder. Axis ranges come from the DEVICE's absinfo config (read at bring-up,
@@ -830,6 +833,7 @@ pub struct PointerDecoder {
     pend_btn: Option<(Button, bool)>,
     /// Movement of a relative pointer (a mouse) waiting for its batch end.
     rel: (i32, i32),
+    pend_wheel: i32,
     unknown: u64,
 }
 
@@ -844,6 +848,7 @@ impl PointerDecoder {
             pend: (None, None),
             pend_btn: None,
             rel: (0, 0),
+            pend_wheel: 0,
             unknown: 0,
         }
     }
@@ -870,10 +875,12 @@ impl PointerDecoder {
     pub fn feed_from(&mut self, ev: RawEvent, at: (u32, u32)) -> PointerBatch {
         match ev.ty {
             EV_REL => {
-                // The value is a signed count in two's complement.
+                // The value is a signed count in two's complement; saturating, so a hostile device
+                // cannot overflow it.
                 match ev.code {
                     REL_X => self.rel.0 = self.rel.0.saturating_add(ev.value as i32),
                     REL_Y => self.rel.1 = self.rel.1.saturating_add(ev.value as i32),
+                    REL_WHEEL => self.pend_wheel = self.pend_wheel.saturating_add(ev.value as i32),
                     _ => self.unknown += 1,
                 }
                 PointerBatch::default()
@@ -924,6 +931,7 @@ impl PointerDecoder {
                 PointerBatch {
                     move_to,
                     button: self.pend_btn.take(),
+                    wheel: core::mem::take(&mut self.pend_wheel),
                 }
             }
             _ => {

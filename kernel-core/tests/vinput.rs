@@ -232,7 +232,8 @@ fn pointer_batches_commit_on_syn_and_refuse_half_batches() {
         d.feed(ev(EV_SYN, 0, 0)),
         PointerBatch {
             move_to: None,
-            button: None
+            button: None,
+            wheel: 0,
         },
         "nothing was committed — but the half batch is counted"
     );
@@ -250,6 +251,7 @@ fn pointer_batches_commit_on_syn_and_refuse_half_batches() {
         PointerBatch {
             move_to: Some((d.map(2560, AXIS, W), d.map(1707, AXIS, H))),
             button: Some((Button::Left, true)),
+            wheel: 0,
         }
     );
     // The pending state is CONSUMED by the commit: a second SYN commits nothing.

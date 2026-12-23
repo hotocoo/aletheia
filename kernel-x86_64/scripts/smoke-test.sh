@@ -148,7 +148,7 @@ if [ "$RC" -eq 33 ] \
    && grep -qF '[desktop] RECOVERY: display lost and recovered, live desktop' "$LOG" \
    && grep -q 'ALL 13 INPUT-ROUTING INVARIANTS HOLD' "$LOG" \
    && grep -q 'ALL 10 INPUT-HARDWARE INVARIANTS HOLD' "$LOG" \
-   && grep -q 'ALL 7 TEXT-GRID INVARIANTS HOLD' "$LOG" \
+   && grep -q 'ALL 10 TEXT-GRID INVARIANTS HOLD' "$LOG" \
    && grep -q 'ALL 14 WINDOW-MANAGER INVARIANTS HOLD' "$LOG" \
    && grep -q 'ALL 6 WINDOW-STORM INVARIANTS HOLD' "$LOG" \
    && grep -q 'ALL 5 SCHEDULER-STORM INVARIANTS HOLD' "$LOG" \
@@ -199,7 +199,7 @@ if [ "$RC" -eq 33 ] \
   # the boot, or a count changing without the gate being told. Extra families fail too.
   # shellcheck disable=SC1091
   source "$HERE/../scripts/lib-markers.sh"
-  X86_EXPECTED="ahci=36 bench=12 browser=9 cap=14 clock=7 compose=8 compositor=14 conring=10 content=8 policy=8 console=59 dma=9 ${DMAP} dns=9 e1000=6 e1000e=6 hda=7 ed25519=8 edid=5 kheap=5 entropy=7 fbcon=6 fs=17 fsstorm=5 lethe=12 lethed=15 linebuf=4 shellstorm=5 gpu=14 hkdf=9 http=8 infer=18 input=13 iommu=9 keys=12 mlrisk-stress=8 mlrisk=22 mlsched=17 mm=22 nvme=35 net=10 netguard=10 persist=10 persona=8 filepanel=13 pm=14 ps2=5 reclaim=11 anomaly=7 selftest=13 sha512=5 smp=23 soak=12 tcp=9 tcpconn=25 tcpnet=12 textgrid=7 tlsclient=8 tlshandshake=12 tlsrecord=9 trust=9 schedstorm=5 wm=14 wmstorm=6 usermode=82 vault=14 vinput=10 virtio=25 x25519=7 x509=9 vm=72 xhci=7"
+  X86_EXPECTED="ahci=36 bench=12 browser=9 cap=14 clock=7 compose=8 compositor=14 conring=10 content=8 policy=8 console=59 dma=9 ${DMAP} dns=9 e1000=6 e1000e=6 hda=7 ed25519=8 edid=5 kheap=5 entropy=7 fbcon=6 fs=17 fsstorm=5 lethe=12 lethed=15 linebuf=4 shellstorm=5 gpu=14 hkdf=9 http=8 infer=18 input=13 iommu=9 keys=12 mlrisk-stress=8 mlrisk=22 mlsched=17 mm=22 nvme=35 net=10 netguard=10 persist=10 persona=8 filepanel=13 pm=14 ps2=5 reclaim=11 anomaly=7 selftest=13 sha512=5 smp=23 soak=12 tcp=9 tcpconn=25 tcpnet=12 textgrid=10 tlsclient=8 tlshandshake=12 tlsrecord=9 trust=9 schedstorm=5 wm=14 wmstorm=6 usermode=82 vault=14 vinput=10 virtio=25 x25519=7 x509=9 vm=72 xhci=7"
   if ! markers_assert "$X86_EXPECTED" < "$LOG"; then
     echo "SMOKE TEST: FAIL (structured marker map)"
     exit 1

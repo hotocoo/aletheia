@@ -1672,7 +1672,11 @@ fn accounts_lock_the_console_and_never_show_a_password() {
         3,
         "{log}"
     );
-    assert!(log.contains("logged out; this console is locked"), "{log}");
+    // The logout tells the terminal to forget before it says so (ADR-322).
+    assert!(
+        log.contains("\x1b[3Jlogged out; this console is locked"),
+        "{log:?}"
+    );
     assert!(
         log.ends_with("this console is locked: `login NAME`\r\naletheia> "),
         "{log:?}"

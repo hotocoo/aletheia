@@ -143,6 +143,40 @@ eventually(lambda o: 'cursor: (320, 120) shown' in o, 'the pointer move')
 send([{'type':'btn','data':{'button':'left','down':True}}]); send([{'type':'btn','data':{'button':'left','down':False}}])
 eventually(lambda o: re.search(r'focus: surface \d+ \(0 queued\)',o) is not None, 'the click')
 keys('help\n'); assert wait('commands:',30)
+# Scrollback (ADR-322): `help` pushed rows off the terminal's top. Shift+PageUp and the wheel
+# bring them back onto the DISPLAY; going down or typing returns the view to the bottom.
+def term_px():
+    r=qcmd({'execute':'screendump','arguments':{'filename':shot+'.scroll'}})
+    if 'error' in r: raise RuntimeError(r['error'])
+    px=open(shot+'.scroll','rb').read().split(b'\n',3)[3]
+    return b''.join(px[(y*640+300)*3:(y*640+620)*3] for y in range(70,166))
+def shows(pred, why):
+    end=time.time()+20
+    while time.time()<end:
+        if pred(term_px()): return
+        time.sleep(.2)
+    raise RuntimeError('scrollback: '+why)
+def combo(ks):
+    send([{'type':'key','data':{'down':True,'key':{'type':'qcode','data':k}}} for k in ks])
+    send([{'type':'key','data':{'down':False,'key':{'type':'qcode','data':k}}} for k in reversed(ks)])
+def wheel(way):
+    for down in (True,False): send([{'type':'btn','data':{'button':'wheel-'+way,'down':down}}])
+def settled():
+    # The console may still be printing on a loaded host: two equal looks a second apart.
+    end=time.time()+60; last=term_px()
+    while time.time()<end:
+        time.sleep(1); now=term_px()
+        if now==last and txt().rstrip().endswith('aletheia>'): break
+        last=now
+    return last
+bottom=settled()
+combo(['shift','pgup']); shows(lambda p: p!=bottom, 'Shift+PageUp showed nothing new')
+combo(['shift','pgdn']); shows(lambda p: p==bottom, 'Shift+PageDown did not return to the bottom')
+wheel('up'); shows(lambda p: p!=bottom, 'the wheel did not scroll back')
+wheel('down'); shows(lambda p: p==bottom, 'the wheel down did not return')
+combo(['shift','pgup']); shows(lambda p: p!=bottom, 'the second Shift+PageUp')
+key('x'); key('backspace'); shows(lambda p: p==bottom, 'typing did not return the view')
+print('terminal scrollback: PASS')
 # Ctrl-C from the virtio keyboard ends a blocking run started in the terminal window (ADR-303).
 # `draw nap` only sleeps, so nothing but the chord ends it inside the wait.
 # Each key waits for its echo: a burst longer than the device's queue is dropped by the device.
