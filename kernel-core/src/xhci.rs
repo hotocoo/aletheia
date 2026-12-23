@@ -128,10 +128,16 @@ pub const TRB_TRANSFER_EVENT: u32 = 32;
 pub const TRB_COMMAND_COMPLETION: u32 = 33;
 pub const TRB_PORT_STATUS_CHANGE: u32 = 34;
 
+/// CRCR Command Abort (§5.4.5).
+const CRCR_CA: u32 = 1 << 2;
+/// CRCR Command Ring Running.
+const CRCR_CRR: u32 = 1 << 3;
+
 /// Completion codes (§6.4.5).
 pub const CC_SUCCESS: u8 = 1;
 pub const CC_STALL: u8 = 6;
 pub const CC_SHORT_PACKET: u8 = 13;
+pub const CC_COMMAND_RING_STOPPED: u8 = 24;
 
 // --- Contexts (§6.2) -----------------------------------------------------------------------------
 const SLOT_STATE_ADDRESSED: u32 = 2;
@@ -209,6 +215,13 @@ const PROTOCOL_MOUSE: u8 = 2;
 
 /// Time budget for one command or control transfer, and for each reset/run wait.
 pub const BUDGET_NS: u64 = 2_000_000_000;
+/// Time budget for one command or request while the boot looks for a keyboard: what USB 2.0
+/// §9.2.6.4 gives a request's first data. A slower device is picked up by the console's polling.
+pub const BOOT_REQUEST_BUDGET_NS: u64 = 500_000_000;
+/// Time the whole boot search may take, all devices together (ADR-331): no device, however many
+/// there are or whatever they answer, holds the boot longer. What is not reached is left to the
+/// console's polling.
+pub const BOOT_SEARCH_BUDGET_NS: u64 = 5_000_000_000;
 /// How long a port must be quiet before the device on it is enumerated: the connect debounce
 /// interval of USB 2.0 §7.1.7.3 (TATTDB). A port that never settles is never enumerated.
 pub const DEBOUNCE_NS: u64 = 100_000_000;
@@ -462,6 +475,9 @@ pub struct Xhci<H: VirtioHal, R: NvmeRegs> {
     evt_cycle: bool,
     dma: DmaRegistry,
     budget_ns: u64,
+    /// The clock time every wait ends at, whatever its own budget; `u64::MAX` outside the boot
+    /// search.
+    until_ns: u64,
     port_events: u64,
     /// A Port Status Change event was seen and the ports have not been read since.
     rescan: bool,
@@ -475,8 +491,8 @@ pub struct Xhci<H: VirtioHal, R: NvmeRegs> {
     /// One per bank.
     slot: [u8; BANKS],
     hub: Option<Hub>,
-    /// The first hub, or device behind one, the boot search passed over, for the operator.
-    passed: Option<UsbNotice>,
+    /// The devices the boot search let go, for the operator: the first few.
+    passed: [Option<UsbNotice>; NOTICES],
     /// Root ports whose device said it is a hub. A keyboard leaving does not send us to them: a
     /// spare hub would take the place of the one the keyboard was behind.
     hubs_seen: [bool; 256],
@@ -553,13 +569,14 @@ impl<H: VirtioHal, R: NvmeRegs> Xhci<H, R> {
             evt_cycle: true,
             dma: DmaRegistry::new(),
             budget_ns: BUDGET_NS,
+            until_ns: u64::MAX,
             port_events: 0,
             rescan: false,
             frames: [[0; 5]; BANKS],
             bulk: [0; 2],
             slot: [0; BANKS],
             hub: None,
-            passed: None,
+            passed: [None; NOTICES],
             hubs_seen: [false; 256],
             watch: [(0, 0); BANKS],
             held: [None; BANKS],
@@ -655,12 +672,18 @@ impl<H: VirtioHal, R: NvmeRegs> Xhci<H, R> {
     fn wait_op(&self, reg: usize, mask: u32, want: u32) -> Result<(), XhciError> {
         let started = H::now_ns();
         while self.opr(reg) & mask != want {
-            if H::now_ns().wrapping_sub(started) > self.budget_ns {
+            if self.expired(started) {
                 return Err(XhciError::Timeout);
             }
             core::hint::spin_loop();
         }
         Ok(())
+    }
+
+    /// Whether a wait that began at `started` is over.
+    fn expired(&self, started: u64) -> bool {
+        let now = H::now_ns();
+        now.wrapping_sub(started) > self.budget_ns || now >= self.until_ns
     }
 
     fn check_addr(&self, a: usize) -> Result<(), XhciError> {
@@ -779,7 +802,7 @@ impl<H: VirtioHal, R: NvmeRegs> Xhci<H, R> {
                     core::hint::spin_loop();
                 }
             }
-            if H::now_ns().wrapping_sub(started) > self.budget_ns {
+            if self.expired(started) {
                 return Err(XhciError::Timeout);
             }
         }
@@ -833,11 +856,30 @@ impl<H: VirtioHal, R: NvmeRegs> Xhci<H, R> {
         Ok(())
     }
 
-    /// Issue one command and wait for the completion that names it.
+    /// Issue one command and wait for the completion that names it. A command is the
+    /// controller's work, which the boot search's clock never cuts: only Address Device waits on
+    /// the device, and keeps the request's budget.
     unsafe fn command(&mut self, param: u64, control: u32) -> Result<Trb, XhciError> {
+        let (budget, until) = (self.budget_ns, self.until_ns);
+        self.until_ns = u64::MAX;
+        if (control >> 10) & 0x3F != TRB_ADDRESS_DEVICE {
+            self.budget_ns = budget.max(BUDGET_NS);
+        }
+        let done = self.issue(param, control);
+        (self.budget_ns, self.until_ns) = (budget, until);
+        done
+    }
+
+    unsafe fn issue(&mut self, param: u64, control: u32) -> Result<Trb, XhciError> {
         let at = self.cmd.push::<H>(param, 0, control);
         self.ring_doorbell(0, 0);
-        let ev = self.wait_event(TRB_COMMAND_COMPLETION)?;
+        let ev = match self.wait_event(TRB_COMMAND_COMPLETION) {
+            Err(XhciError::Timeout) => {
+                self.abort_command()?;
+                return Err(XhciError::Timeout);
+            }
+            ev => ev?,
+        };
         if ev.param != at {
             return Err(XhciError::Unexpected);
         }
@@ -845,6 +887,26 @@ impl<H: VirtioHal, R: NvmeRegs> Xhci<H, R> {
             return Err(XhciError::Command(ev.code()));
         }
         Ok(ev)
+    }
+
+    /// A command a device left unanswered (Address Device waits for it) still holds the command
+    /// ring: abort it (§4.6.1.2), so that the next command runs. A controller that does not stop
+    /// its ring has failed.
+    fn abort_command(&mut self) -> Result<(), XhciError> {
+        // With the ring not running, the write would be taken as a new ring pointer.
+        if self.opr(OP_CRCR) & CRCR_CRR == 0 {
+            return Err(XhciError::ControllerError);
+        }
+        self.budget_ns = self.budget_ns.max(BUDGET_NS);
+        self.opw(OP_CRCR, CRCR_CA);
+        loop {
+            match self.wait_event(TRB_COMMAND_COMPLETION) {
+                // The aborted command's own completion comes first.
+                Ok(ev) if ev.code() != CC_COMMAND_RING_STOPPED => {}
+                Ok(_) => return Ok(()),
+                Err(_) => return Err(XhciError::ControllerError),
+            }
+        }
     }
 
     /// Context `i` of a context frame (input contexts count the Input Control Context as 0).
@@ -1401,7 +1463,8 @@ impl<H: VirtioHal, R: NvmeRegs> Xhci<H, R> {
             self.hub_set(&mut dev, RT_PORT_OUT, REQ_SET_FEATURE, PORT_POWER, port)
                 .map_err(configure)?;
         }
-        pause::<H>(power_ns);
+        // The hub names this wait: the boot search's clock bounds it.
+        pause::<H>(power_ns.min(self.until_ns.saturating_sub(H::now_ns())));
         // The hub moves to its own bank, leaving the device bank free for what is behind it.
         self.frames.swap(DEV, HUB);
         self.slot.swap(DEV, HUB);
@@ -1531,7 +1594,7 @@ impl<H: VirtioHal, R: NvmeRegs> Xhci<H, R> {
             if change & HUB_C_RESET != 0 {
                 break status;
             }
-            if H::now_ns().wrapping_sub(started) > self.budget_ns {
+            if self.expired(started) {
                 return Err(XhciError::Timeout);
             }
         };
@@ -1561,16 +1624,18 @@ impl<H: VirtioHal, R: NvmeRegs> Xhci<H, R> {
         hub.settle = [0; HUB_MAX_PORTS as usize];
         pause::<H>(DEBOUNCE_NS);
         for port in (1..=ports).filter(|p| connected & 1 << p != 0) {
+            if H::now_ns() >= self.until_ns {
+                break;
+            }
             match self.try_hub_port(port, KEYBOARD_ONLY) {
                 Ok(found) => return Ok(found.hid()),
                 Err((stage, e)) => {
                     self.release_bank(DEV)
                         .map_err(|e| (BindStage::Address, e))?;
-                    // The controller's lie, not the hub's.
-                    if e == XhciError::Unexpected {
+                    if controller_fault(e) {
                         return Err((stage, e));
                     }
-                    if e != XhciError::NotKeyboard {
+                    if !passed_over(e) || e == XhciError::HubTier {
                         self.pass_over(root, port, stage, e);
                     }
                     // A hub that no longer answers is not held.
@@ -1593,32 +1658,49 @@ impl<H: VirtioHal, R: NvmeRegs> Xhci<H, R> {
         answers
     }
 
-    /// Name what the boot search passed over; the first one is kept.
+    /// Name what the boot search passed over.
     fn pass_over(&mut self, port: u8, hub_port: u8, stage: BindStage, error: XhciError) {
-        self.passed.get_or_insert(UsbNotice::GaveUp {
-            port,
-            hub_port,
-            stage,
-            error,
-        });
+        if let Some(free) = self.passed.iter_mut().find(|n| n.is_none()) {
+            *free = Some(UsbNotice::GaveUp {
+                port,
+                hub_port,
+                stage,
+                error,
+            });
+        }
     }
 
     /// Try each connected root port in turn and configure the first HID boot keyboard found. A
     /// device that is not a boot keyboard (a mouse, a hub, a disk) is passed over, not failed:
-    /// this runs on machines that are not gates (ADR-228). One that refuses is released and does
-    /// not stop the search. `Ok(None)` = no keyboard connected; an error names the first stage
-    /// that refused, when no later port held a keyboard.
+    /// this runs on machines that are not gates (ADR-228). One that refuses is released, named and
+    /// does not stop the search, which ends after [`BOOT_SEARCH_BUDGET_NS`] (ADR-331). `Ok(None)`
+    /// = no keyboard found; an error is the controller's own failure, never a device's.
     /// The first hub is held, and the ports behind it are searched.
     ///
     /// # Safety
     /// The controller must be running (after [`Self::init`]).
     pub unsafe fn bind_keyboard(&mut self) -> Result<Option<Keyboard>, (BindStage, XhciError)> {
-        let mut refused = None;
+        let budget = self.budget_ns;
+        self.budget_ns = budget.min(BOOT_REQUEST_BUDGET_NS);
+        self.until_ns = H::now_ns().saturating_add(BOOT_SEARCH_BUDGET_NS);
+        let found = self.search();
+        (self.budget_ns, self.until_ns) = (budget, u64::MAX);
+        if self.opr(OP_USBSTS) & (USBSTS_HCH | USBSTS_HSE | USBSTS_HCE) != 0 {
+            return Err((BindStage::Address, XhciError::ControllerError));
+        }
+        found
+    }
+
+    unsafe fn search(&mut self) -> Result<Option<Keyboard>, (BindStage, XhciError)> {
         // The last hub that was set up and had no keyboard.
         let mut spare = None;
         for port in 1..=self.max_ports() {
             if self.portsc(port) & PORTSC_CCS == 0 {
                 continue;
+            }
+            if H::now_ns() >= self.until_ns {
+                self.pass_over(port, 0, BindStage::Address, XhciError::Timeout);
+                break;
             }
             let mut is_hub = false;
             let found = match self.open_port(port, true, &mut is_hub, KEYBOARD_ONLY) {
@@ -1631,31 +1713,35 @@ impl<H: VirtioHal, R: NvmeRegs> Xhci<H, R> {
                 Err((stage, e)) => {
                     self.release_bank(DEV)
                         .map_err(|e| (BindStage::Address, e))?;
-                    // A hub never fails the boot: such a machine booted before hubs were
-                    // driven.
-                    if is_hub && e != XhciError::Unexpected {
+                    if controller_fault(e) {
+                        return Err((stage, e));
+                    }
+                    if is_hub || !passed_over(e) {
                         self.pass_over(port, 0, stage, e);
-                    } else if !passed_over(e) {
-                        refused.get_or_insert((stage, e));
                     }
                 }
             }
         }
         // A spare hub given up for one that then failed is set up again, to see a later plug.
+        let spare = spare.filter(|_| H::now_ns() < self.until_ns);
         if let (None, Some(port)) = (&self.hub, spare) {
             match self.open_port(port, true, &mut false, KEYBOARD_ONLY) {
                 // The hub was swapped for a keyboard meanwhile.
                 Ok(Found::Hid(kb)) => return Ok(Some(kb)),
                 Ok(_) => {}
-                Err(_) => self
-                    .release_bank(DEV)
-                    .map_err(|e| (BindStage::Address, e))?,
+                Err((stage, e)) => {
+                    if controller_fault(e) {
+                        return Err((stage, e));
+                    }
+                    self.release_bank(DEV)
+                        .map_err(|e| (BindStage::Address, e))?
+                }
             }
             if let Some(hub) = self.hub.as_mut() {
                 hub.settle = [0; HUB_MAX_PORTS as usize];
             }
         }
-        refused.map_or(Ok(None), Err)
+        Ok(None)
     }
 
     /// Stop the controller and reset it, so nothing it was told about is touched after this
@@ -1692,6 +1778,17 @@ fn passed_over(e: XhciError) -> bool {
             | XhciError::HubTier
             | XhciError::SecondHub
             | XhciError::UnsupportedHub
+    )
+}
+
+/// The controller's or the driver's own failure, as opposed to what a device did (ADR-331).
+fn controller_fault(e: XhciError) -> bool {
+    matches!(
+        e,
+        XhciError::Unexpected
+            | XhciError::Memory
+            | XhciError::Addressing
+            | XhciError::ControllerError
     )
 }
 
@@ -1806,7 +1903,9 @@ fn parse_interrupt_in(
                 if let Some(interface) = kbd_iface {
                     if d[2] & 0x80 != 0 && d[3] & 0x3 == 3 {
                         let max_packet = u16::from_le_bytes([d[4], d[5]]) & 0x7FF;
-                        if max_packet == 0 {
+                        // Endpoint 0 is the control endpoint: configured as this one it would
+                        // overwrite EP0's context.
+                        if max_packet == 0 || d[2] & 0x0F == 0 {
                             return Err(XhciError::Descriptor);
                         }
                         return Ok(Some(BootKeyboardDesc {
@@ -1960,9 +2059,9 @@ impl BootMouse {
 }
 
 /// The boot invariant suite over a real controller (REQ-DRV-012): bring-up, the DMA gate, one
-/// keyboard enumerated and configured, an idle keyboard types nothing, and the controller halts
-/// clean. `Ok(0)` when no USB keyboard is connected: a controller with nothing on it is a named
-/// skip after bring-up, not a failure (ADR-228). Returns the number of invariants proved, or
+/// keyboard enumerated and configured, polling it raises no controller fault, and the controller
+/// halts clean. `Ok(0)` when no USB keyboard is found: a controller with nothing on it, or only
+/// devices that were refused, is a named skip after bring-up, not a failure (ADR-228, ADR-331). Returns the number of invariants proved, or
 /// `(index, name)` of the first failure.
 ///
 /// # Safety
@@ -1996,7 +2095,7 @@ pub unsafe fn device_suite<H: VirtioHal, R: NvmeRegs, F: FnMut(usize, bool, &str
         x.dma_gate_refuses_unregistered()
     );
     let bound = x.bind_keyboard();
-    if let Some(passed) = x.passed.take() {
+    for passed in x.passed.iter_mut().filter_map(Option::take) {
         log(n, true, &alloc::format!("xhci: passed over, {passed}"));
     }
     if matches!(bound, Ok(None)) {
@@ -2017,7 +2116,8 @@ pub unsafe fn device_suite<H: VirtioHal, R: NvmeRegs, F: FnMut(usize, bool, &str
     let Ok(Some(mut kb)) = bound else {
         unreachable!()
     };
-    // An idle keyboard: whatever arrives in 20 ms must type nothing.
+    // What the keyboard sends in 20 ms is its own business (a held key, a hostile device): it is
+    // decoded and dropped. Only the controller may fail this.
     let mut typed = Vec::new();
     let mut decoder = BootKeyboard::new();
     let mut clean = true;
@@ -2026,12 +2126,21 @@ pub unsafe fn device_suite<H: VirtioHal, R: NvmeRegs, F: FnMut(usize, bool, &str
         match x.poll_report(&mut kb) {
             Ok(Some(r)) => decoder.feed(&r, &mut typed),
             Ok(None) => core::hint::spin_loop(),
-            Err(_) => clean = false,
+            Err(e) if controller_fault(e) => clean = false,
+            // The device's doing: named, and the console's polling lets it go.
+            Err(e) => {
+                log(
+                    n,
+                    true,
+                    &alloc::format!("xhci: the keyboard failed a report ({e:?})"),
+                );
+                break;
+            }
         }
     }
     check!(
-        "xhci: an idle keyboard types nothing",
-        clean && typed.is_empty()
+        "xhci: polling the keyboard raises no controller fault",
+        clean
     );
     check!(
         "xhci: the controller halts and resets, leaving nothing in flight",
@@ -2206,7 +2315,7 @@ impl<H: VirtioHal, R: NvmeRegs> KeyboardInput<H, R> {
         // Whatever changed while nobody was looking is read on the first poll.
         x.rescan = true;
         let mut notices = VecDeque::with_capacity(NOTICES);
-        notices.extend(x.passed.take());
+        notices.extend(x.passed.iter_mut().filter_map(Option::take));
         let settle = alloc::vec![0; x.max_ports() as usize];
         let mut input = KeyboardInput {
             x,
@@ -2292,9 +2401,6 @@ impl<H: VirtioHal, R: NvmeRegs> KeyboardInput<H, R> {
                         Err(e) => return self.fail(e),
                     }
                 }
-                // The stick has nothing queued between operations; whatever it says is dropped.
-                (TRB_TRANSFER_EVENT, _)
-                    if self.stick.as_ref().is_some_and(|s| s.dev.slot == ev.slot()) => {}
                 // A late failure for a device already released.
                 (TRB_TRANSFER_EVENT, _) if !matches!(ev.code(), CC_SUCCESS | CC_SHORT_PACKET) => {}
                 _ => return self.fail(XhciError::Unexpected),

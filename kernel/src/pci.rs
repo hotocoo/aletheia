@@ -547,7 +547,7 @@ pub fn xhci_selftest() -> Result<u32, (u32, &'static str)> {
     };
     match r {
         Ok(0) => {
-            kprintln!("[xhci] nothing connected (skipped)");
+            kprintln!("[xhci] no boot keyboard found (skipped)");
             Ok(0)
         }
         Ok(n) => Ok(n as u32),

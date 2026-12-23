@@ -14,8 +14,9 @@ use kernel_core::xhci::{
     TRB_TRANSFER_EVENT,
 };
 use kernel_core::xhci::{
-    parse_mass_storage, KeyboardInput, StickBlocks, StickError, UsbNotice, IO_BUDGET_NS,
-    PROBE_BUDGET_NS, TRB_RESET_ENDPOINT, TRB_SET_TR_DEQUEUE, TRB_STOP_ENDPOINT,
+    parse_mass_storage, KeyboardInput, StickBlocks, StickError, UsbNotice, BOOT_REQUEST_BUDGET_NS,
+    BOOT_SEARCH_BUDGET_NS, IO_BUDGET_NS, PROBE_BUDGET_NS, TRB_RESET_ENDPOINT, TRB_SET_TR_DEQUEUE,
+    TRB_STOP_ENDPOINT,
 };
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -27,13 +28,25 @@ const PAGE: usize = 4096;
 struct HostHal;
 
 thread_local! {
+    static LATE: RefCell<VecDeque<Late>> = const { RefCell::new(VecDeque::new()) };
     static FRAMES: AtomicU64 = const { AtomicU64::new(0) };
     static CLOCK: AtomicU64 = const { AtomicU64::new(0) };
 }
 
 impl VirtioHal for HostHal {
     fn now_ns() -> u64 {
-        CLOCK.with(|c| c.fetch_add(1_000_000, Ordering::Relaxed))
+        let now = CLOCK.with(|c| c.fetch_add(1_000_000, Ordering::Relaxed));
+        LATE.with(|l| {
+            let mut l = l.borrow_mut();
+            while l.front().is_some_and(|e| e.due <= now) {
+                let e = l.pop_front().unwrap();
+                let t = e.at as usize;
+                wr64(t, e.words.0);
+                wr32(t + 8, e.words.1);
+                wr32(t + 12, e.words.2);
+            }
+        });
+        now
     }
     fn alloc_frame() -> Option<usize> {
         let layout = std::alloc::Layout::from_size_align(PAGE, PAGE).unwrap();
@@ -111,6 +124,66 @@ struct Faults {
     stick_port: Option<usize>,
     /// The device on this hub port is a USB disk.
     stick_child: Option<u32>,
+    /// Devices that misbehave at one step of their enumeration.
+    bad: Vec<(Where, Bad)>,
+    /// The controller never completes a command, nor stops its command ring.
+    cmd_dead: bool,
+    /// The controller raises a host system error as a device's endpoint is configured.
+    dies_at_endpoint: bool,
+    /// Command completions are posted this long after the doorbell, as hardware posts them.
+    command_delay_ns: u64,
+}
+
+/// A completion the controller has not posted yet: when it is due, where, and its words.
+struct Late {
+    due: u64,
+    at: u64,
+    words: (u64, u32, u32),
+}
+
+/// A root port (index) or a port of the hub.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Where {
+    Root(usize),
+    Child(u32),
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Step {
+    PortReset,
+    Address,
+    Desc8,
+    Device,
+    ConfigHead,
+    Config,
+    SetConfig,
+    SetProtocol,
+    Endpoint,
+}
+
+const STEPS: [Step; 9] = [
+    Step::PortReset,
+    Step::Address,
+    Step::Desc8,
+    Step::Device,
+    Step::ConfigHead,
+    Step::Config,
+    Step::SetConfig,
+    Step::SetProtocol,
+    Step::Endpoint,
+];
+
+#[derive(Clone, PartialEq, Debug)]
+enum Bad {
+    Stall(Step),
+    /// Never answers.
+    Silent(Step),
+    /// Pulls itself out.
+    Leave(Step),
+    /// Resets itself: the request fails and its port changes.
+    Reset(Step),
+    /// Answers with these bytes.
+    Says(Step, Vec<u8>),
 }
 
 #[derive(Default)]
@@ -189,6 +262,9 @@ struct Sim {
     addressed: Vec<[u32; 3]>,
     configured: Vec<[u32; 3]>,
     stick: Disk,
+    /// The command a silent device holds the command ring with.
+    stuck: Option<u64>,
+    host_error: bool,
 }
 
 const HUB_PORTS: usize = 4;
@@ -231,6 +307,11 @@ impl Sim {
         if f.second_hub {
             s.portsc[HUB2_ROOT] = 1 | 1 << 9 | 1 << 10;
         }
+        for (at, _) in &f.bad {
+            if let Where::Root(i) = *at {
+                s.portsc[i] = 1 | 1 << 9 | 3 << 10;
+            }
+        }
         s.f = f;
         s
     }
@@ -248,9 +329,20 @@ impl Sim {
             return;
         }
         let t = (self.seg + 16 * self.enq as u64) as usize;
-        wr64(t, param);
-        wr32(t + 8, status);
-        wr32(t + 12, control | self.pcs as u32);
+        let kind = (control >> 10) & 0x3F;
+        if self.f.command_delay_ns != 0 && kind == TRB_COMMAND_COMPLETION {
+            LATE.with(|l| {
+                l.borrow_mut().push_back(Late {
+                    due: CLOCK.with(|c| c.load(Ordering::Relaxed)) + self.f.command_delay_ns,
+                    at: t as u64,
+                    words: (param, status, control | self.pcs as u32),
+                })
+            });
+        } else {
+            wr64(t, param);
+            wr32(t + 8, status);
+            wr32(t + 12, control | self.pcs as u32);
+        }
         self.enq += 1;
         if self.enq == self.seg_size {
             self.enq = 0;
@@ -373,7 +465,9 @@ impl Sim {
                 Some(v)
             }
             (0x23, 3) => {
-                let hangs = self.f.hub_reset_hangs;
+                let child = Where::Child(port as u32);
+                let hangs = self.f.hub_reset_hangs
+                    || self.f.bad.contains(&(child, Bad::Silent(Step::PortReset)));
                 let p = &mut self.ports_of(root)[port - 1];
                 if value == 4 && p.0 & 1 != 0 && !hangs {
                     p.0 |= 2;
@@ -448,8 +542,47 @@ impl Sim {
         c
     }
 
+    fn bad_of(&self, n: usize) -> Option<&Bad> {
+        let d = &self.dev[n];
+        let here = if d.route == 0 {
+            Where::Root(d.root)
+        } else {
+            Where::Child(d.route)
+        };
+        self.f.bad.iter().find(|b| b.0 == here).map(|b| &b.1)
+    }
+
+    fn leave(&mut self, n: usize) {
+        match self.dev[n].route {
+            0 => self.unplug(self.dev[n].root),
+            p => self.unplug_child(p as usize),
+        }
+    }
+
+    fn reset_itself(&mut self, n: usize) {
+        if self.dev[n].route == 0 {
+            let i = self.dev[n].root;
+            self.port_change(i, 1 | 3 << 10);
+        }
+    }
+
+    fn abort(&mut self) {
+        if self.f.cmd_dead {
+            return;
+        }
+        // Nothing executing: nothing is aborted and no Command Ring Stopped event is promised.
+        let Some(at) = self.stuck.take() else {
+            return;
+        };
+        self.event(at, 25 << 24, TRB_COMMAND_COMPLETION << 10);
+        self.event(0, 24 << 24, TRB_COMMAND_COMPLETION << 10);
+    }
+
     fn command(&mut self) {
-        while let Some((at, param, _status, control)) = self.cmd.next() {
+        while self.stuck.is_none() {
+            let Some((at, param, _status, control)) = self.cmd.next() else {
+                return;
+            };
             let kind = (control >> 10) & 0x3F;
             self.commands.push(kind);
             let csz = self.csz();
@@ -550,6 +683,34 @@ impl Sim {
                 }
                 _ => code = 5,
             }
+            if self.f.cmd_dead {
+                self.stuck = Some(at);
+                return;
+            }
+            self.host_error |= self.f.dies_at_endpoint && kind == TRB_CONFIGURE_EP;
+            let step = match kind {
+                TRB_ADDRESS_DEVICE => Some(Step::Address),
+                TRB_CONFIGURE_EP => Some(Step::Endpoint),
+                _ => None,
+            };
+            if let Some(step) = step {
+                match self.bad_of(n).cloned() {
+                    Some(Bad::Silent(s)) if s == step => {
+                        self.stuck = Some(at);
+                        return;
+                    }
+                    Some(Bad::Stall(s)) if s == step => code = 4,
+                    Some(Bad::Leave(s)) if s == step => {
+                        self.leave(n);
+                        code = 4;
+                    }
+                    Some(Bad::Reset(s)) if s == step => {
+                        self.reset_itself(n);
+                        code = 4;
+                    }
+                    _ => {}
+                }
+            }
             if self.f.unplug_on_command == Some(kind) {
                 self.f.unplug_on_command = None;
                 self.unplug(self.dev[n.max(slot as usize)].root);
@@ -616,6 +777,43 @@ impl Sim {
                         }
                     }
                     let behind = self.dev[n].route != 0;
+                    let len = u16::from_le_bytes([req[6], req[7]]);
+                    let step = match (rt, rq, value >> 8) {
+                        (0x80, 6, 1) if len == 8 => Some(Step::Desc8),
+                        (0x80, 6, 1) => Some(Step::Device),
+                        (0x80, 6, 2) if len == 9 => Some(Step::ConfigHead),
+                        (0x80, 6, 2) => Some(Step::Config),
+                        (0x00, 9, _) => Some(Step::SetConfig),
+                        (0x21, 0x0B, _) => Some(Step::SetProtocol),
+                        _ => None,
+                    };
+                    let mut says = None;
+                    match (self.bad_of(n).cloned(), step) {
+                        (Some(Bad::Silent(s)), Some(now)) if s == now => {
+                            self.dev[n].data = None;
+                            continue;
+                        }
+                        (Some(Bad::Stall(s)), Some(now)) if s == now => {
+                            self.xfer_event(n, s_at, 0, CC_STALL, 1);
+                            continue;
+                        }
+                        (Some(Bad::Leave(s)), Some(now)) if s == now => {
+                            self.leave(n);
+                            return;
+                        }
+                        (Some(Bad::Reset(s)), Some(now)) if s == now => {
+                            self.reset_itself(n);
+                            self.xfer_event(n, s_at, 0, 4, 1);
+                            continue;
+                        }
+                        (Some(Bad::Says(s, bytes)), Some(now)) if s == now => says = Some(bytes),
+                        _ => {}
+                    }
+                    // A disk that is gone answers nothing.
+                    if self.is_stick(n) && self.stick.gone {
+                        self.dev[n].data = None;
+                        continue;
+                    }
                     let reply: Option<Vec<u8>> = match (rt, rq) {
                         (0x80, 6) => match value >> 8 {
                             1 => {
@@ -654,7 +852,7 @@ impl Sim {
                         _ if hub => self.hub_request(self.dev[n].root, req),
                         _ => None,
                     };
-                    let Some(reply) = reply else {
+                    let Some(reply) = says.or(reply) else {
                         self.xfer_event(n, s_at, 0, CC_STALL, 1);
                         continue;
                     };
@@ -720,6 +918,10 @@ enum Lie {
     /// The data never comes and the class reset is not answered either.
     Dead,
     UnplugOnRead,
+    /// Pulled from its hub port in the middle of a read.
+    PulledOnRead,
+    /// The command wrapper is not taken whole.
+    ShortCommand,
     // Told at probe.
     NotDisk,
     BlockBytes(u32),
@@ -752,6 +954,7 @@ struct Disk {
     attention: bool,
     resets: u32,
     opcodes: Vec<u8>,
+    gone: bool,
 }
 
 impl Default for Disk {
@@ -767,6 +970,7 @@ impl Default for Disk {
             attention: true,
             resets: 0,
             opcodes: vec![],
+            gone: false,
         }
     }
 }
@@ -835,6 +1039,7 @@ impl Sim {
         }
         let is_in = dci == self.dev[n].intr_dci;
         if self.stick.pending.is_some()
+            || self.stick.gone
             || self.f.stick_port.is_some_and(|p| self.portsc[p] & 1 == 0)
         {
             return;
@@ -865,7 +1070,8 @@ impl Sim {
                 assert_eq!(data.len(), 31, "a command wrapper");
                 self.stick_command(&data);
             }
-            return self.xfer_event(n, ptr, 0, CC_SUCCESS, dci);
+            let left = (self.stick.lie == Some(Lie::ShortCommand)) as u32;
+            return self.xfer_event(n, ptr, left, CC_SUCCESS, dci);
         }
         match self.stick.phases.pop_front() {
             Some(Phase::Data(d) | Phase::Status(d)) => {
@@ -969,6 +1175,10 @@ impl Sim {
             }
             Some(Lie::StallData) => (data, status) = (Phase::Stall, csw(tag, len, 0)),
             Some(Lie::Hang | Lie::Late | Lie::Dead) => data = Phase::Hang,
+            Some(Lie::PulledOnRead) => {
+                self.stick.gone = true;
+                return self.unplug_child(self.f.stick_child.unwrap() as usize);
+            }
             Some(Lie::UnplugOnRead) => {
                 let p = self.f.stick_port.unwrap();
                 return self.unplug(p);
@@ -1007,7 +1217,8 @@ impl NvmeRegs for SimRegs {
             0x14 => DB as u32,
             0x18 => RTS as u32,
             _ if op == 0x00 => (s.in_reset as u32) << 1 | s.running as u32,
-            _ if op == 0x04 => !s.running as u32,
+            _ if op == 0x18 => (s.running as u32) << 3,
+            _ if op == 0x04 => !s.running as u32 | (s.host_error as u32) << 2,
             _ if op == 0x08 => {
                 if s.f.page_8k {
                     2
@@ -1037,6 +1248,7 @@ impl NvmeRegs for SimRegs {
                     s.running = v & 1 != 0;
                 }
             }
+            _ if op == 0x18 && v & 4 != 0 && s.running => s.abort(),
             _ if op == 0x18 => s.crcr_lo = v,
             _ if op == 0x1C => {
                 let base = (v as u64) << 32 | (s.crcr_lo as u64 & !0x3F);
@@ -1051,7 +1263,10 @@ impl NvmeRegs for SimRegs {
             _ if (0x400..0x400 + 0x10 * PORTS).contains(&op) && op.is_multiple_of(0x10) => {
                 let i = (op - 0x400) / 0x10;
                 if v & (1 << 4) != 0 {
-                    if s.portsc[i] & 1 != 0 {
+                    let silent =
+                        s.f.bad
+                            .contains(&(Where::Root(i), Bad::Silent(Step::PortReset)));
+                    if s.portsc[i] & 1 != 0 && !silent {
                         s.portsc[i] |= 1 << 1 | 1 << 21;
                         // A reset hub reports whatever is on its ports anew.
                         if s.f.hub.is_some() && i == HUB_ROOT {
@@ -2191,6 +2406,7 @@ fn a_disk_that_lies_stalls_or_hangs_fails_that_read_and_nothing_else() {
         (Lie::ShortData, StickError::Short),
         (Lie::Fails(3), StickError::Failed(3)),
         (Lie::StallData, StickError::Short),
+        (Lie::ShortCommand, StickError::Short),
         (
             Lie::StallCommand,
             StickError::Usb(XhciError::Transfer(CC_STALL)),
@@ -2378,4 +2594,278 @@ fn the_boot_suite_passes_over_a_disk() {
         assert_eq!(n, Ok(want));
         assert_eq!(regs.0.borrow().stick.opcodes, [], "nothing is said to it");
     }
+}
+
+// --- No device fails or stalls the boot (REQ-DRV-036, ADR-331) ----------------------------------
+
+/// The boot search's whole allowance, and the little the slots given back afterwards may add.
+const SEARCH_BOUND: u64 = BOOT_SEARCH_BUDGET_NS + 200_000_000;
+const GOOD_ROOT: usize = 6;
+
+/// A controller with the `bad` devices and, when `keyboard`, a good keyboard on a later port.
+fn crowd(bad: Vec<(Where, Bad)>, keyboard: bool, f: Faults) -> SimRegs {
+    let regs = SimRegs::new(Faults {
+        no_device: true,
+        bad,
+        ..f
+    });
+    if keyboard {
+        regs.0.borrow_mut().portsc[GOOD_ROOT] = 1 | 1 << 9 | 3 << 10;
+    }
+    regs
+}
+
+/// The boot suite over `regs`: its verdict and what it said, within the bound.
+fn suite(regs: &SimRegs) -> (Result<usize, (usize, &'static str)>, Vec<String>) {
+    let mut said = vec![];
+    let started = now();
+    let n = unsafe {
+        device_suite::<HostHal, _, _>(regs.clone(), MAP_LEN, &mut |_, _, name: &str| {
+            said.push(name.to_string())
+        })
+    };
+    // The suite's own 20 ms of listening and its halt come on top.
+    assert!(now() - started < SEARCH_BOUND + 300_000_000, "{said:?}");
+    (n, said)
+}
+
+/// The keyboard kept after the search types.
+fn kept_keyboard_types(regs: SimRegs) {
+    let (mut x, _) = {
+        let (x, r) = unsafe { Driver::init(regs.clone(), MAP_LEN) }.expect("controller up");
+        (x, r)
+    };
+    let started = now();
+    let mut kb = unsafe { x.bind_keyboard() }
+        .expect("no device is an error")
+        .expect("the good keyboard is found");
+    assert!(now() - started < SEARCH_BOUND);
+    regs.press(B);
+    assert_eq!(x.poll_report(&mut kb), Ok(Some(B)));
+}
+
+fn refusals(said: &[String]) -> usize {
+    said.iter().filter(|s| s.contains("passed over")).count()
+}
+
+#[test]
+fn a_device_that_fails_any_step_is_named_and_the_search_goes_on() {
+    for step in STEPS {
+        for bad in [
+            Bad::Stall(step),
+            Bad::Silent(step),
+            Bad::Leave(step),
+            Bad::Reset(step),
+        ] {
+            // A port reset is the hub's or the root port's: a device can only not finish it.
+            if step == Step::PortReset && bad != Bad::Silent(step) {
+                continue;
+            }
+            let at = vec![(Where::Root(0), bad.clone())];
+            let (n, said) = suite(&crowd(at.clone(), false, Faults::default()));
+            assert_eq!(n, Ok(0), "{bad:?} alone: {said:?}");
+            assert_eq!(refusals(&said), 1, "{bad:?}: {said:?}");
+            let (n, said) = suite(&crowd(at.clone(), true, Faults::default()));
+            assert_eq!(n, Ok(7), "{bad:?} before a keyboard: {said:?}");
+            kept_keyboard_types(crowd(at, true, Faults::default()));
+        }
+    }
+}
+
+#[test]
+fn descriptors_that_cannot_be_read_or_contradict_themselves_are_refused() {
+    let head = |total: u16| {
+        let t = total.to_le_bytes();
+        vec![9, 2, t[0], t[1], 1, 1, 0, 0xA0, 50]
+    };
+    // A keyboard interface whose interrupt endpoint is number 0.
+    let mut endpoint_zero = head(25);
+    endpoint_zero.extend([9, 4, 0, 0, 1, 3, 1, 1, 0, 7, 5, 0x80, 3, 8, 0, 7]);
+    // Lengths that run past the total.
+    let mut overrun = head(18);
+    overrun.extend([200, 4, 0, 0, 1, 3, 1, 1, 0]);
+    assert_eq!(
+        parse_boot_keyboard(&endpoint_zero),
+        Err(XhciError::Descriptor)
+    );
+    let device = |len: u8, kind: u8| {
+        let mut d = vec![len, kind, 0, 2, 0, 0, 0, 64];
+        d.resize(18, 0);
+        d
+    };
+    for bad in [
+        Bad::Says(Step::Desc8, vec![]),
+        Bad::Says(Step::Desc8, vec![18, 1, 0]),
+        Bad::Says(Step::Device, device(255, 1)),
+        Bad::Says(Step::Device, device(18, 9)),
+        Bad::Says(Step::Device, vec![18, 1]),
+        Bad::Says(Step::ConfigHead, vec![9]),
+        Bad::Says(Step::ConfigHead, head(0)),
+        Bad::Says(Step::ConfigHead, head(u16::MAX)),
+        Bad::Says(Step::Config, head(9)),
+        Bad::Says(Step::Config, endpoint_zero.clone()),
+        Bad::Says(Step::Config, overrun),
+    ] {
+        let at = vec![(Where::Root(0), bad.clone())];
+        let (n, said) = suite(&crowd(at.clone(), false, Faults::default()));
+        assert_eq!(n, Ok(0), "{bad:?}: {said:?}");
+        assert_eq!(refusals(&said), 1, "{bad:?}: {said:?}");
+        kept_keyboard_types(crowd(at, true, Faults::default()));
+    }
+}
+
+#[test]
+fn several_bad_devices_before_a_keyboard_do_not_hide_it() {
+    let bad = |at: fn(usize) -> Where| {
+        [Step::Device, Step::Address, Step::PortReset]
+            .into_iter()
+            .enumerate()
+            .map(|(i, s)| (at(i), Bad::Silent(s)))
+            .collect::<Vec<_>>()
+    };
+    let on_roots = bad(Where::Root);
+    let (n, said) = suite(&crowd(on_roots.clone(), true, Faults::default()));
+    assert_eq!((n, refusals(&said)), (Ok(7), 3), "{said:?}");
+    kept_keyboard_types(crowd(on_roots, true, Faults::default()));
+
+    let behind = bad(|i| Where::Child(i as u32 + 1));
+    let mut regs = vec![];
+    for _ in 0..2 {
+        let r = crowd(behind.clone(), false, hub(3));
+        for port in 1..=4 {
+            r.0.borrow_mut().plug_child(port, HIGH);
+        }
+        regs.push(r);
+    }
+    let (n, said) = suite(&regs[0]);
+    assert_eq!((n, refusals(&said)), (Ok(7), 3), "{said:?}");
+    kept_keyboard_types(regs.pop().unwrap());
+}
+
+#[test]
+fn bad_devices_together_hold_the_boot_no_longer_than_one_allowance() {
+    // Seven root devices and four behind a hub, each silent: more than the allowance covers.
+    let mut bad: Vec<(Where, Bad)> = [0, 2, 3, 4, 5, 6, 7]
+        .map(|i| (Where::Root(i), Bad::Silent(Step::Device)))
+        .to_vec();
+    bad.extend((1..=4).map(|p| (Where::Child(p), Bad::Silent(Step::Address))));
+    let make = || {
+        let r = crowd(bad.clone(), false, hub(3));
+        for port in 1..=4 {
+            r.0.borrow_mut().plug_child(port, HIGH);
+        }
+        r
+    };
+    let (n, said) = suite(&make());
+    assert_eq!(n, Ok(0), "{said:?}");
+    let regs = make();
+    let (mut x, _) = unsafe { Driver::init(regs.clone(), MAP_LEN) }.expect("controller up");
+    let started = now();
+    assert!(matches!(unsafe { x.bind_keyboard() }, Ok(None)));
+    let took = now() - started;
+    assert!(
+        (BOOT_SEARCH_BUDGET_NS..SEARCH_BOUND).contains(&took),
+        "{took}"
+    );
+    // Twelve devices: what was left when the time ran out was not even addressed.
+    assert!(regs.0.borrow().addressed.len() < 12);
+}
+
+#[test]
+fn a_controller_that_answers_no_command_still_fails_the_suite() {
+    let regs = crowd(
+        vec![],
+        true,
+        Faults {
+            cmd_dead: true,
+            ..Default::default()
+        },
+    );
+    let (n, said) = suite(&regs);
+    assert!(matches!(n, Err((3, _))), "{n:?} {said:?}");
+    // One that reports a host system error, though it answers.
+    let regs = crowd(
+        vec![],
+        true,
+        Faults {
+            dies_at_endpoint: true,
+            ..Default::default()
+        },
+    );
+    let (n, said) = suite(&regs);
+    assert!(matches!(n, Err((3, _))), "{n:?} {said:?}");
+}
+
+#[test]
+fn a_keyboard_that_types_while_the_suite_listens_does_not_fail_it() {
+    let regs = crowd(vec![], true, Faults::default());
+    regs.0.borrow_mut().reports.push_back(B);
+    let (n, said) = suite(&regs);
+    assert_eq!(n, Ok(7), "{said:?}");
+}
+
+#[test]
+fn a_disk_pulled_from_its_hub_port_mid_read_is_let_go() {
+    let (mut input, regs) = hubbed(Faults {
+        stick_child: Some(2),
+        ..hub(3)
+    });
+    regs.0.borrow_mut().plug_child(2, HIGH);
+    regs.0.borrow_mut().plug_child(3, HIGH);
+    settle(&mut input);
+    assert!(input.stick().is_some() && input.is_bound());
+    regs.0.borrow_mut().stick.lie = Some(Lie::PulledOnRead);
+    let started = now();
+    assert_eq!(
+        read(&mut input, 0),
+        Err(StickError::Usb(XhciError::Timeout))
+    );
+    assert!(now() - started < IO_BUDGET_NS + 3_000_000_000);
+    assert_eq!(input.stick(), None);
+    assert!(settle(&mut input).1.contains(&UsbNotice::StickDetached {
+        port: 2,
+        hub_port: 2
+    }));
+    assert_eq!(regs.0.borrow().slots, 2, "hub and keyboard");
+    regs.press(B);
+    assert_eq!(settle(&mut input).0, b"b");
+    assert_eq!(input.failed(), None);
+}
+
+#[test]
+fn a_keyboard_reached_as_the_allowance_runs_out_is_given_up_cleanly() {
+    // Six silent devices leave little of the allowance; the delay carries the deadline through
+    // the good keyboard's enumeration, command by command.
+    let bad: Vec<(Where, Bad)> = [0, 1, 2, 3, 4, 5]
+        .map(|i| (Where::Root(i), Bad::Silent(Step::Device)))
+        .to_vec();
+    let (mut found, mut lost) = (0, 0);
+    for delay_ms in (5..400).step_by(5) {
+        for silent in 3..=bad.len() {
+            let regs = crowd(
+                bad[..silent].to_vec(),
+                true,
+                Faults {
+                    command_delay_ns: delay_ms * 1_000_000,
+                    ..Default::default()
+                },
+            );
+            LATE.with(|l| l.borrow_mut().clear());
+            let (mut x, _) = unsafe { Driver::init(regs.clone(), MAP_LEN) }.expect("controller up");
+            let started = now();
+            let kb = unsafe { x.bind_keyboard() }.expect("no device is an error");
+            assert!(now() - started < SEARCH_BOUND + BOOT_REQUEST_BUDGET_NS + 2_000_000_000);
+            assert_eq!(
+                regs.0.borrow().slots,
+                kb.is_some() as u32,
+                "no slot is leaked: {delay_ms} ms, {silent}"
+            );
+            if kb.is_some() {
+                found += 1;
+            } else {
+                lost += 1;
+            }
+        }
+    }
+    assert!(found > 0 && lost > 0, "the sweep crosses the deadline");
 }

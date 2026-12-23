@@ -66,8 +66,7 @@ anything.
 
 ## What this is not
 
-* Not proof against a broken device at boot. A device of any kind whose descriptors cannot be read,
-  on a machine with no boot keyboard, fails the boot suite, as before this ADR.
+* Not proof against a broken device at boot: ADR-331 is.
 * Not a filesystem, a mount or a boot source.
 * WRITE(10) and SYNCHRONIZE CACHE are not run against QEMU or hardware: host proof only.
 * LUN 0 only; GET MAX LUN is not asked. No UAS, no READ(16)/CAPACITY(16), one block per command.

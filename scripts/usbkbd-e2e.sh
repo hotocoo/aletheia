@@ -27,6 +27,10 @@
 # and reads the bytes the script put on it, the disk is pulled and put back, the keyboard types all
 # the while, and the image is byte for byte what it was: nothing was written to it.
 #
+# The first two legs also hold USB devices that are no keyboard (ADR-331): a tablet on a lower port
+# than the keyboard, and in the leg with no keyboard a tablet and a hub with an audio and a serial
+# device behind it. The boot passes them over and the keyboard, then or later, types.
+#
 # In every leg the serial line is a FILE with no writer. A keystroke that reaches the
 # console can only have come through the xHCI controller, its interrupt-IN endpoint, the boot
 # report decoder and the console's USB poll.
@@ -387,7 +391,7 @@ def mouse_leg():
 
 text = log_text()
 if empty:
-    check('nothing connected (skipped)' in text and 'USB controller kept: no keyboard yet' in text,
+    check('no boot keyboard found (skipped)' in text and 'USB controller kept: no keyboard yet' in text,
           'xhci: a controller with no keyboard is kept')
 else:
     check('ALL 7 XHCI INVARIANTS HOLD' in text, 'xhci: the boot suite proved the controller and keyboard')
@@ -397,6 +401,7 @@ if display != 'vga0':   # aarch64, whose machine has an SMMU
     check('the kept USB keyboard' in text and 'vmid 3' in text,
           'smmu: the kept keyboard controller has its own window (its grants only)')
 
+check('FAILED at xhci' not in text, 'xhci: no connected device failed the boot suite')
 if desktop:
     check('[desktop] LIVE' in text, 'desktop: the live desktop is up beside the USB keyboard')
     mark = len(log_text())
@@ -473,9 +478,16 @@ print('every keystroke travelled usb-kbd -> xHCI interrupt-IN -> boot report -> 
 sys.exit(0)
 PYEOF
 
+# Devices that are no keyboard (ADR-331). The keyboard plugged in later takes ports 3 and 2.
+ODD_KEPT=(-device usb-tablet,bus=xhci.0,port=1)
+ODD_EMPTY=(-device usb-tablet,bus=xhci.0,port=1 -device usb-hub,bus=xhci.0,port=4
+           -audiodev none,id=oddsnd -device usb-audio,bus=xhci.0,port=4.1,audiodev=oddsnd
+           -chardev null,id=oddser -device usb-serial,bus=xhci.0,port=4.2,chardev=oddser)
+
 x86_leg() {  # kept | empty | desktop | hub
   local kbd=(-device usb-kbd,bus=xhci.0,id=usbkbd0,display=vga0) machine=q35
-  if [ "$1" = empty ]; then kbd=(); machine=q35,i8042=off; fi
+  [ "$1" = kept ] && kbd=("${ODD_KEPT[@]}" -device usb-kbd,bus=xhci.0,port=2,id=usbkbd0,display=vga0)
+  if [ "$1" = empty ]; then kbd=("${ODD_EMPTY[@]}"); machine=q35,i8042=off; fi
   # The display comes first: a keyboard naming it before it exists is bound to nothing.
   [ "$1" = hub ] && kbd=(-device usb-hub,bus=xhci.0,port=1,id=hub0
                         -device usb-kbd,bus=xhci.0,port=1.2,id=usbkbd0,display=vga0)
@@ -529,7 +541,8 @@ if command -v qemu-system-aarch64 >/dev/null 2>&1; then
     head -c $(( $1 << 24 | $2 << 16 | $3 << 8 | $4 )) "$DTBRAW" > "$DTBT"
     for mode in kept empty desktop hub; do
       kbd=(-device usb-kbd,bus=xhci.0,id=usbkbd0)
-      [ "$mode" = empty ] && kbd=()
+      [ "$mode" = kept ] && kbd=("${ODD_KEPT[@]}" -device usb-kbd,bus=xhci.0,port=2,id=usbkbd0)
+      [ "$mode" = empty ] && kbd=("${ODD_EMPTY[@]}")
       [ "$mode" = hub ] && kbd=(-device usb-hub,bus=xhci.0,port=1,id=hub0
                                 -device usb-kbd,bus=xhci.0,port=1.2,id=usbkbd0)
       gui=(); route=plain

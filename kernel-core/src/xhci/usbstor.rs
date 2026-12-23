@@ -412,8 +412,11 @@ impl<H: VirtioHal, R: NvmeRegs> Xhci<H, R> {
         // SAFETY: inside the stick's own buffer frame.
         unsafe { core::ptr::copy_nonoverlapping(cbw.as_ptr(), at as *mut u8, CBW_LEN) };
         let (code, sent) = self.bulk_transfer(s, false, at, CBW_LEN, deadline)?;
-        if code != CC_SUCCESS || sent != CBW_LEN {
+        if code != CC_SUCCESS {
             return Err(StickError::Usb(XhciError::Transfer(code)));
+        }
+        if sent != CBW_LEN {
+            return Err(StickError::Short);
         }
         let mut moved = 0;
         if len > 0 {
