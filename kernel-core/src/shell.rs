@@ -1249,7 +1249,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ),
     (
         "run NAME [TEXT]",
-        "run the program in object NAME as a user-mode task, handed TEXT as its arguments, admitted through the resident risk advisor",
+        "run the program in object NAME as a user-mode task, handed TEXT as its arguments, admitted through the resident risk advisor; a last `> OBJECT` or `>> OBJECT` puts what it prints there",
     ),
     (
         "together NAME1 NAME2 [NAME3] [NAME4]",
@@ -1777,10 +1777,10 @@ fn run_program(
     bytes: &[u8],
     services: &mut dyn crate::progout::ProgramServices,
     out: &mut dyn FnMut(&str),
-) {
+) -> Option<ProgramRun> {
     let Some(target) = host.program_target() else {
         out("run: this machine cannot start a program from the console");
-        return;
+        return None;
     };
     let program = match crate::elf::judge(bytes, target) {
         Ok(p) => p,
@@ -1791,11 +1791,11 @@ fn run_program(
                 name,
                 m
             );
-            return;
+            return None;
         }
         Err(r) => {
             outf!(out, "run refused: {}: {}", name, r.describe());
-            return;
+            return None;
         }
     };
     let before = crate::mlsched::resident::stats().unwrap_or_default();
@@ -1804,7 +1804,7 @@ fn run_program(
         .and_then(|mut runs| runs.pop())
     else {
         out("run: this machine cannot start a program from the console");
-        return;
+        return None;
     };
     let after = crate::mlsched::resident::stats().unwrap_or_default();
     outf!(
@@ -1815,7 +1815,121 @@ fn run_program(
         after.elevated - before.elevated,
         after.abstain - before.abstain
     );
-    report_run(name, &run, out);
+    Some(run)
+}
+
+/// Where a `run` line sends what the program writes to the console (ADR-310).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Redirect<'a> {
+    object: &'a str,
+    append: bool,
+}
+
+/// Split `> OBJECT` or `>> OBJECT` off the end of a `run` line's text. Only a word that is exactly
+/// `>` or `>>` redirects, so `a>b` stays an argument; one anywhere but before the last word is
+/// refused, never handed on as text.
+fn split_redirect(args: &str) -> Result<(&str, Option<Redirect<'_>>), ()> {
+    fn last_word(s: &str) -> (&str, &str) {
+        let s = s.trim_end();
+        let at = s
+            .char_indices()
+            .rfind(|(_, c)| c.is_whitespace())
+            .map_or(0, |(i, c)| i + c.len_utf8());
+        (s[..at].trim_end(), &s[at..])
+    }
+    let is_arrow = |w: &str| w == ">" || w == ">>";
+    let (head, object) = last_word(args);
+    let (kept, arrow) = last_word(head);
+    let (kept, redirect) = if is_arrow(arrow) && !is_arrow(object) {
+        let append = arrow == ">>";
+        (kept, Some(Redirect { object, append }))
+    } else {
+        (args, None)
+    };
+    match kept.split_whitespace().any(is_arrow) {
+        true => Err(()),
+        false => Ok((kept, redirect)),
+    }
+}
+
+/// Whether the console may put a program's output into `object`, judged before the program runs;
+/// says why not. The `write` verb's authority and ownership, and never a machine record (the
+/// account and ownership records are refused for every command line before this).
+fn may_redirect<H: ShellHost, D: BlockDevice>(
+    host: &H,
+    fs: &Filesystem,
+    dev: &D,
+    owners: &Owners<'_>,
+    object: &str,
+    out: &mut dyn FnMut(&str),
+) -> bool {
+    if !authorize(host, owners.role, ShellAction::Write, out) {
+        return false;
+    }
+    if object == crate::settings::OBJECT {
+        outf!(
+            out,
+            "run refused: {} is a machine record; output does not go into it",
+            object
+        );
+        return false;
+    }
+    if let Err(e @ FsError::BadName) = fs.stat(dev, object) {
+        out(&fs_error(e));
+        return false;
+    }
+    owners.may_change(fs, dev, object, out)
+}
+
+/// Put what `run` kept of its output into the object, whole, in one transaction (ADR-310). A
+/// program that did not reach its exit (a fault, Ctrl-C, its budget) leaves the object as it was.
+fn redirect_output<D: BlockDevice>(
+    fs: &mut Filesystem,
+    dev: &mut D,
+    owners: &Owners<'_>,
+    to: Redirect<'_>,
+    run: &ProgramRun,
+    out: &mut dyn FnMut(&str),
+) {
+    if !run.exited || run.terminated.is_some() {
+        outf!(
+            out,
+            "run: {} left as it was: the program did not exit",
+            to.object
+        );
+        return;
+    }
+    let new = fs.stat(dev, to.object).is_err();
+    let mut bytes = Vec::new();
+    if to.append && !new {
+        bytes = match fs.read(dev, to.object) {
+            Ok(b) => b,
+            Err(e) => return out(&fs_error(e)),
+        };
+    }
+    bytes.extend_from_slice(&run.output);
+    if let Err(e) = fs.replace(dev, to.object, &bytes) {
+        out(&fs_error(e));
+        return;
+    }
+    if new {
+        owners.created(fs, dev, to.object);
+    }
+    outf!(
+        out,
+        "run: {} byte(s) of output into {}, now {} byte(s)",
+        run.output.len(),
+        to.object,
+        bytes.len()
+    );
+    if run.dropped > 0 {
+        outf!(
+            out,
+            "run: {} more byte(s) did not fit and are not in {}",
+            run.dropped,
+            to.object
+        );
+    }
 }
 
 /// Most programs `together` starts at once (ADR-212): each holds its own address space and up to
@@ -3141,8 +3255,14 @@ pub fn execute_as<H: ShellHost, D: BlockDevice>(
                 return Outcome::Continue;
             }
             let (name, args) = split_first(rest);
+            // The redirection is the console's: it is cut off before the program is handed its
+            // arguments, and before they become the list of objects it may write (ADR-310).
+            let Ok((args, redirect)) = split_redirect(args) else {
+                out("usage: run NAME [TEXT] [> OBJECT | >> OBJECT]");
+                return Outcome::Continue;
+            };
             if name.is_empty() {
-                out("usage: run NAME [TEXT]");
+                out("usage: run NAME [TEXT] [> OBJECT | >> OBJECT]");
             } else if args.len() > crate::elf::MAX_ARGS {
                 outf!(
                     out,
@@ -3151,6 +3271,10 @@ pub fn execute_as<H: ShellHost, D: BlockDevice>(
                     crate::elf::MAX_ARGS
                 );
             } else {
+                if redirect.is_some_and(|to| !may_redirect(host, fs, dev, &owners, to.object, out))
+                {
+                    return Outcome::Continue;
+                }
                 match fs.read(dev, name) {
                     Ok(bytes) => {
                         let may_write = authorize(host, role, ShellAction::Write, &mut |_| {});
@@ -3169,10 +3293,25 @@ pub fn execute_as<H: ShellHost, D: BlockDevice>(
                         let named = if may_write { args } else { "" };
                         let mut services = RunServices::new(fs, dev, role, user, named)
                             .with_net(host.program_net());
-                        run_program(host, name, args.as_bytes(), &bytes, &mut services, out);
+                        let run =
+                            run_program(host, name, args.as_bytes(), &bytes, &mut services, out);
                         services.hang_up();
-                        if services.wrote > 0 {
-                            outf!(out, "run: {} wrote {} time(s)", name, services.wrote);
+                        let wrote = services.wrote;
+                        if let Some(mut run) = run {
+                            match redirect {
+                                Some(to) => {
+                                    let output = core::mem::take(&mut run.output);
+                                    let dropped = core::mem::take(&mut run.dropped);
+                                    report_run(name, &run, out);
+                                    run.output = output;
+                                    run.dropped = dropped;
+                                    redirect_output(fs, dev, &owners, to, &run, out);
+                                }
+                                None => report_run(name, &run, out),
+                            }
+                        }
+                        if wrote > 0 {
+                            outf!(out, "run: {} wrote {} time(s)", name, wrote);
                         }
                     }
                     Err(e) => out(&fs_error(e)),

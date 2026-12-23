@@ -216,6 +216,14 @@ check_session() {
     grep -q "jobs: a background program wrote jobsorted" <<<"$log" \
       && grep -Eq "job [0-9]+ \\(sort\\) ended:" <<<"$log" \
       || { echo "  FAIL [$label/first] a background sort did not write its object"; bad=1; }
+    # The console puts a run's output into an object (ADR-310): `>` writes it, `>>` appends, and a
+    # program that faults leaves it as it was, so the last append makes exactly three copies.
+    local one; one="$(grep -aEo "run: [0-9]+ byte\(s\) of output into shown" <<<"$log" | head -1 | grep -Eo "[0-9]+")"
+    { [ -n "$one" ] \
+      && grep -aq "run: $one byte(s) of output into shown, now $one byte(s)" <<<"$log" \
+      && grep -aq "run: shown left as it was: the program did not exit" <<<"$log" \
+      && grep -aq "run: $one byte(s) of output into shown, now $((one * 3)) byte(s)" <<<"$log"; } \
+      || { echo "  FAIL [$label/first] a run's output was not redirected into an object"; bad=1; }
     grep -q "run: hello admitted: advisor said" <<<"$log" || { echo "  FAIL [$label/first] run did not report the advisor's answer"; bad=1; }
     # And a program that executes an undefined instruction costs that task, never the machine
     # (ADR-202): twice, each terminated by the supervisor, and `hello` still runs afterwards.
@@ -472,7 +480,7 @@ mmio_leg() {
   echo "--> session 1: an operator writes an object through the console"
   drive_session "$log" 180 "help" "ver" "arch" "mem" "lsblk" "net" "write manifesto $BODY" "cat manifesto" \
     "append manifesto and work in" "wc manifesto" "grep work manifesto" "cp manifesto copy" \
-    "mv copy backup" "touch marker" "find man" "hexdump marker" "history" "ls" "input" "mem" "tasks" "tasks" "run hello" "run hello" "run trap" "run trap" "run spin" "run hello" "run hello to the world" "run show manifesto" "run counter manifesto" "cp manifesto sorted" "run sort sorted" "cat sorted" "cp manifesto jobsorted" "start sort jobsorted" "+2" "run manifesto" "run nosuch" "together spin hello trap" "@run spin@write charged kept\r" "@together spin spin spin spin@write during kept\r\x03" "start spin" "start hello" "+1" "mem" "+2" "mem" "jobs" "kill spin" "jobs" "start spin" "start spin" "weight spin 1" "jobs" "+2" "jobs" "kill spin" "kill spin" "start draw" "+2" "input" "kill draw" "input" "refresh 120" "refresh" "persona macos" "persona" "autostart add hello" "autostart" "mem" "together trap trap trap" "+2" "mlstat" "date" "uptime" "+10" "date" "uptime" "passwd ada" "Sesame-42" "Sesame-42" "sync" "lsblk" "fsck" "halt"
+    "mv copy backup" "touch marker" "find man" "hexdump marker" "history" "ls" "input" "mem" "tasks" "tasks" "run hello" "run hello" "run trap" "run trap" "run spin" "run hello" "run hello to the world" "run show manifesto" "run counter manifesto" "cp manifesto sorted" "run sort sorted" "cat sorted" "cp manifesto jobsorted" "start sort jobsorted" "+2" "run show manifesto > shown" "cat shown" "run show manifesto >> shown" "run trap > shown" "run show manifesto >> shown" "run manifesto" "run nosuch" "together spin hello trap" "@run spin@write charged kept\r" "@together spin spin spin spin@write during kept\r\x03" "start spin" "start hello" "+1" "mem" "+2" "mem" "jobs" "kill spin" "jobs" "start spin" "start spin" "weight spin 1" "jobs" "+2" "jobs" "kill spin" "kill spin" "start draw" "+2" "input" "kill draw" "input" "refresh 120" "refresh" "persona macos" "persona" "autostart add hello" "autostart" "mem" "together trap trap trap" "+2" "mlstat" "date" "uptime" "+10" "date" "uptime" "passwd ada" "Sesame-42" "Sesame-42" "sync" "lsblk" "fsck" "halt"
   sed -n '/interactive console/,$p' "$log"
   check_session "$label" "$CONSOLE_RC" 0 "$(cat "$log")" first
   local s1=$?
@@ -555,7 +563,7 @@ x86_leg() {
   echo "--> session 1: an operator writes an object through the console"
   drive_session "$log" 180 "help" "ver" "arch" "mem" "lsblk" "net" "write manifesto $BODY" "cat manifesto" \
     "append manifesto and work in" "wc manifesto" "grep work manifesto" "cp manifesto copy" \
-    "mv copy backup" "touch marker" "find man" "hexdump marker" "history" "ls" "input" "mem" "tasks" "tasks" "run hello" "run hello" "run trap" "run trap" "run spin" "run hello" "run hello to the world" "run show manifesto" "run counter manifesto" "cp manifesto sorted" "run sort sorted" "cat sorted" "cp manifesto jobsorted" "start sort jobsorted" "+2" "run manifesto" "run nosuch" "together spin hello trap" "@run spin@write charged kept\r" "@together spin spin spin spin@write during kept\r\x03" "start spin" "start hello" "+1" "mem" "+2" "mem" "jobs" "kill spin" "jobs" "start spin" "start spin" "weight spin 1" "jobs" "+2" "jobs" "kill spin" "kill spin" "start draw" "+2" "input" "kill draw" "input" "refresh 120" "refresh" "persona macos" "persona" "autostart add hello" "autostart" "mem" "together trap trap trap" "+2" "mlstat" "date" "uptime" "+10" "date" "uptime" "passwd ada" "Sesame-42" "Sesame-42" "sync" "lsblk" "fsck" "halt"
+    "mv copy backup" "touch marker" "find man" "hexdump marker" "history" "ls" "input" "mem" "tasks" "tasks" "run hello" "run hello" "run trap" "run trap" "run spin" "run hello" "run hello to the world" "run show manifesto" "run counter manifesto" "cp manifesto sorted" "run sort sorted" "cat sorted" "cp manifesto jobsorted" "start sort jobsorted" "+2" "run show manifesto > shown" "cat shown" "run show manifesto >> shown" "run trap > shown" "run show manifesto >> shown" "run manifesto" "run nosuch" "together spin hello trap" "@run spin@write charged kept\r" "@together spin spin spin spin@write during kept\r\x03" "start spin" "start hello" "+1" "mem" "+2" "mem" "jobs" "kill spin" "jobs" "start spin" "start spin" "weight spin 1" "jobs" "+2" "jobs" "kill spin" "kill spin" "start draw" "+2" "input" "kill draw" "input" "refresh 120" "refresh" "persona macos" "persona" "autostart add hello" "autostart" "mem" "together trap trap trap" "+2" "mlstat" "date" "uptime" "+10" "date" "uptime" "passwd ada" "Sesame-42" "Sesame-42" "sync" "lsblk" "fsck" "halt"
   sed -n '/interactive console/,$p' "$log"
   check_session "$label" "$CONSOLE_RC" 33 "$(cat "$log")" first
   local s1=$?

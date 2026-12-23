@@ -2641,3 +2641,155 @@ fn start_hands_a_job_the_objects_on_its_line() {
         );
     }
 }
+
+/// A host whose program writes nothing itself: it tries the object `out`, records what it was
+/// handed, and ends however the test says.
+#[derive(Default)]
+struct RedirectHost {
+    end: std::cell::RefCell<kernel_core::shell::ProgramRun>,
+    handed: std::cell::RefCell<Vec<String>>,
+    took: std::cell::Cell<bool>,
+}
+
+impl ShellHost for RedirectHost {
+    fn arch(&self) -> &str {
+        "test-host"
+    }
+    fn uptime_ns(&self) -> u64 {
+        0
+    }
+    fn free_frames(&self) -> usize {
+        1
+    }
+    fn total_frames(&self) -> usize {
+        1
+    }
+    fn privilege(&self) -> u64 {
+        1
+    }
+    fn authorize(&self, _: ShellAction) -> bool {
+        true
+    }
+    fn program_target(&self) -> Option<kernel_core::elf::Target> {
+        Some(PROGRAM_TARGET)
+    }
+    fn run_programs(
+        &self,
+        set: &[(&kernel_core::elf::Placement, &[u8])],
+        services: &mut dyn kernel_core::progout::ProgramServices,
+    ) -> Option<Vec<kernel_core::shell::ProgramRun>> {
+        for (_, args) in set {
+            self.handed
+                .borrow_mut()
+                .push(String::from_utf8_lossy(args).into_owned());
+        }
+        self.took
+            .set(self.took.get() | services.write_object("out", b"program"));
+        Some(vec![self.end.borrow().clone()])
+    }
+}
+
+fn said(output: &[u8]) -> kernel_core::shell::ProgramRun {
+    kernel_core::shell::ProgramRun {
+        exited: true,
+        output: output.to_vec(),
+        ..Default::default()
+    }
+}
+
+/// ADR-310: the console, not the program, writes the object a `run` line redirects into.
+#[test]
+fn a_runs_output_is_redirected_by_the_console_alone() {
+    use kernel_core::elf::{build, hello_code, Machine};
+    use kernel_core::login::Role;
+    let hello = build(PROGRAM_TARGET, hello_code(Machine::Aarch64));
+    let mut dev = device();
+    Filesystem::format(&mut dev).unwrap();
+    let mut fs = Filesystem::mount(&mut dev).unwrap();
+    for (name, bytes) in [
+        ("hello", &hello[..]),
+        ("hers", b"ada's"),
+        (".owners", b"hers:ada\n"),
+        ("settings", b""),
+    ] {
+        fs.create(&mut dev, name, bytes).unwrap();
+    }
+    let host = RedirectHost::default();
+    let mut nav = kernel_core::browser::Navigator::new();
+    let mut run = |line: &str, fs: &mut Filesystem, dev: &mut MemBlockDevice| {
+        let mut log = String::new();
+        kernel_core::shell::execute_as(
+            line,
+            &host,
+            fs,
+            dev,
+            &[],
+            &mut nav,
+            Role::Operator,
+            Some("bob"),
+            &mut |s| log.push_str(s),
+        );
+        log
+    };
+
+    *host.end.borrow_mut() = said(b"one\n");
+    let log = run("run hello a>b > out", &mut fs, &mut dev);
+    assert!(
+        log.contains("run: 4 byte(s) of output into out, now 4 byte(s)"),
+        "{log}"
+    );
+    assert!(!log.contains("hello said"), "{log}");
+    // The boundary: the program saw no redirection, and may not write its target.
+    assert_eq!(*host.handed.borrow(), ["a>b"]);
+    assert!(!host.took.get());
+    assert_eq!(fs.read(&dev, "out").unwrap(), b"one\n");
+
+    host.end.borrow_mut().dropped = 7;
+    let log = run("run hello >> out", &mut fs, &mut dev);
+    assert!(
+        log.contains("7 more byte(s) did not fit and are not in out"),
+        "{log}"
+    );
+    assert_eq!(fs.read(&dev, "out").unwrap(), b"one\none\n");
+    assert_eq!(host.handed.borrow()[1], "");
+
+    // A program that faulted, or never exited, leaves the object as it was.
+    for end in [
+        kernel_core::shell::ProgramRun {
+            terminated: Some("user-permission"),
+            output: b"half".to_vec(),
+            ..Default::default()
+        },
+        kernel_core::shell::ProgramRun {
+            output: b"half".to_vec(),
+            ..Default::default()
+        },
+    ] {
+        *host.end.borrow_mut() = end;
+        let log = run("run hello > out", &mut fs, &mut dev);
+        assert!(log.contains("run: out left as it was"), "{log}");
+        assert_eq!(fs.read(&dev, "out").unwrap(), b"one\none\n");
+    }
+
+    // Refused before anything runs.
+    let ran = host.handed.borrow().len();
+    for (line, why) in [
+        ("run hello > hers", "permission denied: hers belongs to ada"),
+        ("run hello > .users", "refused: .users"),
+        ("run hello >> .owners", "refused: .owners"),
+        ("run hello > settings", "settings is a machine record"),
+        ("run hello > a/b", "bad name"),
+        ("run hello >", "usage: run"),
+        ("run hello > a b", "usage: run"),
+    ] {
+        let log = run(line, &mut fs, &mut dev);
+        assert!(log.contains(why), "{line}: {log}");
+    }
+    assert_eq!(host.handed.borrow().len(), ran);
+    assert_eq!(fs.read(&dev, "hers").unwrap(), b"ada's");
+
+    // A new object is its operator's; `write` keeps a `>` in its text.
+    assert!(fs.read(&dev, ".owners").unwrap().ends_with(b"out:bob\n"));
+    run("write note a > b", &mut fs, &mut dev);
+    assert_eq!(fs.read(&dev, "note").unwrap(), b"a > b");
+}
