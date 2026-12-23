@@ -95,6 +95,8 @@ pub const MAX_FILES: usize = BLOCK_SIZE / SLOT - 1;
 pub const MAX_FILE_BLOCKS: usize = MAX_ENTRIES - 2;
 /// Largest object this namespace accepts (refused above, never truncated).
 pub const MAX_FILE_BYTES: usize = MAX_FILE_BLOCKS * BLOCK_SIZE;
+/// Blocks `repair` erases in one transaction: the journal's bound minus the block map (ADR-308).
+pub const ERASE_PER_COMMIT: usize = MAX_ENTRIES - 1;
 /// Data blocks one bitmap block can track.
 pub const MAX_DATA_BLOCKS: usize = BLOCK_SIZE * 8;
 
@@ -801,8 +803,10 @@ impl Filesystem {
         Ok(self.check(dev, report)?.0)
     }
 
-    /// Rebuild the block map from the live entries, in ONE transaction of one block (ADR-294).
-    /// No directory entry and no data block is written. Every problem [`fsck`](Self::fsck) would
+    /// Rebuild the block map from the live entries (ADR-294). No directory entry and no live
+    /// object's block is written. A block returned to the free map is zeroed in the same
+    /// transaction that frees it (ADR-308), [`ERASE_PER_COMMIT`] blocks to a transaction, so at
+    /// every crash point it is either still marked used or already erased. Every problem [`fsck`](Self::fsck) would
     /// report is reported; any but a wrong bit in the block map refuses the repair, because then
     /// it is not known which blocks are owned.
     pub fn repair<D: BlockDevice>(
@@ -820,17 +824,40 @@ impl Filesystem {
         if blockers > 0 {
             return Ok(Repair::Refused { blockers });
         }
-        let bitmap = self.bitmap(dev)?;
+        let mut bitmap = self.bitmap(dev)?;
+        let cap = Self::data_capacity(dev);
         let (mut freed, mut claimed) = (0, 0);
+        // Owned blocks first: they go with the first transaction, whatever else it carries.
         for b in 0..MAX_DATA_BLOCKS {
-            match (Self::bit(&bitmap, b), Self::bit(&owned, b)) {
-                (true, false) => freed += 1,
-                (false, true) => claimed += 1,
-                _ => {}
+            if Self::bit(&owned, b) && !Self::bit(&bitmap, b) {
+                Self::set_bit(&mut bitmap, b, true);
+                claimed += 1;
             }
         }
-        if freed + claimed > 0 {
-            self.journal.commit(dev, &[(BITMAP_BLOCK, owned)])?;
+        let Filesystem { journal, staging } = self;
+        staging.clear();
+        for b in 0..MAX_DATA_BLOCKS {
+            if !Self::bit(&bitmap, b) || Self::bit(&owned, b) {
+                continue;
+            }
+            Self::set_bit(&mut bitmap, b, false);
+            freed += 1;
+            // A bit past the end of the device names no block, so there is nothing to erase.
+            if b < cap {
+                staging.push((FILE_DATA_START + b, [0u8; BLOCK_SIZE]));
+                if staging.len() == ERASE_PER_COMMIT {
+                    staging.push((BITMAP_BLOCK, bitmap));
+                    journal.commit(dev, staging)?;
+                    staging.clear();
+                }
+            }
+        }
+        // What is left, unless the last full transaction already carried the final map.
+        if freed + claimed > 0
+            && (!staging.is_empty() || journal.read(dev, BITMAP_BLOCK)? != bitmap)
+        {
+            staging.push((BITMAP_BLOCK, bitmap));
+            journal.commit(dev, staging)?;
         }
         Ok(Repair::Done { freed, claimed })
     }
@@ -1345,8 +1372,11 @@ pub fn selftest_on<D: BlockDevice, F: FnMut(usize, bool, &str)>(
     let mut bad = good;
     let own = target.start - FILE_DATA_START;
     Filesystem::set_bit(&mut bad, own, false);
-    Filesystem::set_bit(&mut bad, Filesystem::data_capacity(dev) - 1, true);
-    let injected = dev.write_block(BITMAP_BLOCK, &bad).is_ok();
+    let leak = Filesystem::data_capacity(dev) - 1;
+    Filesystem::set_bit(&mut bad, leak, true);
+    let leak = FILE_DATA_START + leak;
+    let injected = dev.write_block(BITMAP_BLOCK, &bad).is_ok()
+        && dev.write_block(leak, &[0xA5; BLOCK_SIZE]).is_ok();
     let repaired = fs.repair(dev, |_| {});
     let mut now = [0u8; BLOCK_SIZE];
     check!(
@@ -1359,6 +1389,9 @@ pub fn selftest_on<D: BlockDevice, F: FnMut(usize, bool, &str)>(
                 })
             && dev.read_block(BITMAP_BLOCK, &mut now).is_ok()
             && now == good
+            // The returned block is erased before it can be reused (ADR-308).
+            && dev.read_block(leak, &mut now).is_ok()
+            && now == [0u8; BLOCK_SIZE]
             && fs.fsck(dev, |_| {}).map(|s| s.problems) == Ok(0)
             && fs.read(dev, "mutable").as_deref() == Ok(&other[..])
     );

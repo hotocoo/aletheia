@@ -1304,7 +1304,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("fsck", "check every object and the block map; changes nothing"),
     (
         "fsck-repair",
-        "rebuild the block map from the live entries; refused if they cannot be trusted",
+        "rebuild the block map from the live entries, erasing what it returns; refused if they cannot be trusted",
     ),
     (
         "fsck-drop SLOT",

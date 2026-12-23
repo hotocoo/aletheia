@@ -8,7 +8,7 @@ extern crate alloc;
 
 use kernel_core::fs::{
     DirEntry, Dropped, FaultDevice, Filesystem, FsError, FsckSummary, Problem, Repair,
-    BITMAP_BLOCK, DIR_BLOCK, FILE_DATA_START, MAX_FILES, MAX_FILE_BYTES,
+    BITMAP_BLOCK, DIR_BLOCK, ERASE_PER_COMMIT, FILE_DATA_START, MAX_FILES, MAX_FILE_BYTES,
 };
 use kernel_core::storage::{BlockDevice, MemBlockDevice, BLOCK_SIZE};
 
@@ -676,10 +676,11 @@ fn repair_rebuilds_the_block_map_and_writes_nothing_else() {
     };
     let mut counted = FaultDevice::new(&mut dev, usize::MAX);
     assert_eq!(fs.repair(&mut counted, |_| {}), Ok(done));
-    // One journalled block: its journal write, flush, record, flush, home write, flush.
-    assert_eq!(counted.used(), 6);
+    // Two journalled blocks, the erase and the map: 2 journal writes, flush, record, flush,
+    // 2 home writes, flush.
+    assert_eq!(counted.used(), 8);
     assert_eq!(problems(&fs, &dev).0.problems, 0);
-    // Past the journal, only the block map differs.
+    // Past the journal, only the block map differs (the returned block held zeros already).
     let after = dev.snapshot();
     for i in DIR_BLOCK..dev.num_blocks() {
         if i != BITMAP_BLOCK {
@@ -710,8 +711,8 @@ fn a_repair_is_all_or_nothing_at_every_crash_point() {
     let good = map(&healthy);
     healthy.write_block(0, &[0u8; BLOCK_SIZE]).unwrap();
     let mut seen = [false; 2];
-    // One journal write, flush, record, flush, one home write, flush, and one past the end.
-    for allow in 0..=7 {
+    // 2 journal writes, flush, record, flush, 2 home writes, flush, and one past the end.
+    for allow in 0..=9 {
         base.restore(&snap);
         let mut fs = Filesystem::mount(&mut base).unwrap();
         let _ = fs.repair(&mut FaultDevice::new(&mut base, allow), |_| {});
@@ -884,4 +885,93 @@ fn the_later_of_two_conflicting_entries_is_blamed_when_it_is_the_damaged_one() {
             .map(|n| n.as_str() == ".users"),
         Some(true)
     );
+}
+
+/// A map with `leaks` blocks marked used and owned by nobody, each still holding bytes, spread
+/// so that they need more than one transaction; `big`'s first block is also marked free.
+fn leaked_with_bytes(leaks: usize) -> MemBlockDevice {
+    let mut dev = fresh(200);
+    let mut fs = Filesystem::mount(&mut dev).unwrap();
+    fs.create(&mut dev, "big", &body(7, BLOCK_SIZE + 100))
+        .unwrap();
+    fs.create(&mut dev, "two", b"second").unwrap();
+    dev.write_block(0, &[0u8; BLOCK_SIZE]).unwrap();
+    flip_bit(&mut dev, 0);
+    for b in 10..10 + leaks {
+        flip_bit(&mut dev, b);
+        dev.write_block(FILE_DATA_START + b, &[0xA5; BLOCK_SIZE])
+            .unwrap();
+    }
+    // A bit past the end of the device names no block: it is cleared and nothing is written there.
+    flip_bit(&mut dev, 300);
+    dev
+}
+
+/// ADR-308: at every crash point, a block that no object owns and the map calls free is all
+/// zeros, and a live object's blocks are untouched.
+#[test]
+fn a_returned_block_is_erased_at_every_crash_point() {
+    let leaks = ERASE_PER_COMMIT + 5;
+    let mut dev = leaked_with_bytes(leaks);
+    let snap = dev.snapshot();
+    let mut fs = Filesystem::mount(&mut dev).unwrap();
+    let mut counting = FaultDevice::new(&mut dev, usize::MAX);
+    let done = Repair::Done {
+        freed: leaks + 1,
+        claimed: 1,
+    };
+    assert_eq!(fs.repair(&mut counting, |_| {}), Ok(done));
+    let total = counting.used();
+    for allow in 0..=total + 1 {
+        dev.restore(&snap);
+        let mut fs = Filesystem::mount(&mut dev).unwrap();
+        let _ = fs.repair(&mut FaultDevice::new(&mut dev, allow), |_| {});
+        let fs = Filesystem::mount(&mut dev).unwrap();
+        let now = map(&dev);
+        let owned: Vec<usize> = fs
+            .list(&dev)
+            .unwrap()
+            .iter()
+            .flat_map(|e| (e.start..e.start + e.blocks()).map(|b| b - FILE_DATA_START))
+            .collect();
+        for b in (0..200).filter(|b| !owned.contains(b)) {
+            if now[b / 8] & (1 << (b % 8)) == 0 {
+                let mut blk = [0u8; BLOCK_SIZE];
+                dev.read_block(FILE_DATA_START + b, &mut blk).unwrap();
+                assert!(
+                    blk == [0u8; BLOCK_SIZE],
+                    "free and not erased: {b}, allow={allow}"
+                );
+            }
+        }
+        assert_eq!(
+            fs.read(&dev, "big"),
+            Ok(body(7, BLOCK_SIZE + 100)),
+            "allow={allow}"
+        );
+        assert_eq!(fs.read(&dev, "two").as_deref(), Ok(&b"second"[..]));
+    }
+    assert_eq!(
+        problems(&Filesystem::mount(&mut dev).unwrap(), &dev)
+            .0
+            .problems,
+        0
+    );
+}
+
+/// An exact multiple of a transaction's erases needs no further, empty commit.
+#[test]
+fn a_full_transaction_of_erases_is_the_last() {
+    let mut dev = fresh(200);
+    let mut fs = Filesystem::mount(&mut dev).unwrap();
+    for b in 0..ERASE_PER_COMMIT {
+        flip_bit(&mut dev, b);
+    }
+    let mut counting = FaultDevice::new(&mut dev, usize::MAX);
+    assert!(matches!(
+        fs.repair(&mut counting, |_| {}),
+        Ok(Repair::Done { .. })
+    ));
+    // One transaction of the bound: n journal writes, flush, record, flush, n home, flush.
+    assert_eq!(counting.used(), 2 * (ERASE_PER_COMMIT + 1) + 4);
 }
