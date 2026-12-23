@@ -154,6 +154,12 @@ pub fn term_write(bytes: &[u8]) {
     let _ = with_desktop(|d| d.term_write(bytes));
 }
 
+/// The terminal window's paste request (ADR-323).
+#[cfg(feature = "interactive")]
+pub fn take_paste(out: &mut [u8]) -> usize {
+    with_desktop(|d| d.take_paste(out)).unwrap_or(0)
+}
+
 /// One keystroke the input session routed into the terminal window, if any.
 #[cfg(feature = "interactive")]
 pub fn term_getc() -> Option<u8> {

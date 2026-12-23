@@ -652,6 +652,7 @@ fn the_serviced_loop_offers_idle_turns_and_reprompts_after_the_hook_printed() {
         &mut shell::BrowserHooks {
             take_navigation: &mut || None,
             show_page: &mut |_| {},
+            take_paste: &mut |_| 0,
         },
     );
 
@@ -1332,6 +1333,7 @@ fn a_started_program_runs_in_the_background_and_is_reported_when_it_ends() {
         &mut shell::BrowserHooks {
             take_navigation: &mut || None,
             show_page: &mut |_| {},
+            take_paste: &mut |_| 0,
         },
     );
     assert!(
@@ -1431,6 +1433,7 @@ fn a_refresh_rate_is_set_kept_and_put_back_at_the_next_start() {
             &mut shell::BrowserHooks {
                 take_navigation: &mut || None,
                 show_page: &mut |_| {},
+                take_paste: &mut |_| 0,
             },
         );
         log
@@ -1489,6 +1492,7 @@ fn an_autostart_program_is_started_in_the_background_at_the_next_start() {
             &mut shell::BrowserHooks {
                 take_navigation: &mut || None,
                 show_page: &mut |_| {},
+                take_paste: &mut |_| 0,
             },
         );
         log
@@ -1741,6 +1745,7 @@ fn a_locked_console_serves_the_desktop_nothing() {
                 Some(kernel_core::desktop::BrowserRequest::Back)
             },
             show_page: &mut |_| pages_shown += 1,
+            take_paste: &mut |_| 0,
         },
     );
     // Everything before the login: nothing printed, every service turn Locked, no page shown.
@@ -2639,6 +2644,7 @@ fn start_hands_a_job_the_objects_on_its_line() {
             &mut shell::BrowserHooks {
                 take_navigation: &mut || None,
                 show_page: &mut |_| {},
+                take_paste: &mut |_| 0,
             },
         );
         assert_eq!(fs.read(&dev, "note").is_ok(), wrote, "{log}");
@@ -3104,4 +3110,50 @@ fn rot_record(dev: &mut MemBlockDevice, name: &str) {
     dev.read_block(start, &mut data).unwrap();
     data[0] ^= 0x40;
     dev.write_block(start, &data).unwrap();
+}
+
+/// ADR-323: pasted text is untrusted. No byte of it submits, cancels or edits the line, the
+/// editor's bound holds, and a password prompt and a locked console refuse it.
+#[test]
+fn a_paste_types_printable_bytes_only_and_is_refused_where_secrets_are() {
+    let host = AccountHost {
+        clock_secs: std::cell::Cell::new(100),
+    };
+    let mut dev = device();
+    Filesystem::format(&mut dev).unwrap();
+    let mut fs = Filesystem::mount(&mut dev).unwrap();
+    let mut s = Session::new();
+    let _ = feed_as(&host, &mut s, "abc", &mut fs, &mut dev);
+
+    let all: Vec<u8> = (0..=255u8).collect();
+    let mut log = String::new();
+    s.paste(&all, &mut |x| log.push_str(x));
+    let printable: String = (0x20..=0x7eu8).map(char::from).collect();
+    assert_eq!(
+        log, printable,
+        "only printable bytes are echoed, nothing runs"
+    );
+    s.paste(&[b'z'; 1000], &mut |_| {});
+    // Enter is still the typist's: exactly one bounded line is submitted.
+    let log = feed_as(&host, &mut s, "\r", &mut fs, &mut dev);
+    assert_eq!(s.history().len(), 1);
+    assert_eq!(s.history()[0].len(), kernel_core::shell::MAX_LINE, "{log}");
+
+    let _ = feed_as(&host, &mut s, "passwd ada\r", &mut fs, &mut dev);
+    for again in ["pw\r", "pw\r"] {
+        let mut log = String::new();
+        s.paste(b"stolen", &mut |x| log.push_str(x));
+        assert!(log.contains(kernel_core::shell::PASTE_SECRET), "{log}");
+        assert!(!log.contains("stolen"));
+        let _ = feed_as(&host, &mut s, again, &mut fs, &mut dev);
+    }
+    let _ = feed_as(&host, &mut s, "logout\r", &mut fs, &mut dev);
+    assert!(s.locked());
+    let mut log = String::new();
+    s.paste(b"login ada", &mut |x| log.push_str(x));
+    assert!(log.contains(kernel_core::shell::PASTE_LOCKED), "{log}");
+    assert!(!log.contains("login ada"), "{log}");
+    // The password was `pw` and no pasted byte joined it.
+    let log = feed_as(&host, &mut s, "login ada\rpw\r", &mut fs, &mut dev);
+    assert!(log.contains("welcome, ada"), "{log}");
 }

@@ -381,6 +381,34 @@ press(['x'])
 press(['backspace'])
 check(shows(lambda p: p == bottom), 'scrollback: typing returns the view to the bottom')
 
+# Select, copy, paste (ADR-323). An empty Enter leaves `aletheia>` on the second row from the
+# bottom (the bottom one lies in the resize grip). A drag over it from right to left, ending in
+# the left grip, highlights and copies it; Shift+Insert types it at the prompt without running it.
+def tablet(px, py):
+    abs_move(px * (AXIS_MAX + 1) // SCAN_W + 1, py * (AXIS_MAX + 1) // SCAN_H + 1)
+press(['ret'])
+# The baseline has the pointer where the drag will end: the cursor is part of the picture.
+tablet(302, 151)
+plain = settled()
+tablet(300 + 8 * 8 + 4, 151)
+pointer([{'type': 'btn', 'data': {'button': 'left', 'down': True}}])
+tablet(302, 151)
+pointer([{'type': 'btn', 'data': {'button': 'left', 'down': False}}])
+check(shows(lambda p: p != plain), 'selection: a drag over the terminal highlights the text')
+mark = len(log_text())
+press(['shift', 'insert'])
+pasted = False
+end = time.time() + 30
+while time.time() < end and not pasted:
+    pasted = log_text()[mark:].rstrip() == 'aletheia>'
+    time.sleep(0.2)
+check(pasted, 'selection: Shift+Insert typed the copied text at the prompt (%r)' % (log_text()[mark:][-60:],))
+time.sleep(1.0)
+after = log_text()[mark:]
+check(after.rstrip() == 'aletheia>' and '\n' not in after,
+      'selection: the paste did not submit the line (%r)' % (after[:60],))
+press(['ctrl', 'u'])
+
 # Ctrl-C from the virtio keyboard ends a blocking run started in the terminal window (ADR-303).
 # `draw nap` only sleeps, so nothing but the chord ends it inside the wait. Each key waits for its
 # echo: a burst longer than the device's queue is dropped by the device while the console repaints.

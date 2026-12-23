@@ -42,6 +42,8 @@ pub const FORGET: &str = "\x1b[3J";
 /// Fixed, so a resize never reflows or reallocates the history.
 /// shortcut: a wider window's rows are cut here; raise it when a desktop needs more.
 pub const HISTORY_COLS: u32 = 160;
+/// Bytes the clipboard holds (ADR-323): one full line of the console's editor.
+pub const CLIP_CAP: usize = crate::shell::MAX_LINE;
 
 /// Small windows do not get a resize grip: the handle must not consume most of a tiny client
 /// area. The manager uses this same predicate for hit-testing.
@@ -90,6 +92,14 @@ pub struct TextGrid {
     kept: u32,
     /// How many rows above the live screen the view is; 0 shows the live screen.
     view: u32,
+    /// The clipboard (ADR-323): [`CLIP_CAP`] bytes in a grid with history, empty in the others.
+    clip: Vec<u8>,
+    clip_len: usize,
+    paste_wanted: bool,
+    /// The cell a drag started on, while the button is down; and the first and last cell selected,
+    /// in the order dragged. Both are cells of the VIEW, so whatever moves text drops them.
+    anchor: Option<u32>,
+    selection: Option<(u32, u32)>,
 }
 
 impl TextGrid {
@@ -112,6 +122,11 @@ impl TextGrid {
             head: 0,
             kept: 0,
             view: 0,
+            clip: Vec::new(),
+            clip_len: 0,
+            paste_wanted: false,
+            anchor: None,
+            selection: None,
         }
     }
 
@@ -119,6 +134,7 @@ impl TextGrid {
     pub fn with_history(cols: u32, rows: u32, lines: u32) -> Self {
         let mut g = Self::new(cols, rows);
         g.history = alloc::vec![b' '; (lines * HISTORY_COLS) as usize];
+        g.clip = alloc::vec![0; CLIP_CAP];
         g
     }
 
@@ -140,7 +156,10 @@ impl TextGrid {
     /// Move the view `rows` back into history (negative: towards the live screen), clamped.
     pub fn scroll_view(&mut self, rows: i32) {
         let to = (self.view as i64 + rows as i64).clamp(0, self.kept as i64) as u32;
-        self.dirty |= to != self.view;
+        if to != self.view {
+            self.drop_selection();
+            self.dirty = true;
+        }
         self.view = to;
     }
 
@@ -174,6 +193,88 @@ impl TextGrid {
             }
         }
         end
+    }
+
+    /// The cell under a window-local pixel, clamped into the grid: a drag may leave the window.
+    fn cell_at(&self, lx: i32, ly: i32) -> u32 {
+        let col = (lx.max(0) as u32 / CELL).min(self.cols - 1);
+        let row = ((ly - TITLE_H as i32).max(0) as u32 / CELL).min(self.rows - 1);
+        row * self.cols + col
+    }
+
+    /// The button went down on the text (ADR-323). Nothing is selected until the pointer moves to
+    /// another cell, so a plain click highlights and copies nothing.
+    pub fn select_start(&mut self, lx: i32, ly: i32) {
+        self.drop_selection();
+        self.anchor = Some(self.cell_at(lx, ly));
+    }
+
+    pub fn selecting(&self) -> bool {
+        self.anchor.is_some()
+    }
+
+    pub fn select_to(&mut self, lx: i32, ly: i32) {
+        let Some(from) = self.anchor else { return };
+        let to = self.cell_at(lx, ly);
+        if to != from || self.selection.is_some() {
+            self.dirty |= self.selection != Some((from, to));
+            self.selection = Some((from, to));
+        }
+    }
+
+    /// The button came up: what is highlighted is copied. A selection of blanks keeps the old
+    /// clipboard. Each row break becomes one space, so the clipboard never holds a line ending.
+    pub fn select_end(&mut self) {
+        self.anchor = None;
+        let Some((a, b)) = self.selection else { return };
+        let (lo, hi) = (a.min(b), a.max(b));
+        if (lo..=hi).all(|i| self.shown(i % self.cols, i / self.cols) == b' ') {
+            return;
+        }
+        let (mut n, mut end) = (0, 0);
+        for i in lo..=hi {
+            let (col, row) = (i % self.cols, i / self.cols);
+            if col == 0 && i > lo {
+                // The row above ends at its last ink, then one space.
+                n = end;
+                if n < self.clip.len() {
+                    self.clip[n] = b' ';
+                    n += 1;
+                    end = n;
+                }
+            }
+            let ch = self.shown(col, row);
+            if n < self.clip.len() {
+                self.clip[n] = ch;
+                n += 1;
+                if ch != b' ' {
+                    end = n;
+                }
+            }
+        }
+        self.clip_len = end;
+    }
+
+    fn drop_selection(&mut self) {
+        self.anchor = None;
+        self.dirty |= self.selection.take().is_some();
+    }
+
+    /// The paste chord was pressed (ADR-323). Latched: only the console knows whether it may.
+    pub fn request_paste(&mut self) {
+        self.scroll_to_bottom();
+        self.paste_wanted = true;
+    }
+
+    /// The clipboard, once per request, printable bytes only; returns how many.
+    pub fn take_paste(&mut self, out: &mut [u8]) -> usize {
+        if !core::mem::take(&mut self.paste_wanted) {
+            return 0;
+        }
+        let text = self.clip[..self.clip_len]
+            .iter()
+            .filter(|b| (0x20..=0x7E).contains(*b));
+        out.iter_mut().zip(text).map(|(to, &b)| *to = b).count()
     }
 
     /// Keep live row `row` in the history ring, the oldest row giving way.
@@ -223,6 +324,7 @@ impl TextGrid {
             self.keep(row);
         }
         self.row -= shift;
+        self.drop_selection();
         self.view = 0;
         let copy_rows = (self.rows - shift).min(rows);
         for row in 0..copy_rows {
@@ -285,8 +387,10 @@ impl TextGrid {
 
     /// Accept one byte of the console's output stream.
     pub fn put(&mut self, b: u8) {
-        // New output returns the view to the live screen (ADR-322).
+        // New output returns the view to the live screen (ADR-322) and moves text, so what was
+        // highlighted is no longer what would be copied.
         self.scroll_to_bottom();
+        self.drop_selection();
         match self.csi {
             1 => {
                 // After ESC: `[` opens a CSI; anything else ends the escape unpainted.
@@ -344,6 +448,7 @@ impl TextGrid {
         self.row = 0;
         self.csi = 0;
         self.view = 0;
+        self.drop_selection();
         self.dirty = true;
     }
 
@@ -353,6 +458,9 @@ impl TextGrid {
         self.clear();
         self.history.fill(b' ');
         self.spare.fill(b' ');
+        self.clip.fill(0);
+        self.clip_len = 0;
+        self.paste_wanted = false;
         self.head = 0;
         self.kept = 0;
     }
@@ -511,6 +619,18 @@ impl TextGrid {
                 }
             }
         }
+        // The selection is its cells with ink and paper swapped.
+        if let Some((a, b)) = self.selection {
+            for i in a.min(b)..=a.max(b) {
+                let (x0, y0) = ((i % self.cols) * CELL, TITLE_H + (i / self.cols) * CELL);
+                for y in y0..y0 + CELL {
+                    for x in x0..x0 + CELL {
+                        let p = (y * w + x) as usize;
+                        out[p / 8] ^= 1 << (p % 8);
+                    }
+                }
+            }
+        }
         all_served
     }
 
@@ -551,6 +671,7 @@ impl core::fmt::Write for TextGrid {
 
 /// The boot suite for the grid (ADR-083): arch-neutral, allocation-bounded, pixel-exact.
 pub fn textgrid_suite(
+    used_bytes: impl Fn() -> usize,
     mut report: impl FnMut(u32, bool, &'static str),
 ) -> Result<u32, (u32, &'static str)> {
     let mut n: u32 = 0;
@@ -731,6 +852,40 @@ pub fn textgrid_suite(
                 && g.line(1).is_empty()
                 && g.history.iter().chain(g.spare.iter()).all(|&b| b == b' '),
             "textgrid: what a logout prints erases the screen and the history"
+        );
+    }
+    // 11 - a drag highlights, its release copies with no line ending, a paste is latched once,
+    //      text that moves drops the highlight, a logout erases the clipboard, and none of it
+    //      allocates (ADR-323).
+    {
+        let mut g = TextGrid::with_history(4, 2, 3);
+        g.write(b"ab\ncd");
+        let mut out = Vec::new();
+        g.render_packed(b"", &mut out);
+        let mut got = [0u8; 8];
+        let used = used_bytes();
+        g.select_start(0, TITLE_H as i32);
+        g.select_end();
+        g.request_paste();
+        let click = g.selection.is_none() && g.take_paste(&mut got) == 0;
+        g.select_start(0, TITLE_H as i32);
+        g.select_to(100, 100);
+        g.select_end();
+        g.render_packed(b"", &mut out);
+        let w = g.pixel_size().0 as usize;
+        let lit = out[(TITLE_H as usize * w + 3 * CELL as usize) / 8] == 0xFF;
+        g.request_paste();
+        let copied = g.take_paste(&mut got) == 5 && &got[..5] == b"ab cd";
+        let once = g.take_paste(&mut got) == 0;
+        g.put(b'e');
+        let dropped = g.selection.is_none();
+        g.request_paste();
+        g.write(FORGET.as_bytes());
+        g.request_paste();
+        let erased = g.take_paste(&mut got) == 0 && g.clip.iter().all(|&b| b == 0);
+        check!(
+            click && lit && copied && once && dropped && erased && used_bytes() == used,
+            "textgrid: a drag selects and copies one line of bytes, a logout erases it, nothing allocates"
         );
     }
     Ok(n)

@@ -5,13 +5,16 @@ use kernel_core::textgrid::{textgrid_suite, TextGrid, CELL, TITLE_H};
 #[test]
 fn the_boot_suite_passes_on_the_host() {
     let mut seen = 0;
-    let n = textgrid_suite(|k, ok, name| {
-        seen += 1;
-        assert_eq!(k, seen);
-        assert!(ok, "{name}");
-    })
+    let n = textgrid_suite(
+        || 0,
+        |k, ok, name| {
+            seen += 1;
+            assert_eq!(k, seen);
+            assert!(ok, "{name}");
+        },
+    )
     .unwrap();
-    assert_eq!(n, 10);
+    assert_eq!(n, 11);
 }
 
 #[test]
@@ -131,6 +134,56 @@ fn output_and_scrolling_over_a_full_history_allocate_nothing() {
     }
     assert_eq!(allocations(), before);
     assert_eq!(g.history_len(), 16);
+}
+
+/// ADR-323: whatever moves text drops the highlight, and a drag over a scrolled view copies what
+/// the view shows; none of it allocates.
+#[test]
+fn a_selection_is_of_the_view_and_moving_text_drops_it() {
+    let mut g = TextGrid::with_history(8, 2, 4);
+    let mut got = [0u8; 64];
+    let mut out = Vec::new();
+    g.write(b"old\nmid\nnew");
+    g.render_packed(b"t", &mut out);
+    // A first resize builds its second buffer once (ADR-182); it is not what is measured.
+    g.resize(8, 2);
+    let before = allocations();
+    let top = TITLE_H as i32;
+    let drag = |g: &mut TextGrid| {
+        g.select_start(0, top);
+        g.select_to(1000, top);
+        g.select_end();
+        g.request_paste();
+    };
+    g.scroll_view(1);
+    drag(&mut g);
+    assert_eq!(g.take_paste(&mut got), 3);
+    // request_paste went back to the bottom; the clipboard is still what the view showed.
+    assert_eq!(&got[..3], b"old");
+    // A drag that output, a scroll or a resize interrupts copies nothing: the old text stays.
+    for interrupt in [0, 1, 2] {
+        g.select_start(0, top);
+        g.select_to(1000, top);
+        match interrupt {
+            0 => g.put(b'x'),
+            1 => g.scroll_view(1),
+            _ => g.resize(8, 2),
+        }
+        assert!(!g.selecting());
+        g.select_end();
+        g.request_paste();
+        assert_eq!(g.take_paste(&mut got), 3);
+        assert_eq!(&got[..3], b"old");
+    }
+    // Backwards, from past the window's edge, is the same selection.
+    g.select_start(1000, 1000);
+    g.select_to(-5, -5);
+    g.render_packed(b"t", &mut out);
+    g.select_end();
+    g.request_paste();
+    let n = g.take_paste(&mut got);
+    assert_eq!(&got[..n], b"mid newx");
+    assert_eq!(allocations(), before);
 }
 
 /// Allocations this thread has made: what a heap that never frees would have spent.

@@ -432,6 +432,7 @@ fn session_on<D: BlockDevice>(dev: &mut D) -> ! {
         &mut serve_file_panel,
         &mut shell::BrowserHooks {
             take_navigation: &mut crate::desktop::take_navigation,
+            take_paste: &mut crate::desktop::take_paste,
             show_page: &mut crate::desktop::set_browser_page,
         },
     );

@@ -2559,7 +2559,7 @@ fn kmain(memory_map: &MemoryMapOwned) -> ! {
     // pixel-exact, allocation-bounded - proved on every CPU, painted on the one with a desktop.
     kprintln!("");
     kprintln!("--- text-grid selftests (the terminal window's text, pixel-exact) ---");
-    match kernel_core::textgrid::textgrid_suite(|n, passed, name| {
+    match kernel_core::textgrid::textgrid_suite(crate::heap::used_bytes, |n, passed, name| {
         if passed {
             kprintln!("  [pass {:>2}] {}", n, name);
         } else {

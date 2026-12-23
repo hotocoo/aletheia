@@ -243,6 +243,8 @@ const TERM_HISTORY_LINES: u32 = 256;
 const WHEEL_ROWS: i32 = 3;
 const KEY_PAGEUP: u16 = 104;
 const KEY_PAGEDOWN: u16 = 109;
+/// Shift+Insert pastes at the terminal (ADR-323). The key decodes to no byte of its own.
+const KEY_INSERT: u16 = 110;
 const WINDOW_X: i32 = 300;
 const WINDOW_Y: i32 = 60;
 const TITLE: &[u8] = b"aletheia";
@@ -983,7 +985,7 @@ impl<H: VirtioHal + Hal, T: Transport + ConfigWrite> Desktop<H, T> {
             b"Ctrl+Alt+R  keyboard resize mode",
             b"Ctrl+Alt+Enter/M/Backspace  max/min/close",
             b"Shift+F10  context menu",
-            b"Shift+PgUp/PgDn, wheel  terminal history",
+            b"Shift+PgUp/PgDn history; drag copies, Shift+Ins paste",
             b"F6/Arrows/Tab  keyboard taskbar navigation",
             b"Space/Enter  activate taskbar selection",
             b"1-9  select a start-menu command",
@@ -2192,6 +2194,11 @@ impl<H: VirtioHal + Hal, T: Transport + ConfigWrite> Desktop<H, T> {
             self.term
                 .scroll_view(batch.wheel.saturating_mul(WHEEL_ROWS));
         }
+        if batch.move_to.is_some() && self.term.selecting() {
+            if let Some((x, y)) = self.comp.placement(WINDOW) {
+                self.term.select_to(px as i32 - x, py as i32 - y);
+            }
+        }
         if let Some((Button::Left, down)) = batch.button {
             if down {
                 if self.comp.is_visible(SWITCHER) == Some(true) {
@@ -2241,7 +2248,14 @@ impl<H: VirtioHal + Hal, T: Transport + ConfigWrite> Desktop<H, T> {
                 }
                 // A closed terminal takes its unread keystrokes with it: bytes the console had
                 // not read belonged to a window that no longer exists.
+                let at = self.wm.window_at(&self.comp, px, py);
                 match self.wm.press(&mut self.comp, self.sess, px, py) {
+                    // A press on the terminal's text may become a selection (ADR-323).
+                    Press::Focused(WINDOW) => {
+                        if let Some((_, lx, ly)) = at {
+                            self.term.select_start(lx, ly);
+                        }
+                    }
                     // A closed terminal takes its unread keystrokes with it.
                     Press::Closed(WINDOW) => self.term_input.clear(),
                     // A press in the file panel's CLIENT area picks a row. The window manager
@@ -2252,6 +2266,7 @@ impl<H: VirtioHal + Hal, T: Transport + ConfigWrite> Desktop<H, T> {
                     _ => {}
                 }
             } else {
+                self.term.select_end();
                 let _ = self.wm.release_at(&mut self.comp, self.sess, px, py);
             }
         }
@@ -2618,7 +2633,17 @@ impl<H: VirtioHal + Hal, T: Transport + ConfigWrite> Desktop<H, T> {
         } else {
             None
         };
-        if let Some(way) = history_page {
+        let paste = ev.ty == vinput::EV_KEY
+            && ev.code == KEY_INSERT
+            && ev.value == 1
+            && shift
+            && !ctrl
+            && !alt
+            && self.comp.focus() == Some(WINDOW);
+        if paste {
+            self.term.request_paste();
+            let _ = self.kb_dec.feed(ev);
+        } else if let Some(way) = history_page {
             let page = self.term.rows().saturating_sub(1).max(1) as i32;
             self.term.scroll_view(way * page);
             let _ = self.kb_dec.feed(ev);
@@ -2990,6 +3015,11 @@ impl<H: VirtioHal + Hal, T: Transport + ConfigWrite> Desktop<H, T> {
         self.repaint();
     }
 
+    /// The text a paste chord asked for, if any (ADR-323); the console decides what happens to it.
+    pub fn take_paste(&mut self, out: &mut [u8]) -> usize {
+        self.term.take_paste(out)
+    }
+
     /// One keystroke the input session routed into the terminal window, if any.
     pub fn term_getc(&mut self) -> Option<u8> {
         self.drain_window();
@@ -3095,7 +3125,7 @@ mod tests {
             b"Ctrl+Alt+R  keyboard resize mode",
             b"Ctrl+Alt+Enter/M/Backspace  max/min/close",
             b"Shift+F10  context menu",
-            b"Shift+PgUp/PgDn, wheel  terminal history",
+            b"Shift+PgUp/PgDn history; drag copies, Shift+Ins paste",
             b"F6/Arrows/Tab  keyboard taskbar navigation",
             b"Space/Enter  activate taskbar selection",
             b"1-9  select a start-menu command",

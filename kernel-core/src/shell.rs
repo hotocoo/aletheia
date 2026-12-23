@@ -1169,6 +1169,9 @@ pub trait ShellHost {
 
 /// The prompt. A constant because the live suite asserts on it.
 pub const PROMPT: &str = "aletheia> ";
+/// What a refused paste says (ADR-323).
+pub const PASTE_LOCKED: &str = "paste refused: this console is locked";
+pub const PASTE_SECRET: &str = "paste refused: a password is being typed";
 
 /// Every command name, in help order. Kept next to the dispatcher so a command cannot be added
 /// without appearing in `help` (the live suite asserts the two agree).
@@ -4989,6 +4992,29 @@ impl Session {
         self.auth.locked
     }
 
+    /// Text pasted at the terminal window (ADR-323). Untrusted: only printable bytes reach the
+    /// line editor, so it can neither submit, cancel nor control the line, and the editor's bound
+    /// applies. Refused on a locked console and while a password is asked for.
+    pub fn paste(&mut self, text: &[u8], out: &mut dyn FnMut(&str)) {
+        let secret = !matches!(self.auth.secret, Secret::None);
+        if self.auth.locked || secret {
+            out("\r\n");
+            out(if secret { PASTE_SECRET } else { PASTE_LOCKED });
+            out("\r\n");
+            // The half-typed line is still held (and a password stays unshown).
+            if secret {
+                out("password: ");
+            } else {
+                out(PROMPT);
+                out(self.editor.line());
+            }
+            return;
+        }
+        for &b in text.iter().filter(|b| (0x20..=0x7e).contains(*b)) {
+            self.editor.feed_in_place(b, out);
+        }
+    }
+
     /// Look for the account record once, before the first prompt where the caller has the
     /// namespace at hand (ADR-244): if it exists, this session starts locked and says so.
     pub fn check_accounts<D: BlockDevice>(
@@ -5299,6 +5325,7 @@ pub fn run_loop<H: ShellHost, D: BlockDevice>(
         &mut BrowserHooks {
             take_navigation: &mut || None,
             show_page: &mut |_| {},
+            take_paste: &mut |_| 0,
         },
     )
 }
@@ -5341,6 +5368,8 @@ pub type ServiceHook<'a, D> =
 pub struct BrowserHooks<'a> {
     pub take_navigation: &'a mut dyn FnMut() -> Option<crate::desktop::BrowserRequest>,
     pub show_page: &'a mut dyn FnMut(&[u8]),
+    /// The terminal window's paste request (ADR-323): fills the buffer, returns the length.
+    pub take_paste: &'a mut dyn FnMut(&mut [u8]) -> usize,
 }
 
 /// Navigate for the desktop's browser window: the same model and the same fetch the console's
@@ -5522,6 +5551,13 @@ pub fn run_loop_serviced<H: ShellHost, D: BlockDevice>(
             }
         }
         let Some(byte) = getc() else {
+            // Only once everything typed has been read, so the lock and password states are the
+            // ones the paste would land in (ADR-323).
+            let mut pasted = [0u8; crate::textgrid::CLIP_CAP];
+            let n = (browser.take_paste)(&mut pasted);
+            if n > 0 {
+                session.paste(&pasted[..n], out);
+            }
             // A locked console serves the desktop nothing (ADR-246): the browser's request and a
             // file-panel click are taken and dropped, so neither runs now nor after a later login.
             if session.locked() {
@@ -6350,6 +6386,7 @@ pub fn console_suite<H: ShellHost, D: BlockDevice, F: FnMut(u32, bool, &str)>(
         &mut BrowserHooks {
             take_navigation: &mut || None,
             show_page: &mut |_| {},
+            take_paste: &mut |_| 0,
         },
     );
     check!(

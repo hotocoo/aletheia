@@ -322,6 +322,7 @@ CONTRACT=(
   "textgrid: rendering is pixel-exact - solid title band, glyph bits at the cell, blank elsewhere"
   "textgrid: title-bar lifecycle controls are painted in exact manager hit-test slots"
   "textgrid: scrolled-off rows are kept in a fixed ring, scrolled back to and left by output"
+  "textgrid: a drag selects and copies one line of bytes, a logout erases it, nothing allocates"
   "textgrid: a resize loses no history and keeps the cursor's row"
   "textgrid: what a logout prints erases the screen and the history"
 
