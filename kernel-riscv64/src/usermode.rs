@@ -171,6 +171,14 @@ resume_frame:
     sd    s10, 368(a0)
     sd    s11, 376(a0)
     csrw  sscratch, a0            # sscratch = current task frame ptr (recovered on next trap)
+    # U-mode may read `time` and no other counter: they count what others ran (ADR-330).
+    li    t0, 2                   # scounteren.TM
+    csrw  scounteren, t0
+    # A trap need not end a load reservation: end it, into the frame's unused x0 slot.
+    .option push
+    .option arch, +a
+    sc.d  zero, zero, (a0)
+    .option pop
     ld    t0, 256(a0)
     csrw  sepc, t0
     ld    t0, 264(a0)
@@ -1862,11 +1870,101 @@ fn idle_states() -> Option<[IdleState; crate::smp::MAX_CPUS]> {
     None
 }
 
+// Register probes (ADR-330): each is a whole program. `probe EXPECTED` opens one, `done` exits
+// with a0.
+core::arch::global_asm!(
+    r#"
+.section .text
+.macro probe expected
+    .balign 8
+    .quad 8802f - 8801f
+    .quad \expected
+8801:
+.endm
+.macro done
+    li      a7, 3
+    ecall
+    j       .
+8802:
+.endm
+.balign 8
+.global reg_probes_start
+reg_probes_start:
+// `tp` and `gp` are the program's own across a yield.
+    probe 0xab
+    li      tp, 0x55
+    li      gp, 0x56
+    li      a7, 2
+    ecall
+    add     a0, tp, gp
+    done
+// Every general register, written by one and read by the next.
+    probe 0x55
+    .irp r,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    li      x\r, 0x55
+    .endr
+    done
+    probe 0
+    mv      a0, x1
+    .irp r,3,4,5,6,7,8,9,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    or      a0, a0, x\r
+    .endr
+    done
+// A reservation left open must not let the next program's conditional store succeed.
+.option push
+.option arch, +a
+    probe 0
+    andi    t1, sp, -8
+    addi    t1, t1, -16
+    lr.d    t0, (t1)
+    li      a0, 0
+    done
+    probe 1
+    andi    t1, sp, -8
+    addi    t1, t1, -16
+    sc.d    a0, zero, (t1)
+    done
+.option pop
+// The counters are refused: they count what others ran.
+    probe -1
+    rdcycle a0
+    done
+    probe -1
+    rdinstret a0
+    done
+    probe -1
+    csrr    a0, hpmcounter3
+    done
+.global reg_probes_end
+reg_probes_end:
+.purgem probe
+.purgem done
+"#
+);
+
+/// The probe records assembled above.
+fn probe_table() -> &'static [u8] {
+    extern "C" {
+        static reg_probes_start: u8;
+        static reg_probes_end: u8;
+    }
+    // SAFETY: the two symbols bound one run of bytes in the kernel image, readable and unchanging.
+    unsafe {
+        let start = core::ptr::addr_of!(reg_probes_start);
+        let end = core::ptr::addr_of!(reg_probes_end);
+        core::slice::from_raw_parts(start, end as usize - start as usize)
+    }
+}
+
+/// `scounteren` with every counter readable from U-mode.
+const SCOUNTEREN_OPEN: usize = u32::MAX as usize;
+
 /// Leave the canary in this hart's `f0` and its floating-point unit on: what a program must not
 /// see (ADR-325).
-fn plant_fp_canary() {
+fn plant_canaries() {
     // SAFETY: the kernel image uses no floating-point register, so none is live here.
     unsafe {
+        asm!("csrw scounteren, {all}", all = in(reg) SCOUNTEREN_OPEN, options(nomem, nostack));
         asm!("csrs sstatus, {on}", "fmv.d.x f0, {v}", on = in(reg) SSTATUS_FS_VS,
              v = in(reg) kernel_core::elf::FP_KERNEL_CANARY, options(nomem, nostack))
     };
@@ -1909,12 +2007,20 @@ pub fn cores_selftest() -> Result<u32, (u32, &'static str)> {
     yields.extend_from_slice(&COUNTDOWN);
     let yielder = build(t, &yields);
     let reader = build(t, kernel_core::elf::fp_probes(t.machine)[0]);
-    let (Ok(spin), Ok(patch), Ok(peek), Ok(yielder), Ok(reader)) = (
+    // rdcycle a0; li a7, 3; ecall; j .
+    let counter = build(
+        t,
+        &[
+            0x73, 0x25, 0x00, 0xc0, 0x93, 8, 0x30, 0, 0x73, 0, 0, 0, 0x6f, 0, 0, 0,
+        ],
+    );
+    let (Ok(spin), Ok(patch), Ok(peek), Ok(yielder), Ok(reader), Ok(counter)) = (
         judge(&spin, t),
         judge(&patch, t),
         judge(&peek, t),
         judge(&yielder, t),
         judge(&reader, t),
+        judge(&counter, t),
     ) else {
         return Err((0, "cores: the suite's own programs were refused"));
     };
@@ -1975,7 +2081,7 @@ pub fn cores_selftest() -> Result<u32, (u32, &'static str)> {
         core::array::from_fn(|i| (i < harts).then(|| SpinLock::new(())));
     for _ in 0..FAULT_TRIES {
         planted = gang::run(&crate::smp::CREW, now_ns, &parts[..harts], &|_| {
-            plant_fp_canary()
+            plant_canaries()
         });
         if planted {
             break;
@@ -1984,6 +2090,10 @@ pub fn cores_selftest() -> Result<u32, (u32, &'static str)> {
     check!(
         planted && contained_off_boot(&reader),
         "cores: a program off the boot hart reads none of the floating-point registers that hart holds"
+    );
+    check!(
+        contained_off_boot(&counter),
+        "cores: a program off the boot hart may not read that hart's counters"
     );
     // The boot hart takes a part of the first round; the survivor then runs on it alone.
     let lone = run(&[(&yielder, b""), (&patch, b"")], BOOT_SPIN_SLICES);
@@ -3325,7 +3435,10 @@ pub fn selftest() -> Result<u32, (u32, &'static str)> {
     // status; `trap` executes an undefined instruction and costs exactly that task; sixteen more
     // faulting runs hold no death record and give back every frame and live heap byte.
     {
-        use kernel_core::elf::{build, hello_code, judge, spin_code, trap_code, HELLO_STATUS};
+        use kernel_core::elf::{
+            build, hello_code, judge, probe_held, register_probes, spin_code, trap_code,
+            HELLO_STATUS,
+        };
         let t = PROGRAM_TARGET;
         let hello = build(t, hello_code(t.machine));
         let trap = build(t, trap_code(t.machine));
@@ -3981,7 +4094,7 @@ pub fn selftest() -> Result<u32, (u32, &'static str)> {
         );
         // No program reaches a floating-point or vector register (ADR-325). The kernel leaves a
         // canary with the unit on; a probe that exits has read or written what it must not.
-        plant_fp_canary();
+        plant_canaries();
         let mut denied = true;
         for (i, code) in kernel_core::elf::fp_probes(t.machine).iter().enumerate() {
             let ran = judge(&build(t, code), t).ok().and_then(|p| {
@@ -4001,6 +4114,33 @@ pub fn selftest() -> Result<u32, (u32, &'static str)> {
         check!(
             denied,
             "fp: every floating-point or vector instruction costs only that program, which reads nothing the kernel or another left"
+        );
+        // No other register carries data from one program to the next (ADR-330). The kernel
+        // opens what a program could use and leaves its mark; each probe says what it may see.
+        plant_canaries();
+        let mut clean = true;
+        for (i, (expected, code)) in register_probes(probe_table()).enumerate() {
+            let ran = judge(&build(t, code), t).ok().and_then(|p| {
+                run_program(
+                    &p,
+                    b"",
+                    &mut kernel_core::progout::NoServices,
+                    false,
+                    PROGRAM_SLICES,
+                )
+            });
+            let held = ran
+                .as_ref()
+                .is_some_and(|r| probe_held(expected, r.exited, r.status, r.terminated.is_some()));
+            if !held {
+                let got = ran.as_ref().filter(|r| r.exited).map(|r| r.status);
+                kprintln!("  [regs] probe {} saw {:x?}", i, got);
+            }
+            clean &= held;
+        }
+        check!(
+            clean,
+            "regs: no register carries data from one program to the next, and what a program may not use is refused"
         );
         if STORMS {
             let (held, frames0, heap0) = (

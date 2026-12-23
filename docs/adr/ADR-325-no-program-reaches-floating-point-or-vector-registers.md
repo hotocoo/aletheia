@@ -18,7 +18,10 @@ read on the boot CPU under each gate's QEMU:
 Who uses these registers: no code. The three kernel images disassemble without a floating-point or
 vector instruction (aarch64 and x86-64 are softfloat targets; riscv64gc could emit them and does
 not; inference is integer). The x86-64 and aarch64 userland targets are softfloat; the riscv64
-programs, compiled to assembly, hold no floating-point instruction.
+programs, compiled to assembly, hold no floating-point instruction. A linear disassembly of the
+shipped riscv64 programs does show `fld` and other floating-point mnemonics: rebuilt with a linker
+map (byte-identical to the shipped files), every one of them is at or above the first `.rodata`
+input, which the linker script places inside `.text`. They are data; there is none in code.
 
 ## Decision
 

@@ -357,6 +357,33 @@ pub const FP_PROGRAM_MARK: u64 = 0x55;
 /// so the x87 stack holds it unchanged.
 pub const FP_KERNEL_CANARY: u64 = 0x4a1e_7e1a_5ec2_e701;
 
+/// A register probe that must be refused by hardware rather than exit (ADR-330).
+pub const PROBE_REFUSED: u64 = u64::MAX;
+
+/// The register probes a target lays out in its image (REQ-SEC-007, ADR-330): records of
+/// `[code length, expected]` as two `u64`, then the code, padded to 8 bytes. `expected` is the
+/// status the program must exit with, or [`PROBE_REFUSED`]. A record that does not fit ends the
+/// walk, so a damaged table yields fewer probes and never reads past itself.
+pub fn register_probes(mut blob: &[u8]) -> impl Iterator<Item = (u64, &[u8])> {
+    core::iter::from_fn(move || {
+        let word = |at: usize| Some(u64::from_le_bytes(blob.get(at..at + 8)?.try_into().ok()?));
+        let (len, expected) = (usize::try_from(word(0)?).ok()?, word(8)?);
+        let code = blob.get(16..16usize.checked_add(len)?)?;
+        blob = blob.get(16 + len.next_multiple_of(8)..).unwrap_or(&[]);
+        Some((expected, code))
+    })
+}
+
+/// Whether a probe saw only what it may: it exited with `expected`, or was refused where that is
+/// what [`PROBE_REFUSED`] asks.
+pub fn probe_held(expected: u64, exited: bool, status: u64, terminated: bool) -> bool {
+    if expected == PROBE_REFUSED {
+        terminated && !exited
+    } else {
+        exited && !terminated && status == expected
+    }
+}
+
 /// The program every machine seeds as `hello` (ADR-201, ADR-204): write [`HELLO_LINE`] to the
 /// console with `SYS_WRITE_CONSOLE`, sum 1..=10 in user mode, then exit with the sum, so the exit
 /// status (55) is proof the code ran rather than merely loaded. The line sits right after the code

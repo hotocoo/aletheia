@@ -175,7 +175,7 @@ echo "$OUT" | grep "ALL 8 STRESS INVARIANTS HOLD" >/dev/null || { echo "FAIL: ri
 echo "$OUT" | grep -E "abstaining workload: [0-9]+ tasks, 0 positions move" >/dev/null || { echo "FAIL: an abstaining model moved a scheduling position (ADR-056 fallback broken)"; fail=1; }
 echo "$OUT" | grep "ALL 21 MEMORY INVARIANTS HOLD" >/dev/null        || { echo "FAIL: memory invariants marker missing"; fail=1; }
 echo "$OUT" | grep "ALL 66 VIRTUAL-MEMORY INVARIANTS HOLD" >/dev/null || { echo "FAIL: virtual-memory invariants marker missing"; fail=1; }
-echo "$OUT" | grep "ALL 76 EL0-BOUNDARY INVARIANTS HOLD" >/dev/null  || { echo "FAIL: EL0 user-mode invariants marker missing"; fail=1; }
+echo "$OUT" | grep "ALL 77 EL0-BOUNDARY INVARIANTS HOLD" >/dev/null  || { echo "FAIL: EL0 user-mode invariants marker missing"; fail=1; }
 echo "$OUT" | grep "ALL 35 NVME INVARIANTS HOLD" >/dev/null || { echo "FAIL: nvme invariants marker missing (controller attached, driver must run; ADR-223, ADR-264, ADR-266, ADR-291)"; fail=1; }
 # Completions wake the CPU (ADR-264): the boot log's own line says how the controller's completions
 # were waited for. A fallback to polling prints "POLLED" instead and fails here, never silently.
@@ -230,7 +230,7 @@ echo "$OUT" | grep "risk advisor: RESIDENT" >/dev/null             || { echo "FA
 # changing without the gate being told. Extra families fail too — new suites join this map
 # deliberately. Measured on this target (ADR-061); identical to the RISC-V gate's map by design.
 source "$ROOT/scripts/lib-markers.sh"
-AARCH64_EXPECTED="ahci=36 bench=12 browser=9 cap=14 clock=7 compose=8 compositor=14 conring=10 content=8 policy=8 console=59 dma=9 dns=9 e1000=6 e1000e=6 hda=7 ed25519=8 edid=5 kheap=5 entropy=7 fbcon=6 fs=17 fsstorm=5 lethe=12 lethed=15 linebuf=4 shellstorm=5 gpu=14 hkdf=9 http=8 infer=18 input=13 iommu=9 keys=12 mlrisk-stress=8 mlrisk=22 mlsched=17 mm=21 nvme=35 net=10 netguard=10 persist=10 pm=14 reclaim=11 anomaly=7 selftest=13 sha512=5 smp=22 soak=12 filepanel=13 persona=8 tcp=9 tcpconn=25 tcpnet=12 textgrid=11 tlsclient=8 tlshandshake=12 tlsrecord=9 trust=9 schedstorm=5 wm=14 wmstorm=6 usermode=76 smmu=16 vault=14 vinput=10 virtio=25 x25519=7 x509=9 vm=66 xhci=7"
+AARCH64_EXPECTED="ahci=36 bench=12 browser=9 cap=14 clock=7 compose=8 compositor=14 conring=10 content=8 policy=8 console=59 dma=9 dns=9 e1000=6 e1000e=6 hda=7 ed25519=8 edid=5 kheap=5 entropy=7 fbcon=6 fs=17 fsstorm=5 lethe=12 lethed=15 linebuf=4 shellstorm=5 gpu=14 hkdf=9 http=8 infer=18 input=13 iommu=9 keys=12 mlrisk-stress=8 mlrisk=22 mlsched=17 mm=21 nvme=35 net=10 netguard=10 persist=10 pm=14 reclaim=11 anomaly=7 selftest=13 sha512=5 smp=22 soak=12 filepanel=13 persona=8 tcp=9 tcpconn=25 tcpnet=12 textgrid=11 tlsclient=8 tlshandshake=12 tlsrecord=9 trust=9 schedstorm=5 wm=14 wmstorm=6 usermode=77 smmu=16 vault=14 vinput=10 virtio=25 x25519=7 x509=9 vm=66 xhci=7"
 if ! printf '%s\n' "$OUT" | markers_assert "$AARCH64_EXPECTED"; then fail=1; fi
 
 echo "$OUT" | grep "\[e2e\] PASS" >/dev/null                  || { echo "FAIL: e2e PASS marker missing"; fail=1; }

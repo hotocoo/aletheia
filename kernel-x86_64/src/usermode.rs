@@ -68,6 +68,12 @@ resume_frame:
     mov     rax, cr0
     or      rax, CR0_NO_FPU
     mov     cr0, rax
+    // Null data selectors: what one program loads, the next must not read (ADR-330).
+    xor     eax, eax
+    mov     ds, ax
+    mov     es, ax
+    mov     fs, ax
+    mov     gs, ax
     lea     rax, [rip + KERNEL_CTX]
     mov     [rax + 0], rbx
     mov     [rax + 8], rbp
@@ -125,6 +131,7 @@ resume_return:
 // int gate / hardware IRQ). Leaves rbx = frame base, rsp = the CPU frame. Fails closed if the trap
 // came from ring 0 (saved CS.RPL != 3) — the x86 stand-in for aarch64's lower-EL vector split.
 .macro save_frame
+    cld                              // ring 3 may have set DF (ADR-330)
     push    rax                      // scratch A
     push    rbx                      // scratch B
     lea     rax, [rip + CURRENT_FRAME]
@@ -190,6 +197,7 @@ isr_timer_entry:
 // restores rsp from KERNEL_CTX), so we just read CR2 and dispatch.
 .global isr_pf_entry
 isr_pf_entry:
+    cld
     mov     rdi, cr2
     and     rsp, -16
     call    x86_page_fault
@@ -215,6 +223,7 @@ isr_ud_entry:
 // KERNEL_CTX); it passes the error code, which is the datum that says WHAT was refused.
 .global isr_gp_entry
 isr_gp_entry:
+    cld
     mov     rdi, [rsp + 0]           // error code (selector index, or 0 for a non-selector #GP)
     and     rsp, -16
     call    x86_general_protection
@@ -240,6 +249,7 @@ isr_gp_entry:
 \name:
     test    byte ptr [rsp + 16], 3   // saved CS (after the error code and RIP): its RPL
     jz      from_ring0_fatal
+    cld
     mov     edi, \vec
     and     rsp, -16
     call    x86_ring3_exception
@@ -3363,9 +3373,158 @@ fn run_shared_memory() -> (bool, bool, bool) {
     (cap_gated, shared_across_spaces, revoke_unmaps)
 }
 
+// Register probes (ADR-330): each is a whole program. `probe EXPECTED` opens one, `done` exits
+// with rdi.
+core::arch::global_asm!(
+    r#"
+.section .text
+.macro probe expected
+    .balign 8
+    .quad 8802f - 8801f
+    .quad \expected
+8801:
+.endm
+.macro done
+    mov     eax, 3
+    int     0x80
+8803:
+    jmp     8803b
+8802:
+.endm
+.balign 8
+.equ RFLAGS_DF_AC_ID, (1 << 10) | (1 << 18) | (1 << 21)
+.global reg_probes_start
+reg_probes_start:
+// Every general register, the data selectors and DF, AC, ID, written by one program.
+    probe 0x55
+    mov     eax, 3
+    mov     ds, eax
+    mov     es, eax
+    mov     fs, eax
+    mov     gs, eax
+    .irp r,rbx,rcx,rdx,rbp,rsi,r8,r9,r10,r11,r12,r13,r14,r15
+    mov     \r, 0x55
+    .endr
+    pushfq
+    or      qword ptr [rsp], RFLAGS_DF_AC_ID
+    popfq
+    mov     edi, 0x55
+    done
+// ... and read by the next.
+    probe 0
+    .irp r,rbx,rcx,rdx,rbp,r8,r9,r10,r11,r12,r13,r14,r15
+    or      rax, \r
+    .endr
+    mov     rdi, rax
+    done
+    probe 0
+    mov     edi, ds
+    .irp s,es,fs,gs
+    mov     eax, \s
+    or      edi, eax
+    .endr
+    done
+    probe 0
+    pushfq
+    pop     rdi
+    and     edi, RFLAGS_DF_AC_ID
+    done
+// Performance counters, debug registers, the segment bases, the fast system calls and the
+// descriptor table registers are refused.
+    probe -1
+    xor     ecx, ecx
+    rdpmc
+    done
+    probe -1
+    mov     rax, dr0
+    done
+    probe -1
+    rdfsbase rax
+    done
+    probe -1
+    wrfsbase rax
+    done
+    probe -1
+    syscall
+    done
+    probe -1
+    sysenter
+    done
+// ... where the CPU has UMIP (-2 = NEEDS_UMIP).
+    probe -2
+    sgdt    [rsp - 16]
+    done
+    probe -2
+    sidt    [rsp - 16]
+    done
+    probe -2
+    str     edi
+    done
+    probe -2
+    sldt    edi
+    done
+    probe -2
+    smsw    edi
+    done
+.global reg_probes_end
+reg_probes_end:
+.purgem probe
+.purgem done
+"#
+);
+
+/// The probe records assembled above.
+fn probe_table() -> &'static [u8] {
+    extern "C" {
+        static reg_probes_start: u8;
+        static reg_probes_end: u8;
+    }
+    // SAFETY: the two symbols bound one run of bytes in the kernel image, readable and unchanging.
+    unsafe {
+        let start = core::ptr::addr_of!(reg_probes_start);
+        let end = core::ptr::addr_of!(reg_probes_end);
+        core::slice::from_raw_parts(start, end as usize - start as usize)
+    }
+}
+
+const IA32_SYSENTER_CS: u32 = 0x174;
+const IA32_EFER: u32 = 0xC000_0080;
+const EFER_SCE: u64 = 1;
+const CR4_PCE: u64 = 1 << 8;
+const CR4_UMIP: u64 = 1 << 11;
+const CR4_FSGSBASE: u64 = 1 << 16;
+/// CPUID.(EAX=7,ECX=0):ECX, the UMIP feature.
+const CPUID_UMIP: u32 = 1 << 2;
+
+/// A probe record that asks for refusal only where [`has_umip`] (`probe -2` above).
+const PROBE_NEEDS_UMIP: u64 = u64::MAX - 1;
+
+fn has_umip() -> bool {
+    core::arch::x86_64::__cpuid_count(7, 0).ecx & CPUID_UMIP != 0
+}
+
+/// Close what firmware may have left open to ring 3 (ADR-330), before the first program: `syscall`
+/// and `sysenter` (there is one door, `int 0x80`), `rdpmc`, the FS/GS base instructions, and,
+/// where the CPU has UMIP, the reads of the descriptor table addresses. Ring 3 can change none of
+/// this back. Programs run on the boot processor only.
+fn close_ring3_extras() {
+    // SAFETY: the kernel uses neither fast system call, RDPMC nor FSGSBASE, and UMIP restricts
+    // ring 3 only; the MSRs and CR4 bits are architectural, and UMIP is set only where reported.
+    unsafe {
+        let mut efer = x86_64::registers::model_specific::Msr::new(IA32_EFER);
+        efer.write(efer.read() & !EFER_SCE);
+        x86_64::registers::model_specific::Msr::new(IA32_SYSENTER_CS).write(0);
+        let cr4: u64;
+        core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack));
+        let umip = if has_umip() { CR4_UMIP } else { 0 };
+        core::arch::asm!("mov cr4, {}", in(reg) (cr4 & !(CR4_PCE | CR4_FSGSBASE)) | umip,
+            options(nomem, nostack));
+    }
+}
+
 /// Leave the canary in `xmm0` and `mm0` with the unit open: what a program must not see
 /// (ADR-325). `resume_frame` has to close it again.
-fn plant_fp_canary() {
+fn plant_canaries() {
     // SAFETY: the kernel is built without SSE or MMX code, so none of these registers is live.
     unsafe {
         core::arch::asm!("clts", "movq xmm0, {v}", "movq mm0, {v}",
@@ -3375,6 +3534,7 @@ fn plant_fp_canary() {
 
 /// Prove the ring-3 boundary + multitasking invariants live. `Ok(n)` all passed; `Err((idx,name))`.
 pub fn selftest() -> Result<u32, (u32, &'static str)> {
+    close_ring3_extras();
     // Mask interrupts for the whole suite, THEN repoint the vectors (advisor: a tick landing
     // between repoint and mask would hit the context-switch entry with a stale CURRENT_FRAME).
     x86_64::instructions::interrupts::disable();
@@ -3724,7 +3884,10 @@ pub fn selftest() -> Result<u32, (u32, &'static str)> {
     // status; `trap` executes an undefined instruction and costs exactly that task; sixteen more
     // faulting runs hold no death record and give back every frame and live heap byte.
     {
-        use kernel_core::elf::{build, hello_code, judge, spin_code, trap_code, HELLO_STATUS};
+        use kernel_core::elf::{
+            build, hello_code, judge, probe_held, register_probes, spin_code, trap_code,
+            HELLO_STATUS,
+        };
         let t = PROGRAM_TARGET;
         let hello = build(t, hello_code(t.machine));
         let trap = build(t, trap_code(t.machine));
@@ -4375,7 +4538,7 @@ pub fn selftest() -> Result<u32, (u32, &'static str)> {
         );
         // No program reaches a floating-point or vector register (ADR-325). The kernel leaves a
         // canary with the unit on; a probe that exits has read or written what it must not.
-        plant_fp_canary();
+        plant_canaries();
         let mut denied = true;
         for (i, code) in kernel_core::elf::fp_probes(t.machine).iter().enumerate() {
             let ran = judge(&build(t, code), t).ok().and_then(|p| {
@@ -4394,6 +4557,54 @@ pub fn selftest() -> Result<u32, (u32, &'static str)> {
         check!(
             denied,
             "fp: every floating-point or vector instruction costs only that program, which reads nothing the kernel or another left"
+        );
+        // No other register carries data from one program to the next (ADR-330). The kernel
+        // opens what a program could use and leaves its mark; each probe says what it may see.
+        plant_canaries();
+        let mut clean = true;
+        for (i, (mut expected, code)) in register_probes(probe_table()).enumerate() {
+            if expected == PROBE_NEEDS_UMIP {
+                if !has_umip() {
+                    kprintln!("  [regs] probe {} not judged: this CPU has no UMIP", i);
+                    continue;
+                }
+                expected = kernel_core::elf::PROBE_REFUSED;
+            }
+            let ran = judge(&build(t, code), t).ok().and_then(|p| {
+                run_program_contained(
+                    &p,
+                    b"",
+                    &mut kernel_core::progout::NoServices,
+                    PROGRAM_SLICES,
+                )
+            });
+            let held = ran
+                .as_ref()
+                .is_some_and(|r| probe_held(expected, r.exited, r.status, r.terminated.is_some()));
+            if !held {
+                let got = ran.as_ref().filter(|r| r.exited).map(|r| r.status);
+                kprintln!("  [regs] probe {} saw {:x?}", i, got);
+            }
+            clean &= held;
+        }
+        // Ring 3 can set the direction flag, and no interrupt gate clears it: a kernel that kept
+        // it would copy the program's own line backwards.
+        let mut std_hello = alloc::vec![0xfd]; // std
+        std_hello.extend_from_slice(hello_code(t.machine));
+        let ran = judge(&build(t, &std_hello), t).ok().and_then(|p| {
+            run_program_contained(
+                &p,
+                b"",
+                &mut kernel_core::progout::NoServices,
+                PROGRAM_SLICES,
+            )
+        });
+        clean &= ran.is_some_and(|r| {
+            r.exited && r.status == HELLO_STATUS && r.output == kernel_core::elf::HELLO_LINE
+        });
+        check!(
+            clean,
+            "regs: no register carries data from one program to the next, and what a program may not use is refused"
         );
         if STORMS {
             let (held, frames0, heap0) = (

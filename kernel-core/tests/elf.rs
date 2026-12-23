@@ -2,8 +2,8 @@
 //! shape is refused by name.
 
 use kernel_core::elf::{
-    build, fp_probes, hello_code, judge, trap_code, Machine, Refusal, Target, HELLO_LINE,
-    HELLO_STATUS,
+    build, fp_probes, hello_code, judge, probe_held, register_probes, trap_code, Machine, Refusal,
+    Target, HELLO_LINE, HELLO_STATUS, PROBE_REFUSED,
 };
 
 const A64: Target = Target {
@@ -292,4 +292,28 @@ fn every_floating_point_probe_is_an_accepted_program() {
             assert!(judge(&build(t, code), t).is_ok(), "{machine:?}");
         }
     }
+}
+
+/// The register-probe table (ADR-330): records are walked in order, a damaged one ends the walk
+/// without reading past the table, and the verdict asks for exactly what the record says.
+#[test]
+fn register_probe_records_are_walked_and_judged() {
+    let mut blob = Vec::new();
+    for (expected, code) in [(7u64, &[1u8, 2, 3][..]), (PROBE_REFUSED, &[4; 8])] {
+        blob.extend_from_slice(&(code.len() as u64).to_le_bytes());
+        blob.extend_from_slice(&expected.to_le_bytes());
+        blob.extend_from_slice(code);
+        blob.resize(blob.len().next_multiple_of(8), 0);
+    }
+    let got: Vec<(u64, &[u8])> = register_probes(&blob).collect();
+    assert_eq!(got, [(7, &[1u8, 2, 3][..]), (PROBE_REFUSED, &[4u8; 8][..])]);
+    // Cut inside the second record's code, then a length that would overflow.
+    assert_eq!(register_probes(&blob[..blob.len() - 1]).count(), 1);
+    assert_eq!(register_probes(&[0xff; 24]).count(), 0);
+
+    assert!(probe_held(7, true, 7, false));
+    assert!(!probe_held(7, true, 8, false));
+    assert!(!probe_held(7, false, 7, true));
+    assert!(probe_held(PROBE_REFUSED, false, 0, true));
+    assert!(!probe_held(PROBE_REFUSED, true, PROBE_REFUSED, false));
 }

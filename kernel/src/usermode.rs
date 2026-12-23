@@ -70,6 +70,20 @@ resume_frame:
     stp     x29, x30, [x9, #80]
     str     x10, [x9, #96]
     msr     tpidr_el1, x0           // current-frame pointer for the trap handler
+    // No register carries one program's data to the next (ADR-330). TPIDR_EL0 comes from the
+    // frame; TPIDRRO_EL0 is zero; CNTKCTL_EL1 = 0 refuses the counters and timers, MDSCR_EL1.TDCC
+    // the debug channel, PMUSERENR_EL0 = 0 the performance monitors, where there are any.
+    ldr     x1, [x0, #272]
+    msr     tpidr_el0, x1
+    msr     tpidrro_el0, xzr
+    msr     cntkctl_el1, xzr
+    mov     x1, #(1 << 12)          // MDSCR_EL1.TDCC
+    msr     mdscr_el1, x1
+    mrs     x1, id_aa64dfr0_el1
+    ubfx    x1, x1, #8, #4          // PMUVer
+    cbz     x1, 1f
+    msr     pmuserenr_el0, xzr
+1:
     ldr     x1, [x0, #248]          // SP_EL0
     msr     sp_el0, x1
     ldr     x1, [x0, #256]          // ELR_EL1 (resume PC)
@@ -115,9 +129,9 @@ resume_return:
     ret
 
 // SAVE-FIRST: stash the full register file into the current frame (TPIDR_EL1) before any clobber,
-// using TPIDR_EL0 to bootstrap x0. Shared by the synchronous (svc/fault) and IRQ entries.
+// keeping x0 on the EL1 stack meanwhile. Shared by the synchronous (svc/fault) and IRQ entries.
 .macro SAVE_EL0_FRAME
-    msr     tpidr_el0, x0           // scratch-stash x0 (frees it to hold the frame base)
+    str     x0, [sp, #-16]!         // x0 waits on the EL1 stack: TPIDR_EL0 is the program's (ADR-330)
     mrs     x0, tpidr_el1           // x0 = current frame base
     stp     x1,  x2,  [x0, #8]
     stp     x3,  x4,  [x0, #24]
@@ -134,8 +148,10 @@ resume_return:
     stp     x25, x26, [x0, #200]
     stp     x27, x28, [x0, #216]
     stp     x29, x30, [x0, #232]
-    mrs     x1, tpidr_el0           // recover original x0
+    ldr     x1, [sp], #16           // recover original x0
     str     x1, [x0, #0]
+    mrs     x1, tpidr_el0
+    str     x1, [x0, #272]
     mrs     x1, sp_el0
     str     x1, [x0, #248]
     mrs     x1, elr_el1
@@ -201,6 +217,7 @@ pub(crate) struct TrapFrame {
     sp: u64,         // SP_EL0
     elr: u64,        // ELR_EL1 (resume PC)
     spsr: u64,       // SPSR_EL1 (PSTATE)
+    tpidr: u64,      // TPIDR_EL0, the program's own; zero for a new one
 }
 
 /// SPSR for a fresh EL0 task: M = EL0t (AArch64), DAIF masked.
@@ -216,6 +233,7 @@ impl TrapFrame {
             sp: 0,
             elr: 0,
             spsr: 0,
+            tpidr: 0,
         }
     }
     /// A fresh-task frame: entry PC, EL0 stack top, primed `x0`/`x8`, EL0t PSTATE.
@@ -3077,13 +3095,130 @@ fn run_shared_memory() -> (bool, bool, bool) {
 /// `CPACR_EL1.FPEN` = 0b11: floating point and SIMD trap at neither level.
 const CPACR_FPEN_OPEN: u64 = 3 << 20;
 
+// Register probes (ADR-330): each is a whole program. `probe EXPECTED` opens one, `done` exits
+// with x0.
+core::arch::global_asm!(
+    r#"
+.section .text
+.macro probe expected
+    .balign 8
+    .quad 8802f - 8801f
+    .quad \expected
+8801:
+.endm
+.macro done
+    mov     x8, #3
+    svc     #0
+    b       .
+8802:
+.endm
+.balign 8
+.global reg_probes_start
+reg_probes_start:
+// TPIDR_EL0 is the program's own: it survives a yield, and it is gone for the next program.
+    probe 0x55
+    mov     x0, #0x55
+    msr     tpidr_el0, x0
+    mov     x0, #0
+    mov     x8, #2
+    svc     #0
+    mrs     x0, tpidr_el0
+    done
+    probe 0
+    mrs     x0, tpidr_el0
+    done
+    probe 0
+    mrs     x0, tpidrro_el0
+    done
+// Every general register and the flags, written by one and read by the next.
+    probe 0x55
+    .irp r,1,2,3,4,5,6,7,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30
+    mov     x\r, #0x55
+    .endr
+    mov     x0, #0xf0000000
+    msr     nzcv, x0
+    mov     x0, #0x55
+    done
+    probe 0
+    mrs     x0, nzcv
+    .irp r,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30
+    orr     x0, x0, x\r
+    .endr
+    done
+// An exclusive load left open must not let the next program's exclusive store succeed.
+    probe 0
+    sub     x2, sp, #16
+    ldxr    x1, [x2]
+    mov     x0, #0
+    done
+    probe 1
+    sub     x2, sp, #16
+    mov     x1, #0
+    stxr    w0, x1, [x2]
+    done
+// Counters, timers, the debug channel, TPIDR2 and the interrupt mask are refused.
+    probe -1
+    mrs     x0, pmccntr_el0
+    done
+    probe -1
+    mrs     x0, pmcr_el0
+    done
+    probe -1
+    mrs     x0, cntvct_el0
+    done
+    probe -1
+    mrs     x0, cntpct_el0
+    done
+    probe -1
+    mrs     x0, cntp_ctl_el0
+    done
+    probe -1
+    mrs     x0, cntv_ctl_el0
+    done
+    probe -1
+    mrs     x0, S3_3_C13_C0_5        // TPIDR2_EL0
+    done
+    probe -1
+    mrs     x0, S2_3_C0_C4_0         // DBGDTR_EL0
+    done
+    probe -1
+    msr     daifset, #2
+    done
+.global reg_probes_end
+reg_probes_end:
+.purgem probe
+.purgem done
+"#
+);
+
+/// The probe records assembled above.
+fn probe_table() -> &'static [u8] {
+    extern "C" {
+        static reg_probes_start: u8;
+        static reg_probes_end: u8;
+    }
+    // SAFETY: the two symbols bound one run of bytes in the kernel image, readable and unchanging.
+    unsafe {
+        let start = core::ptr::addr_of!(reg_probes_start);
+        let end = core::ptr::addr_of!(reg_probes_end);
+        core::slice::from_raw_parts(start, end as usize - start as usize)
+    }
+}
+
+/// `PMUSERENR_EL0`: EN, SW, CR and ER, everything EL0 can be given.
+const PMUSERENR_OPEN: u64 = 0xf;
+/// `CNTKCTL_EL1`: EL0 access to both counters and both timers.
+const CNTKCTL_OPEN: u64 = (1 << 9) | (1 << 8) | (1 << 1) | 1;
+
 /// Leave the canary in `d0` and EL0/EL1 floating point enabled: what a program must not see
 /// (ADR-325). `resume_frame` has to close it again.
-fn plant_fp_canary() {
+fn plant_canaries() {
     // SAFETY: a softfloat kernel keeps nothing in these registers. `.inst` is `fmov d0, x9`.
     unsafe {
         core::arch::asm!("msr cpacr_el1, {on}", "isb", ".inst 0x9e670120",
-            on = in(reg) CPACR_FPEN_OPEN, in("x9") kernel_core::elf::FP_KERNEL_CANARY,
+            "msr tpidr_el0, x9", "msr tpidrro_el0, x9", "msr pmuserenr_el0, {pmu}",
+            "msr cntkctl_el1, {cnt}", "msr mdscr_el1, xzr",
+            on = in(reg) CPACR_FPEN_OPEN, pmu = in(reg) PMUSERENR_OPEN, cnt = in(reg) CNTKCTL_OPEN, in("x9") kernel_core::elf::FP_KERNEL_CANARY,
             options(nomem, nostack))
     };
 }
@@ -3338,7 +3473,10 @@ pub fn selftest() -> Result<u32, (u32, &'static str)> {
     // status; `trap` executes an undefined instruction and costs exactly that task; sixteen more
     // faulting runs hold no death record and give back every frame and live heap byte.
     {
-        use kernel_core::elf::{build, hello_code, judge, spin_code, trap_code, HELLO_STATUS};
+        use kernel_core::elf::{
+            build, hello_code, judge, probe_held, register_probes, spin_code, trap_code,
+            HELLO_STATUS,
+        };
         let t = PROGRAM_TARGET;
         let hello = build(t, hello_code(t.machine));
         let trap = build(t, trap_code(t.machine));
@@ -3999,7 +4137,7 @@ pub fn selftest() -> Result<u32, (u32, &'static str)> {
         );
         // No program reaches a floating-point or vector register (ADR-325). The kernel leaves a
         // canary with the unit on; a probe that exits has read or written what it must not.
-        plant_fp_canary();
+        plant_canaries();
         let mut denied = true;
         for (i, code) in kernel_core::elf::fp_probes(t.machine).iter().enumerate() {
             let ran = judge(&build(t, code), t).ok().and_then(|p| {
@@ -4018,6 +4156,32 @@ pub fn selftest() -> Result<u32, (u32, &'static str)> {
         check!(
             denied,
             "fp: every floating-point or vector instruction costs only that program, which reads nothing the kernel or another left"
+        );
+        // No other register carries data from one program to the next (ADR-330). The kernel
+        // opens what a program could use and leaves its mark; each probe says what it may see.
+        plant_canaries();
+        let mut clean = true;
+        for (i, (expected, code)) in register_probes(probe_table()).enumerate() {
+            let ran = judge(&build(t, code), t).ok().and_then(|p| {
+                run_program(
+                    &p,
+                    b"",
+                    &mut kernel_core::progout::NoServices,
+                    PROGRAM_SLICES,
+                )
+            });
+            let held = ran
+                .as_ref()
+                .is_some_and(|r| probe_held(expected, r.exited, r.status, r.terminated.is_some()));
+            if !held {
+                let got = ran.as_ref().filter(|r| r.exited).map(|r| r.status);
+                kprintln!("  [regs] probe {} saw {:x?}", i, got);
+            }
+            clean &= held;
+        }
+        check!(
+            clean,
+            "regs: no register carries data from one program to the next, and what a program may not use is refused"
         );
         if STORMS {
             let (held, frames0, heap0) = (
